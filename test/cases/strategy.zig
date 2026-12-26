@@ -617,6 +617,81 @@ test "§7.3 interchangeable probes retain distinct choices without searching red
     }
 }
 
+test "§7.3 interleaved substitutes enumerate every product in numeric order" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4, 8, 16, 32, 64 }, .goal = .full_menu };
+    var answers: [6][2]u64 = undefined;
+    var probes: [24]s.Probe = undefined;
+    for (&answers, 0..) |*row, i| row.* = .{ bit(i), 127 ^ bit(i) };
+    for (&probes, 0..) |*probe, i| probe.* = .{ .price = 1, .outcomes = &answers[i % 6] };
+    var steps: [128]s.Step = undefined;
+    var output: [4096]s.Alternative = undefined;
+    const plans = try problem.plans(127, &probes, 6, bit(probes.len), &steps, &output);
+    try equal(bit(probes.len), plans.checked);
+    try equal(output.len, plans.alternatives.len);
+    try expect(plans.visited <= probes.len * probes.len);
+    var previous: u64 = 0;
+    for (plans.alternatives) |choice| {
+        try equal(6, choice.cost);
+        try expect(choice.probes > previous);
+        for (0..6) |i| try equal(1, @popCount(choice.probes & (0x41041 * bit(i))));
+        previous = choice.probes;
+    }
+    var partial: [73]s.Alternative = undefined;
+    const cut = output[partial.len].probes;
+    for ([_]u64{ cut, cut + 1, bit(probes.len) }) |limit| {
+        const prefix = try problem.plans(127, &probes, 6, limit, &steps, &partial);
+        try equal(cut, prefix.checked);
+        try std.testing.expectEqualSlices(s.Alternative, output[0..partial.len], prefix.alternatives);
+    }
+}
+
+test "§7.3 root exclusions reject combinations of incomparable probes" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4, 8, 16 }, .goal = .full_menu };
+    const pairs = [_]u64{ 5, 6, 9, 10 };
+    var probes: [63]s.Probe = undefined;
+    @memset(probes[0..2], .{ .outcomes = &.{ 3, 4, 8, 16 }, .price = 8 });
+    @memset(probes[2..4], .{ .outcomes = &.{ 5, 2, 8, 16 }, .price = 8 });
+    var answers: [probes.len - 4][10]u64 = undefined;
+    for (probes[4..], &answers, 0..) |*probe, *row, i| {
+        row.* = .{ 3, 5, 8, 16, 6, 9, 10, 12, 17, 18 };
+        for (row[4..], 0..) |*answer, j| {
+            if (i & bit(j) == 0) answer.* = 3;
+        }
+        probe.* = .{ .outcomes = row, .price = 7 - @popCount(i) };
+    }
+    var steps: [32]s.Step = undefined;
+    var output: [pairs.len]s.Alternative = undefined;
+    for ([_]usize{ 16, probes.len }, [_]u64{ 15, 31 }) |n, active| {
+        const plans = try problem.plans(active, probes[0..n], 16, bit(n), &steps, &output);
+        try equal(bit(n), plans.checked);
+        try equal(pairs.len, plans.alternatives.len);
+        for (plans.alternatives, pairs) |choice, pair| {
+            try equal(s.Alternative{ .probes = pair, .cost = 16 }, choice);
+        }
+        try expect(plans.visited <= n * n);
+    }
+}
+
+test "§7.3 root exclusions reprice surviving sets and preserve the first omission" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
+    const probes = [_]s.Probe{
+        .{ .outcomes = &.{ 3, 4 }, .price = 2 },
+        .{ .outcomes = &.{ 5, 2 }, .price = 2 },
+        .{ .outcomes = &.{ 6, 1 }, .price = 4 },
+        .{ .outcomes = &.{ 3, 5 }, .price = 1 },
+    };
+    var steps: [8]s.Step = undefined;
+    var output: [4]s.Alternative = undefined;
+    const plans = try problem.plans(7, &probes, 6, 16, &steps, &output);
+    try equal(16, plans.checked);
+    try std.testing.expectEqualSlices(s.Alternative, &.{
+        .{ .probes = 3, .cost = 4 }, .{ .probes = 12, .cost = 5 },
+        .{ .probes = 5, .cost = 6 }, .{ .probes = 6, .cost = 6 },
+    }, plans.alternatives);
+    const limited = try problem.plans(7, &probes, 6, 16, &steps, output[0..3]);
+    try equal(12, limited.checked);
+}
+
 test "§7.3 cheaper policies that use extra probes do not replace minimal triples" {
     const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .goal = .full_menu };
     var probes: [63]s.Probe = @splat(.{ .price = 1, .outcomes = &.{ 3, 5, 17, 1, 2, 4, 8, 16, 32, 64, 128 } });

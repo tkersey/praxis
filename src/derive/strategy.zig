@@ -389,6 +389,7 @@ pub const Observation = struct {
         active: u64,
         cells: []Cell,
         incompatible: [63]u64 = @splat(0),
+        substitutes: [63]u64 = @splat(0),
         ceiling: u64,
         output: []Alternative,
         cutoff: u64,
@@ -441,30 +442,50 @@ pub const Observation = struct {
             }
             for (self.probes[0..count], 0..) |probe, i| {
                 var coarser = (bit(count) - 1) ^ bit(i);
-                for (probe.outcomes) |answer| coarser &= self.entry(answer & self.active).choices;
+                var resolves = true;
+                for (probe.outcomes) |answer| {
+                    const worlds = answer & self.active;
+                    if (worlds == 0 or self.problem.menu(worlds) != 0) continue;
+                    resolves = false;
+                    coarser &= self.entry(worlds).choices;
+                }
                 while (coarser != 0) : (coarser &= coarser - 1) {
                     const j = @ctz(coarser);
                     if (probe.price > self.probes[j].price) continue;
+                    if (!resolves and self.incompatible[j] & bit(i) != 0) self.substitutes[i] |= bit(j);
                     self.incompatible[i] |= bit(j);
-                    self.incompatible[j] |= bit(i);
                 }
+            }
+            for (0..count) |i| {
+                var rest = self.incompatible[i];
+                while (rest != 0) : (rest &= rest - 1) self.incompatible[@ctz(rest)] |= bit(i);
             }
         }
 
-        fn forbidden(self: *Planner, required: u64) u64 {
+        fn priorExclusions(priors: []const Alternative, required: u64, available: u64, blocked: u64) u64 {
+            if (priors.len == 0) return blocked;
+            const first = priors[0].probes;
+            const change = first ^ priors[priors.len - 1].probes;
+            const prefix = if (change == 0) first else first & ~((std.math.floorPowerOfTwo(u64, change) << 1) - 1);
+            if (prefix & (~available | blocked) != 0) return blocked;
+            const missing = prefix & ~required;
+            if (@popCount(missing) > 1) return blocked;
+            if (change == 0) return if (missing == 0) impossible else blocked | missing;
+            const mid = priors.len / 2;
+            const left = priorExclusions(priors[0..mid], required, available, blocked);
+            if (left == impossible) return impossible;
+            return priorExclusions(priors[mid..], required, available, left);
+        }
+
+        fn forbidden(self: *Planner, required: u64, available: u64) u64 {
             var result: u64 = 0;
             var rest = required;
             while (rest != 0) : (rest &= rest - 1) result |= self.incompatible[@ctz(rest)];
             if (result & required != 0) return impossible;
-            for (self.output[0..self.count]) |prior| {
-                const missing = prior.probes & ~required;
-                if (missing == 0) return impossible;
-                if (std.math.isPowerOfTwo(missing)) result |= missing;
-            }
-            return result;
+            return priorExclusions(self.output[0..self.count], required, available, result);
         }
 
-        fn obligations(self: *Planner, worlds: u64, choices: u64, required: u64) Bounds {
+        fn obligations(self: *Planner, worlds: u64, choices: u64, required: u64, available: u64) Bounds {
             if (choices == 0) return terminal;
             var common = Bounds{ .required = bit(self.probes.len) - 1, .forbidden = impossible };
             var remaining = choices;
@@ -479,7 +500,7 @@ pub const Observation = struct {
                     need |= bounds.required;
                     excluded |= bounds.forbidden;
                 }
-                excluded |= self.forbidden(need);
+                excluded |= self.forbidden(need, available);
                 if (need & excluded != 0) continue;
                 common.required &= need;
                 common.forbidden &= excluded;
@@ -527,17 +548,41 @@ pub const Observation = struct {
             while (worlds != self.active) {
                 worlds = (worlds -% self.active) & self.active;
                 const state = self.entry(worlds);
-                const bounds = self.obligations(worlds, state.choices, required);
+                const bounds = self.obligations(worlds, state.choices, required, live);
                 state.* = .{ .bounds = bounds };
             }
             if (root.bounds.forbidden == impossible) return null;
+            const remaining = live & ~root.bounds.forbidden;
+            if (remaining != live) return self.affordable(required | root.bounds.required, remaining);
             return .{ .probes = live, .mandatory = root.bounds.required, .cost = cost };
+        }
+
+        fn emit(self: *Planner, probes: u64, cost: u64) void {
+            if (self.count == self.output.len) {
+                self.cutoff = probes;
+                return;
+            }
+            self.output[self.count] = .{ .probes = probes, .cost = cost };
+            self.count += 1;
+        }
+
+        fn substitute(self: *Planner, start: usize, target: u64, lower: u64) bool {
+            const options = self.substitutes[@ctz(target)] & lower;
+            if (options == 0) return false;
+            const source = options & -%options;
+            for (self.output[start..self.count]) |prior| {
+                if (prior.probes & source == 0) continue;
+                const probes = prior.probes ^ source ^ target;
+                if (probes >= self.cutoff) break;
+                self.emit(probes, prior.cost);
+            }
+            return true;
         }
 
         fn block(self: *Planner, fixed: u64, optional: u64, known: ?Candidate) void {
             var required = fixed;
             if (required >= self.cutoff) return;
-            const excluded = self.forbidden(required);
+            const excluded = self.forbidden(required, required | optional);
             if (excluded == impossible) return;
             const upper = required | (optional & ~excluded);
             const live = if (known != null and known.?.probes == upper)
@@ -545,21 +590,14 @@ pub const Observation = struct {
             else
                 self.affordable(required, upper) orelse return;
             required |= live.mandatory;
-            if (self.forbidden(required) == impossible) return;
+            if (self.forbidden(required, live.probes) == impossible) return;
             const extra = live.probes & ~required;
-            if (extra == 0) {
-                if (self.count == self.output.len) {
-                    self.cutoff = required;
-                    return;
-                }
-                self.output[self.count] = .{ .probes = required, .cost = live.cost };
-                self.count += 1;
-                return;
-            }
+            if (extra == 0) return self.emit(required, live.cost);
             const split = std.math.floorPowerOfTwo(u64, extra);
             const rest = extra ^ split;
+            const start = self.count;
             self.block(required, rest, null);
-            self.block(required | split, rest, live);
+            if (!self.substitute(start, split, rest)) self.block(required | split, rest, live);
         }
     };
 
@@ -590,9 +628,14 @@ pub const Observation = struct {
             .cutoff = limit,
         };
         planner.indexRefinements();
-        var selected: u64 = 0;
+        planner.block(0, 0, null);
+        var selected: u64 = 1;
         while (selected < planner.cutoff) {
-            const aligned = @max(1, selected & -%selected);
+            if (std.math.isPowerOfTwo(selected) and planner.substitute(0, selected, selected - 1)) {
+                selected *= 2;
+                continue;
+            }
+            const aligned = selected & -%selected;
             const width = @min(aligned, std.math.floorPowerOfTwo(u64, limit - selected));
             planner.block(selected, width - 1, null);
             selected += width;

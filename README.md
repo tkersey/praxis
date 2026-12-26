@@ -77,7 +77,9 @@ The planner finds minima in numeric order. It rules out smaller subsets before a
 
 For each possible first probe, the planner combines the requirements of all its answers. A probe required by one answer and ruled out by another makes that choice impossible. Across the remaining choices, only shared requirements and exclusions carry back to the caller. This keeps the search from repeating a known minimum even when several probes can play the same role.
 
-Two probes cannot both be necessary if one costs no more and each of its answers narrows the active worlds at least as much as some answer of the other. The planner keeps both IDs available as alternatives and rules out using them together. It still prices the complete policy before reporting a minimum. A cheaper policy that needs extra probes cannot lower the reported price of a smaller set. The search can still take exponential time.
+Two probes cannot both be necessary if one costs no more and each of its unresolved answers is contained in an answer of the other. Answers that already admit a menu need no more work. When equal-price probes can replace each other, the planner can swap IDs in earlier minima to produce the next group in order. Each caller choice remains distinct.
+
+The planner skips ranges of earlier results whose shared bits rule out a match. When exclusions shrink the available set, it recalculates the price. A cheaper policy that needs extra probes cannot lower the reported price of a smaller set. The search can still take exponential time.
 
 `Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
 
