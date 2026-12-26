@@ -198,19 +198,32 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         ) Error!Table {
             try validate(handlers);
             if (cap > 0 and order == .oldest_first) return error.UnsupportedOrder;
+            const shape = dimensions(handlers.len, cap, limits) orelse return error.DerivationLimit;
             var budget = limits;
             const owned = try allocator.dupe(Handler, handlers);
             errdefer allocator.free(owned);
-            return deriveWithin(allocator, owned, cap, order, &budget);
+            return deriveWithin(allocator, owned, shape, order, &budget);
         }
 
-        fn deriveWithin(allocator: Allocator, handlers: []const Handler, cap: usize, order: Order, limits: *Limits) Error!Table {
-            const first_count = if (cap == 0) 1 else handlers.len;
-            const max_switches = @min(limits.max_coordinates, max_block) / first_count / handlers.len / states;
-            if (cap >= max_switches) return error.DerivationLimit;
-            const width = first_count * handlers.len * states * (cap + 1);
+        const Dimensions = struct { cap: usize, width: usize, max_rows: u32 };
+
+        fn dimensions(count: usize, cap: usize, limits: Limits) ?Dimensions {
+            const first_count = if (cap == 0) 1 else count;
+            const max_switches = @min(limits.max_coordinates, max_block) / first_count / count / states;
+            if (cap >= max_switches) return null;
+            const width = first_count * count * states * (cap + 1);
             const max_rows = @min(limits.max_classes, max_index_rows, max_block / @sizeOf(Row), limits.max_work / width / alphabet);
-            if (max_rows == 0) return error.DerivationLimit;
+            if (max_rows == 0) return null;
+            return .{ .cap = cap, .width = width, .max_rows = max_rows };
+        }
+
+        fn windowDimensions(count: usize, cap: usize, limits: Limits) ?Dimensions {
+            if (cap == 0 or cap > @min(limits.max_window_bytes, max_block)) return null;
+            return dimensions(count, 0, limits);
+        }
+
+        fn deriveWithin(allocator: Allocator, handlers: []const Handler, shape: Dimensions, order: Order, limits: *Limits) Error!Table {
+            const cap = shape.cap;
             var table = Builder{
                 .allocator = allocator,
                 .handlers = handlers,
@@ -223,17 +236,17 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             }
             var seen: Index = .empty;
             defer seen.deinit(allocator);
-            const scratch = try allocator.alloc(u8, width);
+            const scratch = try allocator.alloc(u8, shape.width);
             defer allocator.free(scratch);
             for (scratch, 0..) |*entry, i| entry.* = @intCast(i % states);
-            _ = try table.intern(&seen, scratch, max_rows);
+            _ = try table.intern(&seen, scratch, shape.max_rows);
             var current: usize = 0;
             while (current < table.rows.items.len) : (current += 1) {
                 const from = table.rows.items[current].answers;
                 for (0..alphabet) |symbol| {
-                    limits.max_work -= width;
+                    limits.max_work -= shape.width;
                     table.advance(from, @intCast(symbol), scratch);
-                    const next = try table.intern(&seen, scratch, max_rows);
+                    const next = try table.intern(&seen, scratch, shape.max_rows);
                     table.rows.items[current].edges[symbol] = next;
                 }
             }
@@ -511,17 +524,20 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             handlers: []const Handler,
             cap: usize,
             order: Order,
+            first: Dimensions,
             limits: Limits,
         ) Error!Machine {
             var budget = limits;
-            if (deriveWithin(allocator, handlers, cap, order, &budget)) |table| {
-                return .{ .table = .{ .code = table, .summary = table.initial() } };
-            } else |err| {
-                if (err != error.DerivationLimit or cap == 0 or cap > @min(limits.max_window_bytes, max_block)) {
-                    return err;
+            var shape = first;
+            if (shape.cap == cap) {
+                if (deriveWithin(allocator, handlers, shape, order, &budget)) |table| {
+                    return .{ .table = .{ .code = table, .summary = table.initial() } };
+                } else |err| {
+                    if (err != error.DerivationLimit) return err;
+                    shape = windowDimensions(handlers.len, cap, budget) orelse return err;
                 }
             }
-            const summary = try deriveWithin(allocator, handlers, 0, order, &budget);
+            const summary = try deriveWithin(allocator, handlers, shape, order, &budget);
             errdefer summary.freeRows();
             const buffer = try allocator.alloc(u8, cap);
             return .{ .window = .{ .code = summary, .buffer = buffer, .ring = .{ .older = summary.initial() } } };
@@ -543,17 +559,12 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             try validate(handlers);
             const newest = generator.body[0] == .consume;
             const mapping = generator.body[@intFromBool(!newest)].consume;
-            const rows = try allocator.alloc(Handler, handlers.len);
-            errdefer allocator.free(rows);
-            for (rows, handlers) |*row, handler| {
-                for (mapping, 0..) |symbol, i| row[i] = handler[symbol];
-            }
             const contract = Contract{
                 .latest_switch = observer.latest_switch,
                 .order = if (newest) .newest_first else .oldest_first,
                 .visibility = observer.visibility,
             };
-            return start(allocator, rows, contract, limits, .allow_persistent);
+            return start(allocator, handlers, contract, limits, .{ .generator = mapping });
         }
 
         pub fn compile(
@@ -563,28 +574,39 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             limits: Limits,
         ) Error!*Session {
             try validate(handlers);
-            const owned = try allocator.dupe(Handler, handlers);
-            errdefer allocator.free(owned);
-            return start(allocator, owned, contract, limits, .require_finite);
+            return start(allocator, handlers, contract, limits, .direct);
         }
 
         fn start(
             allocator: Allocator,
-            owned: []const Handler,
+            handlers: []const Handler,
             contract: Contract,
             limits: Limits,
-            fallback: enum { allow_persistent, require_finite },
+            source: union(enum) { direct, generator: [alphabet]u8 },
         ) Error!*Session {
+            var first: ?Dimensions = null;
+            if (contract.latest_switch) |cap| {
+                if (contract.visibility == .terminal and (contract.order == .newest_first or cap == 0)) {
+                    first = dimensions(handlers.len, cap, limits) orelse windowDimensions(handlers.len, cap, limits);
+                    if (first == null and source == .direct) return error.DerivationLimit;
+                }
+            }
+            const owned = try allocator.alloc(Handler, handlers.len);
+            errdefer allocator.free(owned);
+            switch (source) {
+                .direct => @memcpy(owned, handlers),
+                .generator => |mapping| for (owned, handlers) |*row, *handler| {
+                    for (mapping, 0..) |symbol, i| row[i] = handler[symbol];
+                },
+            }
             const owner = try allocator.create(Owner);
             errdefer allocator.destroy(owner);
             var machine = Machine{ .persistent = .{ .handlers = owned } };
-            if (contract.latest_switch) |cap| {
-                if (contract.visibility == .terminal and (contract.order == .newest_first or cap == 0)) {
-                    if (bounded(allocator, owned, cap, contract.order, limits)) |finite| {
-                        machine = finite;
-                    } else |err| {
-                        if (err != error.DerivationLimit or fallback == .require_finite) return err;
-                    }
+            if (first) |shape| {
+                if (bounded(allocator, owned, contract.latest_switch.?, contract.order, shape, limits)) |finite| {
+                    machine = finite;
+                } else |err| {
+                    if (err != error.DerivationLimit or source == .direct) return err;
                 }
             }
             owner.* = .{ .allocator = allocator, .contract = contract, .machine = machine };

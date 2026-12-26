@@ -415,6 +415,54 @@ test "admission, class and resource errors stay explicit" {
     try reject(error.CapacityExceeded, zero.extend(1));
 }
 
+const pair = [_]S.Handler{ handlers[identity], handlers[parity] };
+const no_row = [_]stream.Limits{ .{ .max_coordinates = 3 }, .{ .max_work = 7 }, .{ .max_classes = 0 } };
+const fits_pair = stream.Limits{ .max_coordinates = 4, .max_work = 16, .max_classes = 2, .max_window_bytes = 1 };
+
+test "derivation rejects an impossible first row before allocating" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const alloc = failing.allocator();
+    var invalid = pair;
+    invalid[1][1][1] = 2;
+    for (no_row) |limits| {
+        try reject(error.InvalidHandler, S.derive(alloc, &invalid, 0, .newest_first, limits));
+        try reject(error.UnsupportedOrder, S.derive(alloc, &pair, 1, .oldest_first, limits));
+        try reject(error.DerivationLimit, S.derive(alloc, &pair, 0, .newest_first, limits));
+    }
+    try expect(!failing.has_induced_failure);
+    var table = try S.derive(testing.allocator, &pair, 0, .newest_first, fits_pair);
+    defer table.deinit();
+    try equal(2, table.count());
+}
+
+test "finite compilation checks both representations before allocating" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const alloc = failing.allocator();
+    const g = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    const query = S.Query{ .first = 0, .second = 1, .after = 1, .seed = 0 };
+    for (no_row) |limits| {
+        for (0..2) |cap| {
+            try reject(error.InvalidHandler, S.compile(alloc, &.{}, .{ .latest_switch = cap }, limits));
+            try reject(error.DerivationLimit, S.compile(alloc, &pair, .{ .latest_switch = cap }, limits));
+        }
+        const session = try S.lower(testing.allocator, g, &pair, .{ .latest_switch = 1 }, limits);
+        defer session.deinit();
+        try equal(.persistent, session.representation());
+        try session.push(1);
+        try session.seal(query);
+        try equal(0, (try session.reply(1)).terminal);
+    }
+    try reject(error.DerivationLimit, S.compile(alloc, &pair, .{ .latest_switch = 2 }, fits_pair));
+    try expect(!failing.has_induced_failure);
+    try reject(error.OutOfMemory, S.compile(alloc, &pair, .{ .latest_switch = 1 }, fits_pair));
+    const window = try S.compile(testing.allocator, &pair, .{ .latest_switch = 1 }, fits_pair);
+    defer window.deinit();
+    try equal(.window, window.representation());
+    try window.push(1);
+    try window.seal(query);
+    try equal(0, (try window.reply(1)).terminal);
+}
+
 fn expectPersistentLimit(cap: usize, limits: stream.Limits) !void {
     const Unit = stream.Stream(1, 1);
     const one = [_]Unit.Handler{.{.{0}}};

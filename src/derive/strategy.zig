@@ -391,6 +391,7 @@ pub const Observation = struct {
         table: Table,
         ceiling: u64,
         output: []Alternative,
+        cutoff: u64,
         count: usize = 0,
         visited: u64 = 0,
 
@@ -401,44 +402,36 @@ pub const Observation = struct {
             return .{ .probes = selected, .cost = cost };
         }
 
-        fn block(
-            self: *Planner,
-            required: u64,
-            optional: u64,
-            failed: bool,
-            known: ?Alternative,
-        ) ?u64 {
-            var omit: u64 = 0;
-            for (self.output[0..self.count]) |prior| {
+        fn retain(self: *Planner, minimum: Alternative) void {
+            if (self.count < self.output.len) {
+                self.output[self.count] = minimum;
+                self.count += 1;
+                return;
+            }
+            var excluded = minimum;
+            for (self.output) |*choice| {
+                if (choice.probes > excluded.probes) std.mem.swap(Alternative, choice, &excluded);
+            }
+            self.cutoff = excluded.probes;
+        }
+
+        fn block(self: *Planner, required: u64, optional: u64, known: ?Alternative) void {
+            if (required >= self.cutoff) return;
+            const upper = required | optional;
+            var witness = known;
+            const split = for (self.output[0..self.count]) |prior| {
+                if (prior.probes & ~upper != 0) continue;
                 const missing = prior.probes & ~required;
-                if (missing == 0) return null;
-                if (missing & ~optional != 0) continue;
-                if (std.math.isPowerOfTwo(missing)) {
-                    const keep = known != null and known.?.probes & missing == 0;
-                    return self.block(required, optional ^ missing, failed, if (keep) known else null);
-                }
-                omit = bit(@ctz(missing));
-            }
-            if (failed and optional == 0) return null;
-            const upper = required | (optional ^ omit);
-            const witness = known orelse self.affordable(upper) orelse {
-                if (omit == 0) return null;
-                return self.block(required | omit, optional ^ omit, false, null);
+                if (missing == 0) return;
+                break bit(@ctz(missing));
+            } else fresh: {
+                witness = known orelse self.affordable(upper) orelse return;
+                if (optional == 0) return self.retain(witness.?);
+                break :fresh std.math.floorPowerOfTwo(u64, optional);
             };
-            if (!failed) {
-                const first = if (witness.probes == required) witness else self.affordable(required);
-                if (first) |choice| {
-                    if (self.count == self.output.len) return required;
-                    self.output[self.count] = choice;
-                    self.count += 1;
-                    return null;
-                }
-            }
-            const high = std.math.floorPowerOfTwo(u64, optional);
-            const rest = optional ^ high;
-            const left = witness.probes & high == 0;
-            return self.block(required, rest, true, if (left) witness else null) orelse
-                self.block(required | high, rest, false, if (left) null else witness);
+            const rest = optional ^ split;
+            self.block(required, rest, null);
+            self.block(required | split, rest, witness);
         }
     };
 
@@ -464,21 +457,17 @@ pub const Observation = struct {
             .table = table,
             .ceiling = ceiling,
             .output = output,
+            .cutoff = limit,
         };
         var selected: u64 = 0;
-        while (selected < limit) {
+        while (selected < planner.cutoff) {
             const aligned = @max(1, selected & -%selected);
             const width = @min(aligned, std.math.floorPowerOfTwo(u64, limit - selected));
-            if (selected & ~available == 0) {
-                if (planner.block(selected, (width - 1) & available, false, null)) |blocked| {
-                    selected = blocked;
-                    break;
-                }
-            }
+            if (selected & ~available == 0) planner.block(selected, (width - 1) & available, null);
             selected += width;
         }
         const choices = output[0..planner.count];
         std.mem.sort(Alternative, choices, {}, Alternative.before);
-        return .{ .alternatives = choices, .checked = selected, .total = total, .visited = planner.visited };
+        return .{ .alternatives = choices, .checked = planner.cutoff, .total = total, .visited = planner.visited };
     }
 };

@@ -548,6 +548,31 @@ test "§7.3 the only sufficient pair can lie anywhere among 63 probes" {
     };
 }
 
+test "§7.3 overlapping pairs exclude expensive probes and preserve the numeric prefix" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
+    const cheap = [_]s.Probe{
+        .{ .outcomes = &.{ 1, 6 }, .price = 1 },
+        .{ .outcomes = &.{ 2, 5 }, .price = 1 },
+        .{ .outcomes = &.{ 4, 3 }, .price = 1 },
+    };
+    const pairs = [_]u64{ 3, 5, 6 };
+    var steps: [8]s.Step = undefined;
+    var output: [pairs.len]s.Alternative = undefined;
+    for ([_]usize{ 20, 63 }) |n| for ([_]usize{ 0, n - cheap.len }) |start| {
+        var probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 6 }, .price = 2 });
+        @memcpy(probes[start..][0..cheap.len], &cheap);
+        for ([_]usize{ 3, 2, 1, 0 }) |cap| {
+            const plans = try problem.plans(7, probes[0..n], 2, bit(n), &steps, output[0..cap]);
+            try expect(plans.visited <= 4 * n);
+            try equal(if (cap == pairs.len) bit(n) else pairs[cap] * bit(start), plans.checked);
+            try equal(cap, plans.alternatives.len);
+            for (plans.alternatives, pairs[0..cap]) |choice, pair| {
+                try equal(s.Alternative{ .probes = pair * bit(start), .cost = 2 }, choice);
+            }
+        }
+    };
+}
+
 test "§7.3 every prefix, output limit and price agrees with the direct three-world alternatives" {
     const problem = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
     const probes = [_]s.Probe{
@@ -565,7 +590,7 @@ test "§7.3 every prefix, output limit and price agrees with the direct three-wo
     };
     var steps: [8]s.Step = undefined;
     var output: [by_price.len]s.Alternative = undefined;
-    const total = bit(probes.len);
+    const total: usize = 1 << probes.len;
     for (0..7) |ceiling| for (0..total + 2) |budget| for (0..output.len + 1) |cap| {
         const plans = try problem.plans(7, &probes, ceiling, budget, &steps, output[0..cap]);
         var checked: usize = 0;
