@@ -160,3 +160,24 @@ pub fn derive(term: Term) Error!Port {
     }
     return port;
 }
+
+pub fn Generator(comptime alphabet: usize) type {
+    return struct {
+        pub const Call = union(enum) { previous, consume: [alphabet]u8 };
+        body: [2]Call,
+
+        pub fn validate(self: @This()) error{InvalidGenerator}!void {
+            var prior = false;
+            for (self.body) |call| switch (call) {
+                .previous => {
+                    if (prior) return error.InvalidGenerator;
+                    prior = true;
+                },
+                .consume => |mapping| for (mapping) |symbol| {
+                    if (symbol >= alphabet) return error.InvalidGenerator;
+                },
+            };
+            if (!prior) return error.InvalidGenerator;
+        }
+    };
+}

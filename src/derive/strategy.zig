@@ -1,0 +1,340 @@
+const std = @import("std");
+
+pub const Error = error{
+    EmptyDomain,
+    InvalidMove,
+    DuplicateView,
+    InvalidBranch,
+    InvalidProgram,
+    InvalidObservation,
+    InvalidProbe,
+    DomainOverflow,
+    InsufficientSpace,
+};
+
+pub const Actor = enum(u32) { _ };
+pub const History = enum(u32) { _ };
+pub const MoveId = enum(u32) { _ };
+pub const NodeId = enum(u32) { _ };
+
+pub const Move = struct {
+    actor: Actor,
+    history: History,
+    actions: u8,
+    committed: ?u8 = null,
+};
+
+pub const Node = union(enum) {
+    success,
+    failure,
+    unresolved,
+    all: []const NodeId,
+    choose: struct { move: MoveId, children: []const NodeId },
+};
+
+pub const Verdict = enum { success, failure, unresolved };
+pub const Binding = struct { action: u8, reached: bool = false };
+pub const Evidence = struct { verdict: Verdict, reached: bool = false };
+
+pub const Workspace = struct {
+    bindings: []Binding,
+    nodes: []Evidence,
+};
+
+pub const Local = struct {
+    history: History,
+    action: u8,
+
+    fn before(_: void, a: Local, b: Local) bool {
+        return @backingInt(a.history) < @backingInt(b.history);
+    }
+};
+
+pub const Status = enum { exhausted, partial, exact };
+
+pub const Search = struct {
+    total: u64,
+    checked: []const Verdict,
+
+    pub fn status(self: Search) Status {
+        if (self.checked.len == 0) return .exhausted;
+        if (self.checked.len < self.total) return .partial;
+        for (self.checked) |verdict| if (verdict == .unresolved) return .partial;
+        return .exact;
+    }
+};
+
+pub const Game = struct {
+    moves: []const Move,
+    nodes: []const Node,
+
+    pub fn domain(self: Game) Error!u64 {
+        if (self.nodes.len == 0) return error.EmptyDomain;
+        var count: u64 = 1;
+        for (self.moves, 0..) |move, i| {
+            if (move.actions == 0) return error.InvalidMove;
+            for (self.moves[0..i]) |other| {
+                if (move.actor == other.actor and move.history == other.history) return error.DuplicateView;
+            }
+            if (move.committed) |action| {
+                if (action >= move.actions) return error.InvalidMove;
+            } else {
+                count = std.math.mul(u64, count, move.actions) catch return error.DomainOverflow;
+            }
+        }
+        for (self.nodes, 0..) |node, i| {
+            const children = switch (node) {
+                .success, .failure, .unresolved => continue,
+                .all => |children| children,
+                .choose => |choice| blk: {
+                    const id = @backingInt(choice.move);
+                    if (id >= self.moves.len) return error.InvalidMove;
+                    if (choice.children.len != self.moves[id].actions) return error.InvalidBranch;
+                    break :blk choice.children;
+                },
+            };
+            if (children.len == 0) return error.EmptyDomain;
+            for (children) |child| if (@backingInt(child) >= i) return error.InvalidBranch;
+        }
+        return count;
+    }
+
+    fn prepare(self: Game, work: Workspace) Error!u64 {
+        const total = try self.domain();
+        if (work.bindings.len < self.moves.len or work.nodes.len < self.nodes.len) {
+            return error.InsufficientSpace;
+        }
+        return total;
+    }
+
+    fn evaluate(self: Game, index: u64, work: Workspace) Verdict {
+        var remaining = index;
+        for (self.moves, 0..) |move, i| {
+            const action = move.committed orelse blk: {
+                const action: u8 = @intCast(remaining % move.actions);
+                remaining /= move.actions;
+                break :blk action;
+            };
+            work.bindings[i] = .{ .action = action };
+        }
+        for (self.nodes, 0..) |node, i| {
+            work.nodes[i] = .{ .verdict = switch (node) {
+                .success => .success,
+                .failure => .failure,
+                .unresolved => .unresolved,
+                .choose => |choice| blk: {
+                    const action = work.bindings[@backingInt(choice.move)].action;
+                    break :blk work.nodes[@backingInt(choice.children[action])].verdict;
+                },
+                .all => |branches| blk: {
+                    var result: Verdict = .success;
+                    for (branches) |child| switch (work.nodes[@backingInt(child)].verdict) {
+                        .failure => break :blk .failure,
+                        .unresolved => result = .unresolved,
+                        .success => {},
+                    };
+                    break :blk result;
+                },
+            } };
+        }
+        return work.nodes[self.nodes.len - 1].verdict;
+    }
+
+    pub fn enumerate(self: Game, work: Workspace, results: []Verdict) Error!Search {
+        const total = try self.prepare(work);
+        const prefix = results[0..@min(results.len, total)];
+        for (prefix, 0..) |*verdict, index| verdict.* = self.evaluate(index, work);
+        return .{ .total = total, .checked = prefix };
+    }
+
+    pub fn inspect(self: Game, index: u64, work: Workspace) Error!Verdict {
+        if (index >= try self.prepare(work)) return error.InvalidProgram;
+        const verdict = self.evaluate(index, work);
+        var i = self.nodes.len;
+        work.nodes[i - 1].reached = true;
+        while (i > 0) {
+            i -= 1;
+            if (!work.nodes[i].reached) continue;
+            switch (self.nodes[i]) {
+                .success, .failure, .unresolved => {},
+                .all => |children| for (children) |child| {
+                    work.nodes[@backingInt(child)].reached = true;
+                },
+                .choose => |choice| {
+                    const binding = &work.bindings[@backingInt(choice.move)];
+                    binding.reached = true;
+                    work.nodes[@backingInt(choice.children[binding.action])].reached = true;
+                },
+            }
+        }
+        return verdict;
+    }
+
+    pub fn project(self: Game, index: u64, actor: Actor, work: Workspace, out: []Local) Error![]const Local {
+        _ = try self.inspect(index, work);
+        var n: usize = 0;
+        for (self.moves, 0..) |move, i| {
+            const binding = work.bindings[i];
+            if (move.actor != actor or !binding.reached) continue;
+            if (n == out.len) return error.InsufficientSpace;
+            out[n] = .{ .history = move.history, .action = binding.action };
+            n += 1;
+        }
+        std.mem.sort(Local, out[0..n], {}, Local.before);
+        return out[0..n];
+    }
+};
+
+pub const Decision = union(enum) { menu: u64, conflict: u64 };
+pub const Goal = enum { one, full_menu };
+pub const Probe = struct { outcomes: []const u64, price: u32 };
+
+pub const Alternative = struct {
+    probes: u64,
+    cost: u64,
+
+    fn before(_: void, a: Alternative, b: Alternative) bool {
+        return a.cost < b.cost or (a.cost == b.cost and a.probes < b.probes);
+    }
+};
+
+pub const Plans = struct {
+    alternatives: []const Alternative,
+    checked: u64,
+    total: u64,
+
+    pub fn status(self: Plans) Status {
+        if (self.checked == 0) return .exhausted;
+        return if (self.checked < self.total) .partial else .exact;
+    }
+};
+
+pub const Step = union(enum) {
+    impossible,
+    menu: u64,
+    probe: struct { index: u6, cost: u64 },
+
+    fn cost(self: Step) ?u64 {
+        return switch (self) {
+            .impossible => null,
+            .menu => 0,
+            .probe => |probe| probe.cost,
+        };
+    }
+};
+
+fn bit(i: usize) u64 {
+    return @as(u64, 1) << @intCast(i);
+}
+
+pub const Observation = struct {
+    allowed: []const u64,
+    goal: Goal,
+
+    fn mask(self: Observation) Error!u64 {
+        if (self.allowed.len == 0) return error.EmptyDomain;
+        if (self.allowed.len > 64) return error.DomainOverflow;
+        return if (self.allowed.len == 64) std.math.maxInt(u64) else bit(self.allowed.len) - 1;
+    }
+
+    fn menu(self: Observation, worlds: u64) u64 {
+        var result = self.allowed[@ctz(worlds)];
+        var rest = worlds & (worlds - 1);
+        while (rest != 0) : (rest &= rest - 1) {
+            const next = self.allowed[@ctz(rest)];
+            if (self.goal == .full_menu and next != result) return 0;
+            result &= next;
+        }
+        return result;
+    }
+
+    pub fn decide(self: Observation, worlds: u64) Error!Decision {
+        if (worlds == 0 or worlds & ~try self.mask() != 0) return error.InvalidObservation;
+        const actions = self.menu(worlds);
+        if (actions != 0) return .{ .menu = actions };
+        var conflict = worlds;
+        var rest = worlds;
+        while (rest != 0) : (rest &= rest - 1) {
+            const smaller = conflict & ~bit(@ctz(rest));
+            if (smaller != 0 and self.menu(smaller) == 0) conflict = smaller;
+        }
+        return .{ .conflict = conflict };
+    }
+
+    fn validate(self: Observation, worlds: u64, probes: []const Probe, steps: []Step) Error!usize {
+        const all = try self.mask();
+        if (worlds == 0 or worlds & ~all != 0) return error.InvalidObservation;
+        if (probes.len >= 64 or worlds >= std.math.maxInt(usize)) return error.DomainOverflow;
+        if (steps.len <= worlds) return error.InsufficientSpace;
+        for (probes) |probe| {
+            var seen: u64 = 0;
+            for (probe.outcomes) |outcome| {
+                if (outcome == 0) return error.InvalidProbe;
+                seen |= outcome;
+            }
+            if (seen & ~all != 0 or seen & worlds != worlds) return error.InvalidProbe;
+        }
+        return @intCast(worlds + 1);
+    }
+
+    fn solve(self: Observation, probes: []const Probe, selected: u64, table: []Step) Step {
+        table[0] = .impossible;
+        for (table[1..], 1..) |*entry, worlds| {
+            entry.* = .impossible;
+            if (worlds & ~(table.len - 1) != 0) continue;
+            const actions = self.menu(worlds);
+            if (actions != 0) {
+                entry.* = .{ .menu = actions };
+                continue;
+            }
+            candidate: for (probes, 0..) |probe, index| {
+                if (selected & bit(index) == 0) continue;
+                var worst: u64 = 0;
+                for (probe.outcomes) |answer| {
+                    const child: usize = @intCast(answer & worlds);
+                    if (child == 0) continue;
+                    if (child == worlds) continue :candidate;
+                    worst = @max(worst, table[child].cost() orelse continue :candidate);
+                }
+                const price = worst + probe.price;
+                if (entry.cost()) |best| if (best <= price) continue;
+                entry.* = .{ .probe = .{ .index = @intCast(index), .cost = price } };
+            }
+        }
+        return table[table.len - 1];
+    }
+
+    pub fn derive(self: Observation, worlds: u64, probes: []const Probe, selected: u64, steps: []Step) Error!Step {
+        const len = try self.validate(worlds, probes, steps);
+        if (selected >= bit(probes.len)) return error.InvalidProbe;
+        return self.solve(probes, selected, steps[0..len]);
+    }
+
+    pub fn plans(
+        self: Observation,
+        worlds: u64,
+        probes: []const Probe,
+        ceiling: u64,
+        max_sets: u64,
+        scratch: []Step,
+        output: []Alternative,
+    ) Error!Plans {
+        const len = try self.validate(worlds, probes, scratch);
+        const total = bit(probes.len);
+        var count: usize = 0;
+        var selected: u64 = 0;
+        next: while (selected < @min(total, max_sets)) : (selected += 1) {
+            for (output[0..count]) |prior| {
+                if (selected & prior.probes == prior.probes) continue :next;
+            }
+            const first = self.solve(probes, selected, scratch[0..len]);
+            const cost = first.cost() orelse continue;
+            if (cost > ceiling) continue;
+            if (count == output.len) break;
+            output[count] = .{ .probes = selected, .cost = cost };
+            count += 1;
+        }
+        std.mem.sort(Alternative, output[0..count], {}, Alternative.before);
+        return .{ .alternatives = output[0..count], .checked = selected, .total = total };
+    }
+};

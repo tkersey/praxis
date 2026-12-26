@@ -1,0 +1,514 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Order = enum { newest_first, oldest_first };
+pub const Visibility = enum { terminal, terminal_and_work };
+pub const Contract = struct {
+    latest_switch: ?usize,
+    order: Order = .newest_first,
+    visibility: Visibility = .terminal,
+};
+pub const Limits = struct {
+    max_classes: u32 = 8192,
+    max_coordinates: usize = 32768,
+    max_work: usize = 100_000_000,
+    max_window_bytes: usize = 1 << 20,
+};
+pub const Error = Allocator.Error || error{
+    InvalidHandler,
+    InvalidSymbol,
+    InvalidQuery,
+    InvalidClass,
+    IncompatibleSummary,
+    CapacityExceeded,
+    UnsupportedOrder,
+    DerivationLimit,
+    WrongPhase,
+    WrongCheckpoint,
+    CounterExhausted,
+};
+
+pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
+    if (alphabet == 0 or alphabet > 256 or states == 0 or states > 256) {
+        @compileError("Symbols and handler states must form nonempty byte domains");
+    }
+    return struct {
+        pub const Handler = [alphabet][states]u8;
+        pub const Query = struct {
+            first: u32,
+            second: u32,
+            after: usize,
+            seed: u8,
+
+            fn validate(self: Query, count: usize, cap: ?usize) Error!void {
+                if (self.first >= count or self.second >= count or self.seed >= states) {
+                    return error.InvalidQuery;
+                }
+                if (cap) |k| if (self.after > k) return error.InvalidQuery;
+            }
+
+            fn apply(self: *Query, handlers: []const Handler, symbol: u8) void {
+                const which = if (self.after > 0) self.first else self.second;
+                self.seed = handlers[which][symbol][self.seed];
+                self.after -|= 1;
+            }
+        };
+
+        fn validate(handlers: []const Handler) Error!void {
+            if (handlers.len == 0 or handlers.len > std.math.maxInt(u32)) {
+                return error.InvalidHandler;
+            }
+            for (handlers) |handler| {
+                for (handler) |outputs| {
+                    for (outputs) |output| if (output >= states) return error.InvalidHandler;
+                }
+            }
+        }
+
+        const Row = struct { answers: []const u8, edges: [alphabet]u32 };
+        const Index = std.StringHashMapUnmanaged(u32);
+
+        pub const Table = struct {
+            allocator: Allocator,
+            handlers: []const Handler,
+            cap: usize,
+            order: Order,
+            rows: std.ArrayList(Row) = .empty,
+
+            pub fn deinit(self: *Table) void {
+                for (self.rows.items) |row| self.allocator.free(row.answers);
+                self.rows.deinit(self.allocator);
+                self.allocator.free(self.handlers);
+                self.* = undefined;
+            }
+
+            pub fn count(self: *const Table) usize {
+                return self.rows.items.len;
+            }
+
+            pub fn push(self: *const Table, class: u32, symbol: u8) Error!u32 {
+                if (class >= self.count()) return error.InvalidClass;
+                if (symbol >= alphabet) return error.InvalidSymbol;
+                return self.rows.items[class].edges[symbol];
+            }
+
+            pub fn answer(self: *const Table, class: u32, query: Query) Error!u8 {
+                if (class >= self.count()) return error.InvalidClass;
+                try query.validate(self.handlers.len, self.cap);
+                const first: usize = if (self.cap == 0) 0 else query.first;
+                const pair = first * self.handlers.len + query.second;
+                const test_index = pair * (self.cap + 1) + query.after;
+                return self.rows.items[class].answers[test_index * states + query.seed];
+            }
+
+            fn intern(self: *Table, seen: *Index, answers: []const u8, max: u32) Error!u32 {
+                if (seen.get(answers)) |class| return class;
+                if (self.count() >= max) return error.DerivationLimit;
+                const class: u32 = @intCast(self.count());
+                try self.rows.ensureUnusedCapacity(self.allocator, 1);
+                const owned = try self.allocator.dupe(u8, answers);
+                errdefer self.allocator.free(owned);
+                try seen.putNoClobber(self.allocator, owned, class);
+                self.rows.appendAssumeCapacity(.{ .answers = owned, .edges = undefined });
+                return class;
+            }
+
+            fn advance(self: *const Table, from: []const u8, symbol: u8, to: []u8) void {
+                const first_count = if (self.cap == 0) 1 else self.handlers.len;
+                var base: usize = 0;
+                for (self.handlers[0..first_count]) |first| {
+                    for (self.handlers) |second| {
+                        for (0..self.cap + 1) |after| {
+                            const action = if (after == 0) second[symbol] else first[symbol];
+                            const older = if (after == 0) base else base - states;
+                            for (action, 0..) |next, seed| {
+                                to[base + seed] = switch (self.order) {
+                                    .newest_first => from[older + next],
+                                    .oldest_first => action[from[base + seed]],
+                                };
+                            }
+                            base += states;
+                        }
+                    }
+                }
+            }
+        };
+
+        pub fn derive(
+            allocator: Allocator,
+            handlers: []const Handler,
+            cap: usize,
+            order: Order,
+            limits: Limits,
+        ) Error!Table {
+            var budget = limits;
+            return deriveWithin(allocator, handlers, cap, order, &budget);
+        }
+
+        fn deriveWithin(allocator: Allocator, handlers: []const Handler, cap: usize, order: Order, limits: *Limits) Error!Table {
+            try validate(handlers);
+            if (cap > 0 and order == .oldest_first) return error.UnsupportedOrder;
+            const first_count = if (cap == 0) 1 else handlers.len;
+            const max_switches = limits.max_coordinates / first_count / handlers.len / states;
+            if (cap >= max_switches) return error.DerivationLimit;
+            const width = first_count * handlers.len * states * (cap + 1);
+            const max_rows = @min(limits.max_classes, limits.max_work / width / alphabet);
+            if (max_rows == 0) return error.DerivationLimit;
+            var table = Table{
+                .allocator = allocator,
+                .handlers = try allocator.dupe(Handler, handlers),
+                .order = order,
+                .cap = cap,
+            };
+            errdefer table.deinit();
+            var seen: Index = .empty;
+            defer seen.deinit(allocator);
+            const scratch = try allocator.alloc(u8, width);
+            defer allocator.free(scratch);
+            for (scratch, 0..) |*entry, i| entry.* = @intCast(i % states);
+            _ = try table.intern(&seen, scratch, max_rows);
+            var current: usize = 0;
+            while (current < table.count()) : (current += 1) {
+                const from = table.rows.items[current].answers;
+                for (0..alphabet) |symbol| {
+                    limits.max_work -= width;
+                    table.advance(from, @intCast(symbol), scratch);
+                    const next = try table.intern(&seen, scratch, max_rows);
+                    table.rows.items[current].edges[symbol] = next;
+                }
+            }
+            return table;
+        }
+
+        const Ring = struct {
+            older: u32 = 0,
+            head: usize = 0,
+            len: usize = 0,
+
+            fn push(
+                self: *Ring,
+                table: *const Table,
+                storage: []u8,
+                cap: usize,
+                symbol: u8,
+            ) Error!void {
+                if (symbol >= alphabet) return error.InvalidSymbol;
+                if (cap == 0) {
+                    self.older = try table.push(self.older, symbol);
+                    return;
+                }
+                if (self.len == cap) {
+                    self.older = try table.push(self.older, storage[self.head]);
+                    self.head = (self.head + 1) % storage.len;
+                    self.len -= 1;
+                }
+                storage[(self.head + self.len) % storage.len] = symbol;
+                self.len += 1;
+            }
+
+            fn symbolAt(self: Ring, storage: []const u8, offset: usize) u8 {
+                return storage[(self.head + offset) % storage.len];
+            }
+
+            fn finish(self: Ring, table: *const Table, query: Query) Error!u8 {
+                var tail = query;
+                tail.after = 0;
+                return table.answer(self.older, tail);
+            }
+        };
+
+        pub fn Window(comptime capacity: usize) type {
+            return struct {
+                const Self = @This();
+                table: *const Table,
+                cap: usize,
+                ring: Ring = .{},
+                buffer: [capacity]u8 = @splat(0),
+
+                pub fn init(table: *const Table, cap: usize) Error!Self {
+                    if (cap > capacity) return error.CapacityExceeded;
+                    if (table.cap != 0 or table.order != .newest_first) {
+                        return error.IncompatibleSummary;
+                    }
+                    return .{ .table = table, .cap = cap };
+                }
+
+                pub fn push(self: *Self, symbol: u8) Error!void {
+                    try self.ring.push(self.table, &self.buffer, self.cap, symbol);
+                }
+
+                pub fn extend(self: *Self, symbol: u8) Error!void {
+                    if (self.cap == capacity) return error.CapacityExceeded;
+                    try self.ring.push(self.table, &self.buffer, self.cap + 1, symbol);
+                    self.cap += 1;
+                }
+
+                pub fn answer(self: *const Self, query: Query) Error!u8 {
+                    try query.validate(self.table.handlers.len, self.cap);
+                    var current = query;
+                    var left = self.ring.len;
+                    while (left > 0) {
+                        left -= 1;
+                        current.apply(self.table.handlers, self.ring.symbolAt(&self.buffer, left));
+                    }
+                    return self.ring.finish(self.table, current);
+                }
+            };
+        }
+
+        pub const Representation = enum { table, window, persistent };
+        pub const Reply = union(enum) {
+            pending,
+            terminal: u8,
+            terminal_and_work: struct { result: u8, calls: usize },
+        };
+
+        const Node = struct { symbol: u8, next: ?*Node = null };
+        const Stack = struct {
+            handlers: []const Handler,
+            first: ?*Node = null,
+            last: ?*Node = null,
+
+            fn append(self: *Stack, allocator: Allocator, order: Order, symbol: u8) Error!void {
+                const node = try allocator.create(Node);
+                node.* = .{ .symbol = symbol };
+                if (order == .newest_first) {
+                    node.next = self.first;
+                    self.first = node;
+                } else {
+                    if (self.last) |tail| tail.next = node else self.first = node;
+                    self.last = node;
+                }
+            }
+
+            fn deinit(self: *Stack, allocator: Allocator) void {
+                while (self.first) |node| {
+                    self.first = node.next;
+                    allocator.destroy(node);
+                }
+                allocator.free(self.handlers);
+            }
+        };
+
+        const Machine = union(Representation) {
+            table: struct { code: Table, class: u32 = 0 },
+            window: struct { code: Table, buffer: []u8, ring: Ring = .{} },
+            persistent: Stack,
+        };
+        const Cursor = struct {
+            query: Query,
+            next: ?*const Node = null,
+            calls: usize = 0,
+        };
+        const Phase = union(enum) { open, sealed: Cursor };
+        const Owner = struct {
+            allocator: Allocator,
+            contract: Contract,
+            machine: Machine,
+            status: union(enum) {
+                active: Phase,
+                parked: struct { phase: Phase, ticket: Checkpoint },
+                delivered,
+            } = .{ .active = .open },
+
+            fn active(self: *Owner) Error!*Phase {
+                if (self.status != .active) return error.WrongPhase;
+                return &self.status.active;
+            }
+        };
+
+        pub const Checkpoint = enum(usize) { _ };
+        var next_ticket = std.atomic.Value(usize).init(1);
+
+        fn ticketId() Error!Checkpoint {
+            var id = next_ticket.load(.monotonic);
+            while (id != std.math.maxInt(usize)) {
+                id = next_ticket.cmpxchgWeak(id, id + 1, .monotonic, .monotonic) orelse
+                    return @fromBackingInt(@intCast(id));
+            }
+            return error.CounterExhausted;
+        }
+
+        pub const Session = opaque {
+            fn state(self: *Session) *Owner {
+                return @ptrCast(@alignCast(self));
+            }
+
+            pub fn deinit(self: *Session) void {
+                const owner = self.state();
+                switch (owner.machine) {
+                    .table => |*t| t.code.deinit(),
+                    .window => |*w| {
+                        owner.allocator.free(w.buffer);
+                        w.code.deinit();
+                    },
+                    .persistent => |*stack| stack.deinit(owner.allocator),
+                }
+                owner.allocator.destroy(owner);
+            }
+
+            pub fn representation(self: *Session) Representation {
+                return self.state().machine;
+            }
+
+            pub fn push(self: *Session, symbol: u8) Error!void {
+                const owner = self.state();
+                if ((try owner.active()).* != .open) return error.WrongPhase;
+                if (symbol >= alphabet) return error.InvalidSymbol;
+                switch (owner.machine) {
+                    .table => |*t| t.class = try t.code.push(t.class, symbol),
+                    .window => |*w| try w.ring.push(&w.code, w.buffer, w.buffer.len, symbol),
+                    .persistent => |*s| try s.append(owner.allocator, owner.contract.order, symbol),
+                }
+            }
+
+            pub fn seal(self: *Session, query: Query) Error!void {
+                const owner = self.state();
+                if ((try owner.active()).* != .open) return error.WrongPhase;
+                var cursor = Cursor{ .query = query };
+                switch (owner.machine) {
+                    .table => |*t| cursor.query.seed = try t.code.answer(t.class, query),
+                    .window => |*w| try query.validate(w.code.handlers.len, w.buffer.len),
+                    .persistent => |*s| {
+                        try query.validate(s.handlers.len, owner.contract.latest_switch);
+                        cursor.next = s.first;
+                    },
+                }
+                owner.status.active = .{ .sealed = cursor };
+            }
+
+            pub fn reply(self: *Session, budget: usize) Error!Reply {
+                const owner = self.state();
+                const phase = try owner.active();
+                if (phase.* != .sealed) return error.WrongPhase;
+                const cursor = &phase.sealed;
+                var remaining = budget;
+                switch (owner.machine) {
+                    .table => {},
+                    .window => |*w| {
+                        while (cursor.calls < w.ring.len) {
+                            if (remaining == 0) return .pending;
+                            const offset = w.ring.len - 1 - cursor.calls;
+                            cursor.query.apply(w.code.handlers, w.ring.symbolAt(w.buffer, offset));
+                            cursor.calls += 1;
+                            remaining -= 1;
+                        }
+                        cursor.query.seed = try w.ring.finish(&w.code, cursor.query);
+                    },
+                    .persistent => |*s| while (cursor.next) |node| {
+                        if (remaining == 0) return .pending;
+                        cursor.query.apply(s.handlers, node.symbol);
+                        cursor.next = node.next;
+                        cursor.calls += 1;
+                        remaining -= 1;
+                    },
+                }
+                const result = cursor.query.seed;
+                const calls = cursor.calls;
+                owner.status = .delivered;
+                return switch (owner.contract.visibility) {
+                    .terminal => .{ .terminal = result },
+                    .terminal_and_work => .{ .terminal_and_work = .{
+                        .result = result,
+                        .calls = calls,
+                    } },
+                };
+            }
+
+            pub fn checkpoint(self: *Session) Error!Checkpoint {
+                const owner = self.state();
+                const active = (try owner.active()).*;
+                const ticket = try ticketId();
+                owner.status = .{ .parked = .{ .phase = active, .ticket = ticket } };
+                return ticket;
+            }
+
+            pub fn restore(self: *Session, ticket: Checkpoint) Error!void {
+                const owner = self.state();
+                if (owner.status != .parked or owner.status.parked.ticket != ticket) {
+                    return error.WrongCheckpoint;
+                }
+                const resumed = owner.status.parked.phase;
+                owner.status = .{ .active = resumed };
+            }
+        };
+
+        fn bounded(
+            allocator: Allocator,
+            handlers: []const Handler,
+            cap: usize,
+            order: Order,
+            limits: Limits,
+        ) Error!Machine {
+            var budget = limits;
+            if (deriveWithin(allocator, handlers, cap, order, &budget)) |table| {
+                return .{ .table = .{ .code = table } };
+            } else |err| {
+                if (err != error.DerivationLimit or cap == 0 or cap > limits.max_window_bytes) {
+                    return err;
+                }
+            }
+            var summary = try deriveWithin(allocator, handlers, 0, order, &budget);
+            errdefer summary.deinit();
+            const buffer = try allocator.alloc(u8, cap);
+            return .{ .window = .{ .code = summary, .buffer = buffer } };
+        }
+
+        pub const Observer = struct {
+            latest_switch: ?usize,
+            visibility: Visibility = .terminal,
+        };
+
+        pub fn lower(
+            allocator: Allocator,
+            generator: @import("law").Generator(alphabet),
+            handlers: []const Handler,
+            observer: Observer,
+            limits: Limits,
+        ) !*Session {
+            try generator.validate();
+            try validate(handlers);
+            const newest = generator.body[0] == .consume;
+            const mapping = generator.body[@intFromBool(!newest)].consume;
+            const rows = try allocator.alloc(Handler, handlers.len);
+            defer allocator.free(rows);
+            for (rows, handlers) |*row, handler| {
+                for (mapping, 0..) |symbol, i| row[i] = handler[symbol];
+            }
+            const contract = Contract{
+                .latest_switch = observer.latest_switch,
+                .order = if (newest) .newest_first else .oldest_first,
+                .visibility = observer.visibility,
+            };
+            return compile(allocator, rows, contract, limits) catch |err| switch (err) {
+                error.DerivationLimit => persistent(allocator, rows, contract),
+                else => err,
+            };
+        }
+
+        fn persistent(allocator: Allocator, handlers: []const Handler, contract: Contract) Error!*Session {
+            try validate(handlers);
+            const owner = try allocator.create(Owner);
+            errdefer allocator.destroy(owner);
+            owner.* = .{ .allocator = allocator, .contract = contract, .machine = .{ .persistent = .{ .handlers = try allocator.dupe(Handler, handlers) } } };
+            return @ptrCast(owner);
+        }
+
+        pub fn compile(
+            allocator: Allocator,
+            handlers: []const Handler,
+            contract: Contract,
+            limits: Limits,
+        ) Error!*Session {
+            const cap = contract.latest_switch;
+            const finite = cap != null and contract.visibility == .terminal and
+                (contract.order == .newest_first or cap.? == 0);
+            if (!finite) return persistent(allocator, handlers, contract);
+            const owner = try allocator.create(Owner);
+            errdefer allocator.destroy(owner);
+            const machine = try bounded(allocator, handlers, cap.?, contract.order, limits);
+            owner.* = .{ .allocator = allocator, .contract = contract, .machine = machine };
+            return @ptrCast(owner);
+        }
+    };
+}

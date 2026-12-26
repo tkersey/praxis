@@ -1,3 +1,62 @@
 # Praxis
 
-A fresh Zig implementation of open computation. Run `zig build test` with Zig 0.17.1. The independent oracle applies Boolean functions directly, including the choice that must wait for a later reply.
+An executable first slice of open computation in Zig 0.17.1. A caller can ask which components fit, choose one later, and resume with a reply that was unknown when the question was asked. The repository starts with a bounded Boolean language and a separate experiment with streams of arbitrary length.
+
+## Try it
+
+Use the exact compiler in `.zigversion`. No package downloads, credentials or external services are needed.
+
+```sh
+zig build demo
+zig build check test --summary all
+zig build bench
+zig build wasm test-wasm
+```
+
+The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Node with WASI preview 1. The native tests need a POSIX shell, awk and cmp.
+
+## One program, four contracts
+
+Two independently supplied converters return one bit each. Their outputs are combined by XOR. Each converter is a pair in reply order, so 01 is identity and 10 is complement. Bit `2r + z` of the permission mask allows output `z` on reply `r`.
+
+For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection can merge those histories. Activating 00 and supplying reply 0 returns different bits, so a service supporting activation must preserve that distinction.
+
+| Available operations | Open classes | Total classes | Raw edges | Emitted edges | Runtime bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inspection | 10 | 10 | 0 | 0 | 160 |
+| Activation and late reply with replay | 37 | 69 | 2,560 | 690 | 6,034 |
+| Also remove permissions | 37 | 69 | 3,584 | 966 | 8,242 |
+| Also add permissions | 64 | 96 | 4,608 | 1,728 | 14,500 |
+
+`bench` writes deterministic JSON Lines. `test-lineage` checks them against [the versioned inventory](test/fixtures/boolean-v1.jsonl). Each runtime is shared by its cuts. A serialized cut costs 126 bytes. The producer can materialize the entry map as 64 u32s and the simulation as one u32 per raw state. The first 64 simulation entries already supply the entry map. The counts exclude build scratch, executable code, allocator overhead and host records. They measure representation size only.
+
+## Write a consumer
+
+The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.
+
+```zig
+const l = @import("praxis").language;
+const source = try l.Residual.enter(l.Term.xor(), 10);
+const half = try source.bind(.first, .{ .values = .{ 0, 1 } });
+var buf: [l.record_size]u8 = undefined;
+const restored = try l.Residual.restore(try half.freeze(&buf));
+const waiting = try restored.bind(.second, .{ .values = .{ 1, 0 } });
+const done = try waiting.respond(1);
+const bit = (try done.status()).returned;
+```
+
+The Boolean term has two fixed lexical slots and a reply. Repeated uses of a slot share its vector. Its checked postfix body has up to 64 operations. The direct driver works without finite state enumeration. `PXB1` snapshots carry the term and its inert partial assignment. Replaying a snapshot cannot authorize a live effect.
+
+## What checks the compiler
+
+- `test-kernel` checks typed completion, evidence transport and both hole orders. `law.derive` evaluates all joint assignments symbolically before seeing either implementation. The emitter factors demands through four singleton questions, explores reachable histories and refines by observations, outputs and successors. The simulation checker reconstructs required observations and edges from scalar source evaluation. It checks preservation. The refinement procedure and independent separating tests address minimality.
+- `test-boundary` checks complete and restricted demand domains, separating examples and the difference between removals and prospective additions.
+- `test-strategy` checks private decisions under partial information, timing of disclosure, finite observation costs and exhausted searches. The caller supplies each actor's visible history.
+- `test-lineage` compares the emitted runtime, a literal oracle and a separately written whole-history control. It changes the observation promise, exercises all 10,752 baseline edges and runs 512 proposal races against the local owner. A matching table size alone cannot identify a plan.
+- `test-stream` checks a generator with two calls, one to the consumer through a symbol map and one to the previous closure. Call order is part of the source. The late consumer may change interpretation once. Finite profiles yield 21, 43, 87, 175 and 351 classes. When optimization runs out of work, `Stream.lower` can continue with the original pending calls. The table and window attempts share a budget of transition coordinates. Unbounded switching delay and visible work retain the sequence. Session checkpoints suspend a single process-local owner.
+
+## Trust and scope
+
+`Product.identity` checks the source simulation before issuing the expected identity. `check.admit` validates a finite PRAX runtime against a trusted identity and owns its decoded copy. The demo transports both through a trusted local fixture. For external input the expected identity must come from an independent trusted source. The [catalog](src/data/catalog.zig) and [wire fixtures](test/cases/wire.zig) describe the two finite projections. They are experimental and carry no general service or migration guarantees.
+
+Keep inputs stable during each call. Keep admitted plans alive while sessions borrow them. `host.start` starts a fresh local subject with a verified entry. Only the current handle can submit or transfer it. Transfer checks the current checkpoint and invalidates prior handles. Close sessions after all callers stop. Process restart in the demo recovers an inert computation. Durable ownership, general higher-order control, interpreter replacement and the integrated application remain outside this first implementation.

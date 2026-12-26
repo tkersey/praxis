@@ -1,0 +1,518 @@
+const std = @import("std");
+const s = @import("praxis").strategy;
+const expect = std.testing.expect;
+const equal = std.testing.expectEqual;
+const expectError = std.testing.expectError;
+
+const alice: s.Actor = @fromBackingInt(@intCast(0));
+const bob: s.Actor = @fromBackingInt(@intCast(1));
+
+fn bit(i: usize) u64 {
+    return @as(u64, 1) << @intCast(i);
+}
+
+fn move(actor: s.Actor, history: usize, actions: u8) s.Move {
+    return .{ .actor = actor, .history = @fromBackingInt(@intCast(history)), .actions = actions };
+}
+
+fn node(i: usize) s.NodeId {
+    return @fromBackingInt(@intCast(i));
+}
+
+fn choose(i: usize, children: []const s.NodeId) s.Node {
+    return .{ .choose = .{ .move = @fromBackingInt(@intCast(i)), .children = children } };
+}
+
+const Scratch = struct {
+    bindings: [9]s.Binding = undefined,
+    nodes: [21]s.Evidence = undefined,
+
+    fn work(self: *Scratch) s.Workspace {
+        return .{ .bindings = &self.bindings, .nodes = &self.nodes };
+    }
+};
+
+test "§2.6 selected events retain commitments, wildcards, evidence and unresolved work" {
+    var moves = [_]s.Move{ move(alice, 7, 2), move(bob, 0, 2) };
+    const nodes = [_]s.Node{
+        .success,                          .failure,                          .unresolved,
+        choose(1, &.{ node(0), node(2) }), choose(0, &.{ node(3), node(1) }), .{ .all = &.{ node(4), node(4) } },
+    };
+    const game = s.Game{ .moves = &moves, .nodes = &nodes };
+    var scratch: Scratch = .{};
+    const work = scratch.work();
+    var results: [4]s.Verdict = undefined;
+    try equal(.exhausted, (try game.enumerate(work, results[0..0])).status());
+    const first = try game.enumerate(work, results[0..2]);
+    try equal(.partial, first.status());
+    try equal(4, first.total);
+    try equal(2, first.checked.len);
+    const complete = try game.enumerate(work, &results);
+    try equal(.partial, complete.status());
+    try std.testing.expectEqualSlices(s.Verdict, &.{ .success, .failure, .unresolved, .failure }, complete.checked);
+    try equal(.failure, try game.inspect(1, work));
+    try expect(work.nodes[4].reached and work.nodes[1].reached);
+    try expect(!work.nodes[3].reached and !work.bindings[1].reached);
+    try equal(0, (try game.project(1, bob, work, &.{})).len);
+    try equal(.success, try game.inspect(0, work));
+    try expect(work.nodes[3].reached and work.bindings[1].reached);
+    moves[0].committed = 1;
+    const restricted = try game.enumerate(work, &results);
+    try equal(.exact, restricted.status());
+    try std.testing.expectEqualSlices(s.Verdict, &.{ .failure, .failure }, restricted.checked);
+    try expectError(error.InvalidProgram, game.inspect(2, work));
+    const both = s.Game{ .moves = &.{}, .nodes = &.{ .failure, .unresolved, .{ .all = &.{ node(1), node(0) } } } };
+    try equal(.failure, try both.inspect(0, work));
+}
+
+test "§2.6 invalid graphs, duplicated private views, overflow and empty coverage are distinct" {
+    var moves = [_]s.Move{ move(alice, 0, 2), move(alice, 0, 2) };
+    var game = s.Game{ .moves = &moves, .nodes = &.{.success} };
+    try expectError(error.DuplicateView, game.domain());
+    moves[1].actor = bob;
+    moves[1].committed = 2;
+    try expectError(error.InvalidMove, game.domain());
+    moves[1].committed = null;
+    game.nodes = &.{ .success, choose(0, &.{node(0)}) };
+    try expectError(error.InvalidBranch, game.domain());
+    game.nodes = &.{.{ .all = &.{node(0)} }};
+    try expectError(error.InvalidBranch, game.domain());
+    game.nodes = &.{.{ .all = &.{} }};
+    try expectError(error.EmptyDomain, game.domain());
+    game.nodes = &.{.success};
+    try expectError(error.InsufficientSpace, game.inspect(0, .{ .bindings = &.{}, .nodes = &.{} }));
+    var many: [64]s.Move = undefined;
+    for (&many, 0..) |*m, i| m.* = move(alice, i, 2);
+    game.moves = &many;
+    try expectError(error.DomainOverflow, game.domain());
+}
+
+const World = struct { a: u8, b: u8, required: u8 };
+const Channel = enum { sealed, early, late, shared };
+
+const Round = struct {
+    moves: [9]s.Move = undefined,
+    nodes: [21]s.Node = undefined,
+    edges: [18][2]s.NodeId = undefined,
+    roots: [6]s.NodeId = undefined,
+
+    fn game(self: *Round, worlds: []const World, side: usize, channel: Channel) s.Game {
+        const count = side * @as(usize, if (channel == .early or channel == .shared) 3 else 2);
+        for (self.moves[0..side], 0..) |*m, i| m.* = move(alice, i, 2);
+        for (self.moves[side..count], 0..) |*m, i| m.* = move(bob, i, 2);
+        self.nodes[0] = .success;
+        self.nodes[1] = .failure;
+        for (worlds, 0..) |w, i| {
+            const base = i * 3;
+            for (0..2) |x| {
+                const observation = switch (channel) {
+                    .sealed, .late => w.b,
+                    .early => 2 * w.b + x,
+                    .shared => 2 * w.b + @as(u8, @intFromBool(w.a == 2)),
+                };
+                for (0..2) |y| self.edges[base + x][y] = node(@intFromBool(x ^ y != w.required));
+                self.nodes[base + 2 + x] = choose(side + observation, &self.edges[base + x]);
+                self.edges[base + 2][x] = node(base + 2 + x);
+            }
+            self.nodes[base + 4] = choose(w.a, &self.edges[base + 2]);
+            self.roots[i] = node(base + 4);
+        }
+        const end = 2 + 3 * worlds.len;
+        self.nodes[end] = .{ .all = self.roots[0..worlds.len] };
+        return .{ .moves = self.moves[0..count], .nodes = self.nodes[0 .. end + 1] };
+    }
+};
+
+fn lookup(table: []const s.Local, history: u8) !u8 {
+    for (table) |row| if (@backingInt(row.history) == history) return row.action;
+    return error.MissingLocalAction;
+}
+
+const Schedule = enum { a_first, b_first, parked, restored };
+
+const Player = struct {
+    view: u8,
+    answer: ?u8 = null,
+
+    fn save(self: Player) [2]u8 {
+        return .{ self.view, self.answer orelse 255 };
+    }
+
+    fn restore(bytes: [2]u8) Player {
+        return .{ .view = bytes[0], .answer = if (bytes[1] == 255) null else bytes[1] };
+    }
+
+    fn commit(self: *Player, table: []const s.Local) !u8 {
+        if (self.answer == null) self.answer = try lookup(table, self.view);
+        return self.answer.?;
+    }
+};
+
+fn play(
+    w: World,
+    channel: Channel,
+    schedule: Schedule,
+    left: []const s.Local,
+    right: []const s.Local,
+) ![2]u8 {
+    var a = Player{ .view = w.a };
+    var b = Player{ .view = if (channel == .shared) w.b * 2 + @as(u8, @intFromBool(w.a == 2)) else w.b };
+    if (schedule == .parked or schedule == .restored) {
+        a = Player.restore(a.save());
+        b = Player.restore(b.save());
+    }
+    if ((schedule == .b_first or schedule == .restored) and channel != .early)
+        _ = try b.commit(right);
+    const x = try a.commit(left);
+    if (schedule == .restored) {
+        a = Player.restore(a.save());
+        b = Player.restore(b.save());
+    }
+    if (channel == .early) b.view = b.view * 2 + x;
+    const y = try b.commit(right);
+    if (channel == .late) b.view = b.view * 2 + x;
+    if (schedule == .restored) b = Player.restore(b.save());
+    try equal(y, try b.commit(right));
+    return .{ try a.commit(left), y };
+}
+
+fn checkRound(worlds: []const World, side: usize, channel: Channel, total: u64, expected: usize) !void {
+    var tree: Round = .{};
+    const game = tree.game(worlds, side, channel);
+    var scratch: Scratch = .{};
+    var results: [512]s.Verdict = undefined;
+    const search = try game.enumerate(scratch.work(), &results);
+    try equal(.exact, search.status());
+    try equal(total, search.total);
+    var winners: usize = 0;
+    var policies: [6]u64 = @splat(0);
+    for (search.checked, 0..) |verdict, index| {
+        var a: [3]s.Local = undefined;
+        var b: [6]s.Local = undefined;
+        const left = try game.project(index, alice, scratch.work(), &a);
+        const right = try game.project(index, bob, scratch.work(), &b);
+        var passes = true;
+        for (worlds, 0..) |w, ordinal| {
+            const x: u8 = @intFromBool(index & bit(w.a) != 0);
+            const view = switch (channel) {
+                .sealed, .late => w.b,
+                .early => w.b * 2 + x,
+                .shared => w.b * 2 + @as(u8, @intFromBool(w.a == 2)),
+            };
+            const y: u8 = @intFromBool(index & bit(side + view) != 0);
+            for (std.enums.values(Schedule)) |schedule| {
+                const actual = try play(w, channel, schedule, left, right);
+                try equal(x, actual[0]);
+                try equal(y, actual[1]);
+            }
+            const succeeds = x ^ y == w.required;
+            const branch = scratch.nodes[@backingInt(tree.roots[ordinal])];
+            try expect(branch.reached);
+            try equal(succeeds, branch.verdict == .success);
+            if (succeeds and total <= 64) policies[ordinal] |= bit(index);
+            if (!succeeds) passes = false;
+        }
+        try equal(passes, verdict == .success);
+        winners += @intFromBool(passes);
+    }
+    try equal(expected, winners);
+    if (total <= 64) {
+        const uniform = s.Observation{ .allowed = policies[0..worlds.len], .goal = .one };
+        const all = bit(worlds.len) - 1;
+        const decision = try uniform.decide(all);
+        if (winners == 0) try equal(all, decision.conflict) else try equal(winners, @popCount(decision.menu));
+    }
+}
+
+test "P1.5 D sealed, disclosed and restored actor projections on every private policy" {
+    const worlds = [_]World{
+        .{ .a = 0, .b = 0, .required = 0 }, .{ .a = 0, .b = 1, .required = 0 },
+        .{ .a = 1, .b = 0, .required = 0 }, .{ .a = 1, .b = 1, .required = 1 },
+    };
+    try checkRound(&worlds, 2, .sealed, 16, 0);
+    try checkRound(&worlds, 2, .late, 16, 0);
+    try checkRound(&worlds, 2, .early, 64, 2);
+    try checkRound(&.{ worlds[0], worlds[3] }, 2, .sealed, 16, 4);
+    for (0..4) |skip| {
+        try checkRound(worlds[skip..][0..1], 2, .sealed, 16, 8);
+        var triple: [3]World = undefined;
+        for (0..3) |i| triple[i] = worlds[if (i < skip) i else i + 1];
+        try checkRound(&triple, 2, .sealed, 16, 2);
+    }
+}
+
+test "E3 six-equation private cycle needs only one authorized shared bit" {
+    const worlds = [_]World{
+        .{ .a = 0, .b = 0, .required = 0 }, .{ .a = 0, .b = 1, .required = 0 },
+        .{ .a = 1, .b = 1, .required = 0 }, .{ .a = 1, .b = 2, .required = 0 },
+        .{ .a = 2, .b = 2, .required = 0 }, .{ .a = 2, .b = 0, .required = 1 },
+    };
+    try checkRound(&worlds, 3, .sealed, 64, 0);
+    try checkRound(&worlds, 3, .shared, 512, 8);
+}
+
+fn available(allowed: []const u64, worlds: u64) u64 {
+    var actions: u64 = 0;
+    next: for (0..3) |a| {
+        for (allowed, 0..) |row, w| {
+            if (worlds & bit(w) != 0 and row & bit(a) == 0) continue :next;
+        }
+        actions |= bit(a);
+    }
+    return actions;
+}
+
+test "E3 all 512 relations and five partitions agree on every program and minimal conflict" {
+    const partitions = [_][3]u8{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 } };
+    const moves = [_]s.Move{ move(alice, 0, 3), move(alice, 1, 3), move(alice, 2, 3) };
+    var solvable: usize = 0;
+    var impossible: usize = 0;
+    for (0..512) |relation| {
+        const allowed = [_]u64{ relation & 7, relation >> 3 & 7, relation >> 6 };
+        const problem = s.Observation{ .allowed = &allowed, .goal = .one };
+        var edges: [3][3]s.NodeId = undefined;
+        for (allowed, 0..) |row, w| {
+            for (0..3) |a| edges[w][a] = node(@intFromBool(row & bit(a) == 0));
+        }
+        for (partitions) |partition| {
+            var blocks: [3]u64 = @splat(0);
+            for (partition, 0..) |label, w| blocks[label] |= bit(w);
+            var n: usize = 0;
+            var product: usize = 1;
+            for (blocks) |worlds| {
+                if (worlds == 0) continue;
+                n += 1;
+                switch (try problem.decide(worlds)) {
+                    .menu => |menu| {
+                        try equal(available(&allowed, worlds), menu);
+                        product *= @popCount(menu);
+                    },
+                    .conflict => |core| {
+                        try expect(core != 0 and core & ~worlds == 0);
+                        try equal(0, available(&allowed, core));
+                        for (0..3) |w| {
+                            if (core & bit(w) != 0) try expect(available(&allowed, core ^ bit(w)) != 0);
+                        }
+                        product = 0;
+                    },
+                }
+            }
+            const game = s.Game{ .moves = moves[0..n], .nodes = &.{
+                .success,
+                .failure,
+                choose(partition[0], &edges[0]),
+                choose(partition[1], &edges[1]),
+                choose(partition[2], &edges[2]),
+                .{ .all = &.{ node(2), node(3), node(4) } },
+            } };
+            var scratch: Scratch = .{};
+            var rows: [27]s.Verdict = undefined;
+            const search = try game.enumerate(scratch.work(), &rows);
+            try equal(.exact, search.status());
+            try equal(([_]usize{ 1, 3, 9, 27 })[n], search.checked.len);
+            var count: usize = 0;
+            for (search.checked, 0..) |verdict, i| {
+                const policy = [3]usize{ i % 3, i / 3 % 3, i / 9 };
+                var direct = true;
+                for (partition, allowed) |label, row| {
+                    if (row & bit(policy[label]) == 0) direct = false;
+                }
+                try equal(direct, verdict == .success);
+                count += @intFromBool(direct);
+            }
+            try equal(product, count);
+            if (count == 0) impossible += 1 else solvable += 1;
+        }
+    }
+    try equal(1289, solvable);
+    try equal(1271, impossible);
+}
+
+test "§7.3 E3 retain all minimal permissions by price including adverse and inconclusive outcomes" {
+    const problem = s.Observation{ .allowed = &.{ 6, 5, 3 }, .goal = .one };
+    try equal(7, (try problem.decide(7)).conflict);
+    for (0..3) |w| try equal(bit(w), (try problem.decide(7 ^ bit(w))).menu);
+    const probes = [_]s.Probe{
+        .{ .outcomes = &.{ 1, 6 }, .price = 5 },
+        .{ .outcomes = &.{ 2, 5 }, .price = 1 },
+        .{ .outcomes = &.{ 4, 3 }, .price = 1 },
+        .{ .outcomes = &.{ 1, 6, 7 }, .price = 0 },
+    };
+    var steps: [8]s.Step = undefined;
+    var output: [4]s.Alternative = undefined;
+    const plans = try problem.plans(7, &probes, 5, 16, &steps, &output);
+    try equal(.exact, plans.status());
+    try equal(plans.total, plans.checked);
+    try equal(3, plans.alternatives.len);
+    for (plans.alternatives, [_]usize{ 1, 2, 0 }) |alternative, w| {
+        try equal(bit(w), alternative.probes);
+        const first = try problem.derive(7, &probes, alternative.probes, &steps);
+        try equal(w, first.probe.index);
+        try equal(probes[w].price, first.probe.cost);
+        try equal(alternative.cost, first.probe.cost);
+        try equal(7 ^ bit(w), steps[@intCast(bit(w))].menu);
+        try equal(bit(w), steps[@intCast(7 ^ bit(w))].menu);
+    }
+    try equal(.impossible, try problem.derive(7, &probes, 8, &steps));
+    const cheap = try problem.plans(7, &probes, 1, 16, &steps, &output);
+    try equal(2, cheap.alternatives.len);
+    const exhausted = try problem.plans(7, &probes, 1, 0, &steps, &output);
+    try equal(.exhausted, exhausted.status());
+    try equal(0, exhausted.checked);
+    try expect(exhausted.total > exhausted.checked);
+    const partial = try problem.plans(7, &probes, 5, 16, &steps, output[0..2]);
+    try equal(.partial, partial.status());
+    try equal(2, partial.alternatives.len);
+    try expect(partial.checked < partial.total);
+    const sealed = try problem.plans(7, &.{}, 5, 1, &steps, &output);
+    try equal(sealed.checked, sealed.total);
+    try equal(0, sealed.alternatives.len);
+    try expectError(error.InvalidProbe, problem.derive(7, &.{.{ .outcomes = &.{ 1, 2 }, .price = 0 }}, 1, &steps));
+    try expectError(error.InvalidProbe, problem.derive(7, &probes, 16, &steps));
+    try expectError(error.InvalidObservation, problem.decide(8));
+    try expectError(error.InsufficientSpace, problem.derive(7, &probes, 1, steps[0..7]));
+}
+
+test "§7.3 adaptive probes price the worst required path and retain the zero-probe solution" {
+    var problem = s.Observation{ .allowed = &.{ 3, 5, 9, 17 }, .goal = .one };
+    const probes = [_]s.Probe{
+        .{ .outcomes = &.{ 3, 12 }, .price = 2 },
+        .{ .outcomes = &.{ 13, 14 }, .price = 3 },
+        .{ .outcomes = &.{ 7, 11 }, .price = 4 },
+    };
+    var steps: [16]s.Step = undefined;
+    var output: [8]s.Alternative = undefined;
+    const no_probe = try problem.plans(15, &probes, 0, 8, &steps, &output);
+    try equal(1, no_probe.alternatives.len);
+    try equal(0, no_probe.alternatives[0].probes);
+    try equal(0, no_probe.alternatives[0].cost);
+    problem.goal = .full_menu;
+    const insufficient = try problem.plans(15, &probes, 5, 8, &steps, &output);
+    try equal(0, insufficient.alternatives.len);
+    const enough = try problem.plans(15, &probes, 6, 8, &steps, &output);
+    try equal(1, enough.alternatives.len);
+    try equal(7, enough.alternatives[0].probes);
+    try equal(6, enough.alternatives[0].cost);
+    const root = try problem.derive(15, &probes, 7, &steps);
+    try equal(0, root.probe.index);
+    try equal(1, steps[3].probe.index);
+    try equal(2, steps[12].probe.index);
+    for (problem.allowed, 0..) |row, w| try equal(row, steps[@intCast(bit(w))].menu);
+    const restricted = [_]s.Probe{.{ .outcomes = &.{ 1, 8 }, .price = 1 }};
+    try expectError(error.InvalidProbe, problem.derive(15, &restricted, 1, &steps));
+    try equal(1, (try problem.derive(9, &restricted, 1, &steps)).probe.cost);
+    try equal(.impossible, steps[2]);
+    try equal(3, steps[1].menu);
+    try equal(17, steps[8].menu);
+    problem.allowed = &.{ 0, 3, 3, 3 };
+    try equal(1, (try problem.decide(15)).conflict);
+    try equal(.impossible, try problem.derive(15, &probes, 7, &steps));
+}
+
+fn signals(allowed: []const u64, goal: s.Goal) !usize {
+    const problem = s.Observation{ .allowed = allowed, .goal = goal };
+    var min: usize = 7;
+    var partitions: usize = 0;
+    next: for (0..46656) |id| {
+        var blocks: [6]u64 = @splat(0);
+        var labels = id;
+        var n: usize = 0;
+        for (0..6) |w| {
+            const label = labels % 6;
+            labels /= 6;
+            if (label > n) continue :next;
+            if (label == n) n += 1;
+            blocks[label] |= bit(w);
+        }
+        partitions += 1;
+        for (blocks[0..n]) |worlds| {
+            if (try problem.decide(worlds) == .conflict) continue :next;
+        }
+        min = @min(min, n);
+    }
+    try equal(203, partitions);
+    return min;
+}
+
+test "E3 six worlds separate choice, four-label cover, full menus and unique rectangles" {
+    var rows: [6]u64 = undefined;
+    for (&rows, 0..) |*row, i| row.* = 63 ^ bit(i);
+    try equal(2, try signals(&rows, .one));
+    try equal(6, try signals(&rows, .full_menu));
+    for (0..256) |family| {
+        if (@popCount(family) != 6) continue;
+        var comparable = false;
+        for (0..8) |x| for (0..8) |y| {
+            if (family & bit(x) == 0 or family & bit(y) == 0) continue;
+            if (x != y and x & y == x) comparable = true;
+        };
+        try expect(comparable);
+    }
+    const labels = [_]u8{ 3, 5, 9, 6, 10, 12 };
+    const problem = s.Observation{ .allowed = &rows, .goal = .one };
+    var menus: [4]u64 = undefined;
+    for (&menus, 0..) |*menu, label| {
+        var worlds: u64 = 0;
+        for (labels, 0..) |code, w| {
+            if (code & bit(label) != 0) worlds |= bit(w);
+        }
+        menu.* = (try problem.decide(worlds)).menu;
+        try equal(63 ^ worlds, menu.*);
+    }
+    var paths: usize = 0;
+    var legal: usize = 0;
+    for (labels, 0..) |world, w| {
+        var covered: u64 = 0;
+        for (menus, 0..) |menu, label| {
+            if (world & bit(label) == 0) continue;
+            paths += @popCount(menu);
+            covered |= menu;
+        }
+        try equal(rows[w], covered);
+        legal += @popCount(covered);
+    }
+    try equal(30, legal);
+    try equal(36, paths);
+    for (1..64) |subset| {
+        var sum: u64 = 0;
+        for (rows, 0..) |row, i| if (subset & bit(i) != 0) {
+            sum ^= row;
+        };
+        try expect(sum != 0);
+    }
+}
+
+test "E3 preferred item or fallback with one early or late membership read" {
+    var rows: [8]u64 = undefined;
+    for (&rows, 0..) |*row, w| row.* = if (w / 2 & bit(w % 2) != 0) 2 else 1;
+    const problem = s.Observation{ .allowed = &rows, .goal = .one };
+    var best: [2]usize = @splat(0);
+    for (0..2) |late| {
+        for (0..2) |probe| {
+            var blocks: [4]u64 = @splat(0);
+            for (0..8) |w| {
+                const requested = w % 2;
+                const read = if (late == 1) requested else probe;
+                const answer: usize = @intFromBool(w / 2 & bit(read) != 0);
+                blocks[2 * requested + answer] |= bit(w);
+            }
+            var all = true;
+            for (blocks) |worlds| {
+                if (try problem.decide(worlds) == .conflict) all = false;
+            }
+            try equal(late == 1, all);
+            for (0..16) |decoder| {
+                var correct: usize = 0;
+                for (blocks, 0..) |worlds, observation| {
+                    const decision: u64 = if (decoder & bit(observation) != 0) 2 else 1;
+                    for (rows, 0..) |truth, w| {
+                        if (worlds & bit(w) != 0 and decision == truth) correct += 1;
+                    }
+                }
+                best[late] = @max(best[late], correct);
+            }
+        }
+    }
+    try equal(6, best[0]);
+    try equal(8, best[1]);
+}

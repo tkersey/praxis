@@ -2,6 +2,11 @@ set -eu
 export LC_ALL=C
 test -s test/oracle/bits.zig
 test -s test/consumer/main.zig
+test -s test/fixtures/boolean-v1.jsonl
+for suite in test/cases/*.zig; do
+  name=$(basename "$suite" .zig)
+  grep -Fq "\"$name\"" build.zig || { echo "Unregistered test suite $suite" >&2; exit 1; }
+done
 find src test -name '*.zig' -exec awk '
 /@embedFile|@cImport|@import[[:space:]]+\(/ { print FILENAME ":" FNR ": forbidden import form"; failed=1 }
 {

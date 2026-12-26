@@ -1,0 +1,442 @@
+const std = @import("std");
+const stream = @import("praxis").stream;
+const testing = std.testing;
+const expect = testing.expect;
+const equal = testing.expectEqual;
+const reject = testing.expectError;
+const S = stream.Stream(2, 2);
+
+fn family(comptime symbols: usize) [1 << (2 * symbols)]stream.Stream(symbols, 2).Handler {
+    var result: [1 << (2 * symbols)]stream.Stream(symbols, 2).Handler = undefined;
+    for (&result, 0..) |*handler, mask| {
+        for (handler, 0..) |*action, symbol| {
+            for (action, 0..) |*output, seed| {
+                output.* = @intCast(mask >> @intCast(2 * symbol + seed) & 1);
+            }
+        }
+    }
+    return result;
+}
+
+const handlers = family(2);
+const identity = 10;
+const parity = 6;
+const complement = 5;
+const separator: S.Query = .{ .first = identity, .second = parity, .after = 1, .seed = 0 };
+const left = [_]u8{ 0, 0, 0, 1 };
+const right = [_]u8{ 0, 1, 0, 0 };
+
+const Consumer = struct {
+    query: S.Query,
+    calls: usize = 0,
+    result: u8,
+
+    fn call(self: *Consumer, bit: u8) void {
+        const handler = if (self.calls < self.query.after) self.query.first else self.query.second;
+        self.result = handlers[handler][bit][self.result];
+        self.calls += 1;
+    }
+};
+
+const Closure = struct {
+    invoke: *const fn (*const Closure, *Consumer) ?*const Closure,
+    captured: u8 = 0,
+    previous: ?*const Closure = null,
+
+    fn empty(_: *const Closure, _: *Consumer) ?*const Closure {
+        return null;
+    }
+
+    fn send(self: *const Closure, consumer: *Consumer) ?*const Closure {
+        consumer.call(self.captured);
+        return self.previous;
+    }
+
+    fn push(self: *const Closure, bit: u8) Closure {
+        return .{ .invoke = send, .previous = self, .captured = bit };
+    }
+
+    fn run(self: *const Closure, query: S.Query) u8 {
+        var consumer = Consumer{ .query = query, .result = query.seed };
+        var next: ?*const Closure = self;
+        while (next) |closure| next = closure.invoke(closure, &consumer);
+        return consumer.result;
+    }
+};
+
+const Buffered = S.Window(4);
+const Example = struct {
+    closure: Closure,
+    window: Buffered,
+
+    fn push(self: *const Example, symbol: u8) !Example {
+        var result = Example{ .closure = self.closure.push(symbol), .window = self.window };
+        try result.window.push(symbol);
+        return result;
+    }
+
+    fn key(self: *const Example) u64 {
+        const w = &self.window;
+        var recent: u64 = 1;
+        for (0..w.ring.len) |i| recent = (recent << 1) | w.buffer[(w.ring.head + i) % w.buffer.len];
+        return (@as(u64, w.ring.older) << 8) | recent;
+    }
+
+    fn compare(self: *const Example, table: ?*const S.Table, class: u32) !void {
+        for (0..handlers.len) |h| {
+            for (0..handlers.len) |g| {
+                for (0..self.window.cap + 1) |after| {
+                    for (0..2) |seed| {
+                        const query = S.Query{
+                            .first = @intCast(h),
+                            .second = @intCast(g),
+                            .after = after,
+                            .seed = @intCast(seed),
+                        };
+                        const result = self.closure.run(query);
+                        if (table) |code| try equal(result, try code.answer(class, query));
+                        try equal(result, try self.window.answer(query));
+                    }
+                }
+            }
+        }
+    }
+};
+
+test "every reachable class and edge agrees with closures and the factored window" {
+    var base = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
+    defer base.deinit();
+    for ([_]usize{ 21, 43, 87, 175, 351 }, 0..) |expected, cap| {
+        var table = try S.derive(testing.allocator, &handlers, cap, .newest_first, .{});
+        defer table.deinit();
+        try equal(expected, table.count());
+        const examples = try testing.allocator.alloc(Example, table.count());
+        defer testing.allocator.free(examples);
+        examples[0] = .{
+            .closure = .{ .invoke = Closure.empty },
+            .window = try Buffered.init(&base, cap),
+        };
+        var found: usize = 1;
+        for (examples, 0..) |*example, i| {
+            try expect(i < found);
+            for (examples[0..i]) |*prior| try expect(prior.key() != example.key());
+            const class: u32 = @intCast(i);
+            try example.compare(&table, class);
+            for ([_]u8{ 0, 1 }) |symbol| {
+                const target = try table.push(class, symbol);
+                const candidate = try example.push(symbol);
+                try candidate.compare(&table, target);
+                if (target == found) {
+                    examples[found] = candidate;
+                    found += 1;
+                }
+                try expect(target < found);
+                try equal(candidate.key(), examples[target].key());
+                if (cap < 4) {
+                    var extended = Example{ .closure = candidate.closure, .window = example.window };
+                    try extended.window.extend(symbol);
+                    try extended.compare(null, 0);
+                }
+            }
+        }
+        try equal(expected, found);
+    }
+}
+
+fn summarize(table: *const S.Table, word: []const u8) !u32 {
+    var class: u32 = 0;
+    for (word) |bit| class = try table.push(class, bit);
+    return class;
+}
+
+test "the handler family, direction and alphabet determine the residual" {
+    const T = stream.Stream(3, 2);
+    @setEvalBranchQuota(10000);
+    const ternary = comptime family(3);
+    var wider = try T.derive(testing.allocator, &ternary, 0, .newest_first, .{});
+    defer wider.deinit();
+    try equal(439, wider.count());
+    var restricted = try S.derive(testing.allocator, &.{handlers[parity]}, 0, .newest_first, .{});
+    defer restricted.deinit();
+    try equal(2, restricted.count());
+    var reversed = try S.derive(testing.allocator, &handlers, 0, .oldest_first, .{});
+    defer reversed.deinit();
+    try equal(21, reversed.count());
+    try expect(try summarize(&reversed, &left) != try summarize(&reversed, &right));
+    const last: S.Query = .{ .first = 0, .second = 12, .after = 0, .seed = 0 };
+    try equal(1, try reversed.answer(try summarize(&reversed, &left), last));
+    try equal(0, try reversed.answer(try summarize(&reversed, &right), last));
+}
+
+test "migration cannot relabel old summaries but real new input buys new switch positions" {
+    var base = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
+    defer base.deinit();
+    var richer = try S.derive(testing.allocator, &handlers, 3, .newest_first, .{});
+    defer richer.deinit();
+    const common = try summarize(&base, &left);
+    try equal(common, try summarize(&base, &right));
+    try reject(error.InvalidQuery, base.answer(common, separator));
+    for ([_][4]u8{ left, right }, 0..) |word, index| {
+        var window = try Buffered.init(&base, 0);
+        for (word) |bit| try window.push(bit);
+        var class = try summarize(&richer, &word);
+        try equal(@as(u8, @intCast(index)), try richer.answer(class, separator));
+        try reject(error.InvalidSymbol, window.extend(2));
+        try reject(error.InvalidQuery, window.answer(separator));
+        for ([_]u8{ 1, 0, 1 }) |symbol| {
+            try window.extend(symbol);
+            class = try richer.push(class, symbol);
+        }
+        for ([_]u8{ 1, 0, 1, 0, 0, 0, 1 }) |symbol| {
+            for (0..4) |after| {
+                var query = separator;
+                query.after = after;
+                try equal(try richer.answer(class, query), try window.answer(query));
+            }
+            try window.push(symbol);
+            class = try richer.push(class, symbol);
+        }
+    }
+}
+
+test "long compilation stays factored when enumeration exceeds the local work limit" {
+    try reject(error.DerivationLimit, S.derive(testing.allocator, &handlers, 100, .newest_first, .{}));
+    var base = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
+    defer base.deinit();
+    var window = try S.Window(100).init(&base, 100);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const session = try S.compile(arena.allocator(), &handlers, .{ .latest_switch = null }, .{});
+    defer session.deinit();
+    try equal(.persistent, session.representation());
+    const factored = try S.compile(testing.allocator, &handlers, .{ .latest_switch = 100 }, .{});
+    defer factored.deinit();
+    try equal(.window, factored.representation());
+    const alias = session;
+    var result: u8 = 0;
+    const length = 100_003;
+    for (0..length) |i| {
+        const bit: u8 = @intFromBool(i % 7 < 3);
+        if (i < length - 100) result ^= bit;
+        try window.push(bit);
+        try session.push(bit);
+        try factored.push(bit);
+    }
+    const query = S.Query{ .first = identity, .second = parity, .after = 100, .seed = 0 };
+    try equal(result, try window.answer(query));
+    try factored.seal(query);
+    try equal(.pending, try factored.reply(99));
+    const saved = try factored.checkpoint();
+    try factored.restore(saved);
+    try equal(result, (try factored.reply(1)).terminal);
+    const before = try session.checkpoint();
+    try reject(error.WrongPhase, alias.push(1));
+    try reject(error.WrongPhase, alias.seal(query));
+    try session.restore(before);
+    try reject(error.WrongCheckpoint, alias.restore(before));
+    try session.seal(query);
+    try reject(error.WrongPhase, alias.push(0));
+    try reject(error.WrongPhase, alias.seal(separator));
+    try equal(.pending, try session.reply(0));
+    try equal(.pending, try session.reply(99));
+    const middle = try session.checkpoint();
+    try reject(error.WrongCheckpoint, alias.restore(before));
+    try reject(error.WrongPhase, session.reply(length));
+    try session.restore(middle);
+    try equal(.pending, try session.reply(length - 100));
+    try equal(result, (try alias.reply(1)).terminal);
+    try reject(error.WrongPhase, session.reply(0));
+    try reject(error.WrongPhase, alias.checkpoint());
+    try reject(error.WrongCheckpoint, alias.restore(middle));
+}
+
+test "counting calls changes the contract even for equal parity and a zero switch bound" {
+    const private = [_]S.Handler{handlers[parity]};
+    const fixed: S.Query = .{ .first = 0, .second = 0, .after = 0, .seed = 1 };
+    for ([_]usize{ 0, 2, 2048 }) |length| {
+        const compact = try S.compile(testing.allocator, &private, .{ .latest_switch = 0 }, .{});
+        defer compact.deinit();
+        const counted = try S.compile(testing.allocator, &private, .{
+            .latest_switch = 0,
+            .visibility = .terminal_and_work,
+        }, .{});
+        defer counted.deinit();
+        try equal(.table, compact.representation());
+        try equal(.persistent, counted.representation());
+        for (0..length) |_| {
+            try compact.push(1);
+            try counted.push(1);
+        }
+        var invalid = fixed;
+        invalid.after = 1;
+        try reject(error.InvalidQuery, compact.seal(invalid));
+        try reject(error.InvalidQuery, counted.seal(invalid));
+        try compact.seal(fixed);
+        try counted.seal(fixed);
+        const ticket = try compact.checkpoint();
+        const other = try counted.checkpoint();
+        try reject(error.WrongCheckpoint, counted.restore(ticket));
+        try counted.restore(other);
+        try compact.restore(ticket);
+        try equal(1, (try compact.reply(0)).terminal);
+        const output = (try counted.reply(length)).terminal_and_work;
+        try equal(1, output.result);
+        try equal(length, output.calls);
+        try reject(error.WrongPhase, compact.reply(length));
+        try reject(error.WrongPhase, counted.reply(length));
+    }
+}
+
+test "persistent execution preserves call order and promises no missing switch positions" {
+    for ([_]stream.Order{ .newest_first, .oldest_first }, 0..) |order, result| {
+        const session = try S.compile(testing.allocator, &handlers, .{
+            .latest_switch = null,
+            .order = order,
+        }, .{});
+        defer session.deinit();
+        for (left) |bit| try session.push(bit);
+        try session.seal(separator);
+        try equal(@as(u8, @intCast(result)), (try session.reply(left.len)).terminal);
+    }
+}
+
+fn trial(word: []const u8, second: u32, after: usize) !u8 {
+    var bytes: [1024]u8 = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&bytes);
+    const session = try S.compile(region.allocator(), &handlers, .{ .latest_switch = null }, .{});
+    defer session.deinit();
+    for (word) |symbol| try session.push(symbol);
+    try session.seal(.{ .first = identity, .second = second, .after = after, .seed = 0 });
+    return (try session.reply(word.len)).terminal;
+}
+
+test "independent single-use terminal selections recover every word through length twelve" {
+    var storage: [12]u8 = undefined;
+    for (0..storage.len + 1) |length| {
+        const count = @as(usize, 1) << @intCast(length);
+        for (0..count) |bits| {
+            const word = storage[0..length];
+            for (word, 0..) |*symbol, i| symbol.* = @intCast(bits >> @intCast(i) & 1);
+            var j: usize = 0;
+            while (try trial(word, complement, j) != try trial(word, complement, j + 1)) : (j += 1) {
+                try expect(j < length);
+                const actual = try trial(word, parity, j) ^ try trial(word, parity, j + 1);
+                try equal(word[length - 1 - j], actual);
+            }
+            try equal(length, j);
+        }
+    }
+}
+
+fn allocationTrial(allocator: std.mem.Allocator) !void {
+    const window = try S.compile(allocator, &handlers, .{ .latest_switch = 100 }, .{});
+    defer window.deinit();
+    try equal(.window, window.representation());
+    const session = try S.compile(allocator, &handlers, .{ .latest_switch = null }, .{});
+    defer session.deinit();
+    try session.push(1);
+    try session.seal(separator);
+    try equal(0, (try session.reply(1)).terminal);
+}
+
+test "admission, class and resource errors stay explicit" {
+    try testing.checkAllAllocationFailures(testing.allocator, allocationTrial, .{});
+    try reject(error.DerivationLimit, S.compile(
+        testing.allocator,
+        &handlers,
+        .{ .latest_switch = std.math.maxInt(usize) },
+        .{},
+    ));
+    try reject(error.InvalidHandler, S.derive(testing.allocator, &.{}, 0, .newest_first, .{}));
+    var invalid = handlers;
+    invalid[7][1][0] = 2;
+    try reject(error.InvalidHandler, S.derive(testing.allocator, &invalid, 0, .newest_first, .{}));
+    const enormous = std.math.maxInt(usize);
+    try reject(error.DerivationLimit, S.derive(testing.allocator, &handlers, enormous, .newest_first, .{}));
+    const small = stream.Limits{ .max_classes = 20 };
+    try reject(error.DerivationLimit, S.derive(testing.allocator, &handlers, 0, .newest_first, small));
+    try reject(error.UnsupportedOrder, S.derive(testing.allocator, &handlers, 1, .oldest_first, .{}));
+    var table = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
+    defer table.deinit();
+    try reject(error.InvalidSymbol, table.push(0, 2));
+    try reject(error.InvalidClass, table.push(21, 1));
+    try reject(error.InvalidClass, table.answer(21, separator));
+    var invalid_query = separator;
+    invalid_query.after = 0;
+    invalid_query.seed = 2;
+    try reject(error.InvalidQuery, table.answer(0, invalid_query));
+    var zero = try S.Window(0).init(&table, 0);
+    try zero.push(1);
+    try reject(error.CapacityExceeded, zero.extend(1));
+}
+
+test "a failed push leaves accepted calls and the one terminal right intact" {
+    var local = handlers;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    const session = try S.compile(failing.allocator(), &local, .{
+        .latest_switch = null,
+        .visibility = .terminal_and_work,
+    }, .{});
+    defer session.deinit();
+    local[parity] = handlers[identity];
+    try session.push(1);
+    failing.fail_index = failing.alloc_index;
+    try reject(error.OutOfMemory, session.push(1));
+    try reject(error.InvalidSymbol, session.push(2));
+    try session.seal(.{ .first = identity, .second = parity, .after = 0, .seed = 0 });
+    const output = (try session.reply(1)).terminal_and_work;
+    try equal(1, output.calls);
+    try equal(1, output.result);
+    try reject(error.WrongPhase, session.reply(1));
+}
+
+test "a three-state consumer can observe residues beyond Boolean parity" {
+    const Mod = stream.Stream(1, 3);
+    const increment = Mod.Handler{.{ 1, 2, 0 }};
+    var table = try Mod.derive(testing.allocator, &.{increment}, 0, .newest_first, .{});
+    defer table.deinit();
+    try equal(3, table.count());
+    var class: u32 = 0;
+    for (0..12) |n| {
+        const query = Mod.Query{ .first = 0, .second = 0, .after = 0, .seed = 2 };
+        try equal(@as(u8, @intCast((n + 2) % 3)), try table.answer(class, query));
+        class = try table.push(class, 0);
+    }
+}
+
+test "source call order and projection survive an exhausted specialization" {
+    const G = @import("praxis").language.Generator(2);
+    const flipped = G.Call{ .consume = .{ 1, 0 } };
+    const word = [_]u8{ 0, 0, 1 };
+    const alloc = testing.allocator;
+    try reject(error.InvalidGenerator, S.lower(alloc, .{ .body = .{ .previous, .previous } }, &handlers, .{ .latest_switch = null }, .{}));
+    try reject(error.InvalidGenerator, S.lower(alloc, .{ .body = .{ flipped, flipped } }, &handlers, .{ .latest_switch = null }, .{}));
+    for ([_]G{ .{ .body = .{ flipped, .previous } }, .{ .body = .{ .previous, flipped } } }, 0..) |g, index| {
+        for ([_]u32{ 0, 8192 }) |limit| {
+            const session = try S.lower(alloc, g, &handlers, .{ .latest_switch = 1 }, .{ .max_classes = limit });
+            defer session.deinit();
+            if (limit == 0) try equal(.persistent, session.representation());
+            for (word) |symbol| try session.push(symbol);
+            var outside = separator;
+            outside.after = 2;
+            try reject(error.InvalidQuery, session.seal(outside));
+            try session.seal(separator);
+            const ticket = try session.checkpoint();
+            try session.restore(ticket);
+            var result = try session.reply(1);
+            while (result == .pending) result = try session.reply(1);
+            try equal(@as(u8, @intCast(index)), result.terminal);
+            try reject(error.WrongPhase, session.reply(1));
+        }
+    }
+}
+
+test "a failed table and its window fallback share a transition budget" {
+    const g = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    for (1300..2400) |work| {
+        const s = try S.lower(testing.allocator, g, &handlers, .{ .latest_switch = 1 }, .{ .max_work = work });
+        defer s.deinit();
+        const first_cost: usize = if (work < 2048) 0 else 1024;
+        try equal(if (work - first_cost < 1344) S.Representation.persistent else S.Representation.window, s.representation());
+    }
+}
