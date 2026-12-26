@@ -263,8 +263,14 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
 
         const Ring = struct {
             older: Summary,
+            folded: bool = false,
             head: usize = 0,
             len: usize = 0,
+
+            fn absorb(self: *Ring, table: *const Table, symbol: u8) Error!void {
+                self.older = try table.push(self.older, symbol);
+                self.folded = true;
+            }
 
             fn push(
                 self: *Ring,
@@ -274,12 +280,9 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 symbol: u8,
             ) Error!void {
                 if (symbol >= alphabet) return error.InvalidSymbol;
-                if (cap == 0) {
-                    self.older = try table.push(self.older, symbol);
-                    return;
-                }
+                if (cap == 0) return self.absorb(table, symbol);
                 if (self.len == cap) {
-                    self.older = try table.push(self.older, storage[self.head]);
+                    try self.absorb(table, storage[self.head]);
                     self.head = (self.head + 1) % storage.len;
                     self.len -= 1;
                 } else _ = try table.rowFor(self.older);
@@ -314,17 +317,25 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     return .{ .table = table, .cap = cap, .ring = .{ .older = table.initial() } };
                 }
 
+                fn checkLimit(self: *const Self) Error!void {
+                    if (self.cap > capacity or self.cap < self.ring.len) return error.IncompatibleSummary;
+                    if (self.ring.folded and self.cap != self.ring.len) return error.IncompatibleSummary;
+                }
+
                 pub fn push(self: *Self, symbol: u8) Error!void {
+                    try self.checkLimit();
                     try self.ring.push(self.table, &self.buffer, self.cap, symbol);
                 }
 
                 pub fn extend(self: *Self, symbol: u8) Error!void {
+                    try self.checkLimit();
                     if (self.cap == capacity) return error.CapacityExceeded;
                     try self.ring.push(self.table, &self.buffer, self.cap + 1, symbol);
                     self.cap += 1;
                 }
 
                 pub fn answer(self: *const Self, query: Query) Error!u8 {
+                    try self.checkLimit();
                     try query.validate(self.table.handlers.len, self.cap);
                     var current = query;
                     var left = self.ring.len;

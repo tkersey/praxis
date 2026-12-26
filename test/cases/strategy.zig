@@ -573,6 +573,44 @@ test "§7.3 overlapping pairs exclude expensive probes and preserve the numeric 
     };
 }
 
+test "§7.3 a single unresolved branch and two paid steps bound disjoint pair search" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .goal = .full_menu };
+    var probes: [62]s.Probe = undefined;
+    var outcomes: [probes.len][6]u64 = undefined;
+    var count: usize = 0;
+    for (0..128) |half| {
+        if (@popCount(half) != 4) continue;
+        for ([_]u64{ half, 255 ^ half }) |singles| {
+            var remaining = singles;
+            for (outcomes[count][0..4]) |*answer| {
+                answer.* = bit(@ctz(remaining));
+                remaining &= remaining - 1;
+            }
+            outcomes[count][4] = 511 ^ singles;
+            outcomes[count][5] = outcomes[count][4];
+            probes[count] = .{ .outcomes = outcomes[count][0..5], .price = 1 };
+            count += 1;
+        }
+        if (count == probes.len) break;
+    }
+    var steps: [512]s.Step = undefined;
+    var output: [probes.len / 2]s.Alternative = undefined;
+    for ([_]usize{ 16, probes.len }) |n| {
+        const plans = try problem.plans(511, probes[0..n], 2, bit(n), &steps, &output);
+        try equal(.exact, plans.status());
+        try equal(n / 2, plans.alternatives.len);
+        for (plans.alternatives, 0..) |choice, i| {
+            try equal(s.Alternative{ .probes = 3 * bit(2 * i), .cost = 2 }, choice);
+        }
+        try expect(plans.visited <= n * n);
+        var repeated = probes;
+        for (repeated[0..n], 0..) |*probe, i| probe.outcomes = &outcomes[i];
+        var other: [output.len]s.Alternative = undefined;
+        const duplicate = try problem.plans(511, repeated[0..n], 2, bit(n), &steps, &other);
+        try std.testing.expectEqualDeep(plans, duplicate);
+    }
+}
+
 test "§7.3 every prefix, output limit and price agrees with the direct three-world alternatives" {
     const problem = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
     const probes = [_]s.Probe{
@@ -635,6 +673,14 @@ test "§7.3 adaptive probes price the worst required path and retain the zero-pr
     try equal(1, enough.alternatives.len);
     try equal(7, enough.alternatives[0].probes);
     try equal(6, enough.alternatives[0].cost);
+    for ([_]u32{ 0, 1 }) |price| {
+        var uniform = probes;
+        for (&uniform) |*probe| probe.price = price;
+        const branching = try problem.plans(15, &uniform, 2 * price, 8, &steps, &output);
+        try equal(.exact, branching.status());
+        try equal(1, branching.alternatives.len);
+        try equal(s.Alternative{ .probes = 7, .cost = 2 * price }, branching.alternatives[0]);
+    }
     const root = try problem.derive(15, &probes, 7, &steps);
     try equal(0, root.probe.index);
     try equal(1, steps[3].probe.index);

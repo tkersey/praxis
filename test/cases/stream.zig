@@ -207,6 +207,49 @@ test "migration cannot relabel old summaries but real new input buys new switch 
     }
 }
 
+test "a folded prefix cannot acquire switch positions by relabeling a window" {
+    var base = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
+    defer base.deinit();
+    var reference = try Buffered.init(&base, 1);
+    try reference.push(1);
+    try equal(0, try reference.answer(separator));
+    for (0..4) |cap| {
+        var w = try Buffered.init(&base, cap);
+        for (0..cap + 1) |_| try w.push(1);
+        const original = w;
+        for (0..6) |changed| {
+            if (changed == cap) continue;
+            w.cap = changed;
+            const invalid = w;
+            try reject(error.IncompatibleSummary, w.answer(separator));
+            try reject(error.IncompatibleSummary, w.push(0));
+            try reject(error.IncompatibleSummary, w.extend(1));
+            try equal(invalid, w);
+        }
+        w.cap = cap;
+        try equal(original, w);
+        try w.extend(0);
+        var query = separator;
+        query.after = cap + 1;
+        try equal(1, try w.answer(query));
+    }
+    var early = try Buffered.init(&base, 3);
+    try early.push(1);
+    early.cap = 0;
+    try reject(error.IncompatibleSummary, early.push(1));
+    early.cap = 4;
+    try equal(0, try early.answer(separator));
+    const toggle = [_]S.Handler{handlers[parity]};
+    var parity_table = try S.derive(testing.allocator, &toggle, 0, .newest_first, .{});
+    defer parity_table.deinit();
+    var folded = try Buffered.init(&parity_table, 0);
+    try folded.push(1);
+    try folded.push(1);
+    try equal(parity_table.initial(), folded.ring.older);
+    folded.cap = 1;
+    try reject(error.IncompatibleSummary, folded.push(0));
+}
+
 test "retained summaries accept the same contract and reject equal-size changes" {
     const saved = blk: {
         var source = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{ .max_classes = 21 });

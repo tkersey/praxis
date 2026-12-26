@@ -187,16 +187,7 @@ pub const Game = struct {
 
 pub const Decision = union(enum) { menu: u64, conflict: u64 };
 pub const Goal = enum { one, full_menu };
-pub const Probe = struct {
-    outcomes: []const u64,
-    price: u32,
-
-    fn useful(self: Probe, worlds: u64, ceiling: u64) bool {
-        if (self.price > ceiling) return false;
-        for (self.outcomes) |answer| if (answer & worlds == worlds) return false;
-        return true;
-    }
-};
+pub const Probe = struct { outcomes: []const u64, price: u32 };
 
 pub const Alternative = struct {
     probes: u64,
@@ -392,6 +383,7 @@ pub const Observation = struct {
         ceiling: u64,
         output: []Alternative,
         cutoff: u64,
+        max_probes: usize,
         count: usize = 0,
         visited: u64 = 0,
 
@@ -417,6 +409,11 @@ pub const Observation = struct {
 
         fn block(self: *Planner, required: u64, optional: u64, known: ?Alternative) void {
             if (required >= self.cutoff) return;
+            const count = @popCount(required);
+            if (count > self.max_probes) return;
+            if (optional != 0 and count == self.max_probes) {
+                return self.block(required, 0, null);
+            }
             const upper = required | optional;
             var witness = known;
             const split = for (self.output[0..self.count]) |prior| {
@@ -448,8 +445,33 @@ pub const Observation = struct {
         const total = bit(probes.len);
         const limit = @min(total, max_sets);
         var available: u64 = 0;
-        for (probes, 0..) |probe, i| {
-            if (probe.useful(worlds, ceiling)) available |= bit(i);
+        var prices: [63]u32 = undefined;
+        var continuations: [63]u64 = undefined;
+        var branching: usize = 0;
+        candidate: for (probes, 0..) |probe, i| {
+            if (bit(i) >= limit) break;
+            if (probe.price > ceiling) continue;
+            var children: usize = 0;
+            for (probe.outcomes) |answer| {
+                const child = answer & worlds;
+                if (child == worlds) continue :candidate;
+                if (child == 0 or children == probes.len or self.menu(child) != 0) continue;
+                if (std.mem.indexOfScalar(u64, continuations[0..children], child) != null) continue;
+                continuations[children] = child;
+                children += 1;
+            }
+            branching = @max(branching, children);
+            prices[@popCount(available)] = probe.price;
+            available |= bit(i);
+        }
+        const costs = prices[0..@popCount(available)];
+        std.mem.sort(u32, costs, {}, std.sort.asc(u32));
+        var remaining = ceiling;
+        var max_probes: usize = 0;
+        for (costs, 0..) |price, depth| {
+            if (price > remaining or depth >= @popCount(worlds) - 1) break;
+            remaining -= price;
+            max_probes = @min(costs.len, 1 +| branching *| max_probes);
         }
         var planner = Planner{
             .problem = self,
@@ -458,6 +480,7 @@ pub const Observation = struct {
             .ceiling = ceiling,
             .output = output,
             .cutoff = limit,
+            .max_probes = max_probes,
         };
         var selected: u64 = 0;
         while (selected < planner.cutoff) {
