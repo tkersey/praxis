@@ -253,6 +253,110 @@ test "exhaustion cannot stand in for equivalence or a completed quotient" {
     try expectError(error.InvalidDomain, amendments.compile(alloc, 5, .edit, .{}));
 }
 
+const AllocationTrace = struct {
+    live: usize = 0,
+    events: std.ArrayList(struct { address: usize, live: usize }) = .empty,
+
+    fn allocator(self: *AllocationTrace) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = acquire,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = release,
+        } };
+    }
+
+    fn acquire(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *AllocationTrace = @ptrCast(@alignCast(ctx));
+        self.events.ensureUnusedCapacity(alloc, 1) catch return null;
+        const p = alloc.rawAlloc(len, alignment, ra) orelse return null;
+        self.live += len;
+        self.events.appendAssumeCapacity(.{ .address = @intFromPtr(p), .live = self.live });
+        return p;
+    }
+
+    fn release(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *AllocationTrace = @ptrCast(@alignCast(ctx));
+        self.live -= bytes.len;
+        alloc.rawFree(bytes, alignment, ra);
+    }
+
+    fn excludeRetained(self: *AllocationTrace, slice: anytype) !void {
+        var events = std.mem.reverseIterator(self.events.items);
+        while (events.nextPtr()) |event| {
+            event.live -= std.mem.sliceAsBytes(slice).len;
+            if (event.address == @intFromPtr(slice.ptr)) return;
+        }
+        return error.MissingAllocation;
+    }
+
+    fn expectPeakWithin(self: AllocationTrace, bytes: usize) !void {
+        for (self.events.items) |event| {
+            if (event.live <= bytes) continue;
+            std.debug.print("expected at most {d} live bytes, found {d}\n", .{ bytes, event.live });
+            return error.ExceededByteLimit;
+        }
+    }
+};
+
+test "two search pairs fit a 48-byte frontier even without remap" {
+    var moves = [_]d.Edge{
+        .{ .output = 0, .target = 1 },
+        .{ .output = 0, .target = 2 },
+        .{ .output = 0, .target = 2 },
+    };
+    const machine = d.Machine{ .action_count = 1, .states = states[0..3], .edges = &moves };
+    var limits = q.Limits{ .max_pairs = 2, .max_frontier_bytes = 48, .max_proof_bytes = 0 };
+    var trace = AllocationTrace{};
+    defer trace.events.deinit(alloc);
+    try expect(try q.separate(trace.allocator(), machine, 0, 1, limits) == null);
+    try equal(0, trace.live);
+    moves[2].output = 1;
+    limits.max_proof_bytes = 4;
+    var witness = (try q.separate(trace.allocator(), machine, 0, 1, limits)).?;
+    defer witness.deinit();
+    try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, witness.actions);
+    try equal(limits.max_proof_bytes, trace.live);
+    try trace.excludeRetained(witness.actions);
+    try trace.expectPeakWithin(limits.max_frontier_bytes);
+}
+
+fn proofPeak(n: usize, rounds: usize) !void {
+    const identical: [33]d.State = @splat(.{ .sort = 0, .view = 0 });
+    var moves: [33]d.Edge = undefined;
+    for (moves[0..n], 0..) |*edge, i| {
+        edge.* = .{
+            .output = @intFromBool(i == n - 1),
+            .target = if (rounds == n and i + 1 < n) @intCast(i + 1) else 0,
+        };
+    }
+    const machine = d.Machine{ .action_count = 1, .states = identical[0..n], .edges = moves[0..n] };
+    const limits = q.Limits{
+        .max_frontier_bytes = 3 * n * @sizeOf(u32),
+        .max_proof_bytes = n * (@sizeOf(q.Round) + n * @sizeOf(u32)),
+    };
+    var trace = AllocationTrace{};
+    defer trace.events.deinit(alloc);
+    var result = try q.minimize(trace.allocator(), machine, limits);
+    defer result.deinit();
+    try equal(rounds, result.rounds.len);
+    try q.verify(machine, result.machine, result.classes);
+    const output = std.mem.sliceAsBytes(result.machine.states).len +
+        std.mem.sliceAsBytes(result.machine.edges).len;
+    try expect(trace.live - output <= limits.max_proof_bytes);
+    try trace.excludeRetained(result.machine.states);
+    try trace.excludeRetained(result.machine.edges);
+    try trace.expectPeakWithin(limits.max_frontier_bytes + limits.max_proof_bytes);
+}
+
+test "adding the last proof round fits the budget without remap" {
+    for (2..34) |n| try proofPeak(n, n);
+}
+
+test "returning a partially filled proof table fits the budget without remap" {
+    for (3..34) |n| try proofPeak(n, 2);
+}
+
 fn allocationCheck(allocator: std.mem.Allocator) !void {
     var result = try amendments.compile(allocator, 3, .edit, .{});
     defer result.deinit();

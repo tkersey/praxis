@@ -48,14 +48,14 @@ pub const Checkpoint = struct {
 
 pub const Handle = enum(u128) { _ };
 
-var generations: u64 = 0;
+var generation_mutex: std.atomic.Mutex = .unlocked;
+var last_generation: u64 = 0;
 
 fn issue() !u64 {
-    var current = @atomicLoad(u64, &generations, .monotonic);
-    while (true) {
-        const next = try std.math.add(u64, current, 1);
-        current = @cmpxchgWeak(u64, &generations, current, next, .monotonic, .monotonic) orelse return next;
-    }
+    while (!generation_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer generation_mutex.unlock();
+    last_generation = try std.math.add(u64, last_generation, 1);
+    return last_generation;
 }
 
 const State = struct {

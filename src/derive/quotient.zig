@@ -17,13 +17,14 @@ pub const Result = struct {
     machine: d.Machine,
     classes: []const u32,
     rounds: []const Round,
+    round_capacity: usize,
 
     pub fn deinit(self: *Result) void {
         const alloc = self.allocator;
         alloc.free(self.machine.states);
         alloc.free(self.machine.edges);
         for (self.rounds) |round| alloc.free(round.classes);
-        alloc.free(self.rounds);
+        alloc.free(self.rounds.ptr[0..self.round_capacity]);
         self.* = undefined;
     }
 };
@@ -44,14 +45,6 @@ fn start(m: d.Machine, limits: *Limits) Error!void {
 fn row(m: d.Machine, i: usize) []const d.Edge {
     const base = i * m.action_count;
     return m.edges[base..][0..m.action_count];
-}
-
-fn reserveOne(alloc: Allocator, list: anytype, limit: usize) Error!void {
-    const len = list.items.len;
-    if (len >= limit) return error.Exhausted;
-    if (len == list.capacity) {
-        try list.ensureTotalCapacityPrecise(alloc, @min(limit, 2 * len + 1));
-    }
 }
 
 pub fn verify(raw: d.Machine, machine: d.Machine, classes: []const u32) Error!void {
@@ -136,8 +129,10 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
     const scratch = try alloc.alloc(u32, 3 * n);
     defer alloc.free(scratch);
     const classes = scratch[2 * n ..];
+    const replacement_bytes = max_rounds * @sizeOf(Round);
+    const last_growable = (work.max_proof_bytes - replacement_bytes) / round_bytes;
     var rounds: std.ArrayList(Round) = .empty;
-    defer rounds.deinit(alloc);
+    errdefer rounds.deinit(alloc);
     errdefer for (rounds.items) |round| alloc.free(round.classes);
 
     var signatures = Signatures{ .raw = raw, .previous = null };
@@ -147,7 +142,11 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
             try work.charge(n);
             if (std.mem.eql(u32, old, classes)) break;
         }
-        try reserveOne(alloc, &rounds, max_rounds);
+        if (rounds.items.len == max_rounds) return error.Exhausted;
+        if (rounds.items.len == rounds.capacity) {
+            const next = @min(max_rounds, 2 * rounds.capacity + 1);
+            try rounds.ensureTotalCapacityPrecise(alloc, if (next > last_growable) max_rounds else next);
+        }
         try work.charge(n);
         const saved = try alloc.dupe(u32, classes);
         rounds.appendAssumeCapacity(.{ .count = count, .classes = saved });
@@ -179,7 +178,8 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
         .allocator = alloc,
         .machine = machine,
         .classes = final.classes,
-        .rounds = try rounds.toOwnedSlice(alloc),
+        .rounds = rounds.items,
+        .round_capacity = rounds.capacity,
     };
 }
 
@@ -221,9 +221,33 @@ const Pair = struct {
 const Search = struct {
     allocator: Allocator,
     buckets: []u32,
-    queue: std.ArrayList(Pair) = .empty,
+    blocks: [32][]Pair = @splat(&.{}),
+    len: u32 = 0,
     capacity: usize,
     work: Limits,
+
+    fn deinit(self: *Search) void {
+        var n: usize = self.blocks.len;
+        while (n != 0) {
+            n -= 1;
+            if (self.blocks[n].len != 0) self.allocator.free(self.blocks[n]);
+        }
+    }
+
+    const Slot = struct {
+        block: u5,
+        offset: u32,
+
+        fn at(i: u32) Slot {
+            const block = std.math.log2_int(u32, i + 1);
+            return .{ .block = block, .offset = i + 1 - (@as(u32, 1) << block) };
+        }
+    };
+
+    fn get(self: *const Search, i: u32) Pair {
+        const slot = Slot.at(i);
+        return self.blocks[slot.block][slot.offset];
+    }
 
     fn enqueue(self: *Search, left: u32, right: u32, parent: u32, action: u16) Error!void {
         if (left == right) return;
@@ -233,20 +257,25 @@ const Search = struct {
         var j = head.*;
         while (j != none) {
             try self.work.charge(1);
-            const pair = self.queue.items[j];
+            const pair = self.get(j);
             if (pair.lo == lo and pair.hi == hi) return;
             j = pair.next;
         }
-        const len = self.queue.items.len;
-        try reserveOne(self.allocator, &self.queue, self.capacity);
-        self.queue.appendAssumeCapacity(.{ .lo = lo, .hi = hi, .action = action, .parent = parent, .next = head.* });
-        head.* = @intCast(len);
+        if (self.len >= self.capacity) return error.Exhausted;
+        const slot = Slot.at(self.len);
+        if (slot.offset == 0) {
+            const count = @min(self.len + 1, self.capacity - self.len);
+            self.blocks[slot.block] = try self.allocator.alloc(Pair, count);
+        }
+        self.blocks[slot.block][slot.offset] = .{ .lo = lo, .hi = hi, .action = action, .parent = parent, .next = head.* };
+        head.* = self.len;
+        self.len += 1;
     }
 
     fn path(self: *Search, index: u32, last: u16) Error![]const u16 {
         var len: usize = 1;
         var i = index;
-        while (self.queue.items[i].parent != none) : (i = self.queue.items[i].parent) {
+        while (self.get(i).parent != none) : (i = self.get(i).parent) {
             try self.work.charge(1);
             len += 1;
         }
@@ -255,9 +284,9 @@ const Search = struct {
         const actions = try self.allocator.alloc(u16, len);
         actions[len - 1] = last;
         i = index;
-        while (self.queue.items[i].parent != none) : (i = self.queue.items[i].parent) {
+        while (self.get(i).parent != none) : (i = self.get(i).parent) {
             len -= 1;
-            actions[len - 1] = self.queue.items[i].action;
+            actions[len - 1] = self.get(i).action;
         }
         return actions;
     }
@@ -288,11 +317,11 @@ pub fn separate(alloc: Allocator, machine: d.Machine, left: u32, right: u32, lim
         .capacity = @min(limits.max_pairs, none, bytes / @sizeOf(Pair)),
         .work = work,
     };
-    defer search.queue.deinit(alloc);
+    defer search.deinit();
     try search.enqueue(left, right, none, 0);
     var i: u32 = 0;
-    while (i < search.queue.items.len) : (i += 1) {
-        const pair = search.queue.items[i];
+    while (i < search.len) : (i += 1) {
+        const pair = search.get(i);
         const xs = row(machine, pair.lo);
         const ys = row(machine, pair.hi);
         for (xs, ys, 0..) |x, y, a| {

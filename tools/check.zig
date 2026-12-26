@@ -77,6 +77,7 @@ test "every Zig source respects its layer and every case has a build target" {
             if (!mem.endsWith(u8, entry.basename, ".zig")) continue;
             const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, entry.path });
             defer alloc.free(path);
+            mem.replaceScalar(u8, path, std.fs.path.sep, '/');
             errdefer std.debug.print("Checking {s}\n", .{path});
             if (mem.startsWith(u8, path, "test/cases/") and !among(path, @import("suite_list").suites)) return error.UnregisteredSuite;
             const source = try entry.dir.readFileAllocOptions(io, entry.basename, alloc, .unlimited, .of(u8), 0);
