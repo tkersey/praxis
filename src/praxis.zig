@@ -20,7 +20,9 @@ pub const compiler = struct {
 
     pub fn compileScope(alloc: @import("std").mem.Allocator, source: language.Scope, limits: data.DerivationLimits, out: []u8) !ScopedImage {
         var budget = limits;
-        var result = try derive.emit.scoped(alloc, source, &budget);
+        var local: [512]u8 align(@alignOf(quotient.Round)) = undefined;
+        var scratch = @import("std").heap.BufferFirstAllocator.init(&local, alloc);
+        var result = try derive.emit.scoped(scratch.allocator(), source, &budget);
         defer result.deinit();
         const machine = result.machine;
         try budget.charge(1 + 2 * (machine.states.len + machine.edges.len));

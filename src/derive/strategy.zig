@@ -434,7 +434,7 @@ pub const Observation = struct {
         cells: []Cell,
         incompatible: [63]u64 = @splat(0),
         substitutes: [63]u64 = @splat(0),
-        first_only: u64 = 0,
+        exclusive: u64 = 0,
         ceiling: u64,
         output: []Alternative,
         cutoff: u64,
@@ -451,6 +451,7 @@ pub const Observation = struct {
             first_word: u64,
             price: extern struct { best: u64, spent: u64 },
             uses: extern struct { choices: u64 = 0, covering: u64 = 0 },
+            paths: extern struct { choices: u64, possible: u64 },
             bounds: Bounds,
 
             fn cost(self: Cell) ?u64 {
@@ -462,7 +463,21 @@ pub const Observation = struct {
             return &self.cells[Policy.index(self.active, worlds)];
         }
 
+        const Branch = struct {
+            possible: u64,
+            companions: *[63]u64,
+
+            fn combine(self: *Branch, other: u64) void {
+                var left = self.possible;
+                while (left != 0) : (left &= left - 1) self.companions[@ctz(left)] |= other;
+                var right = other;
+                while (right != 0) : (right &= right - 1) self.companions[@ctz(right)] |= self.possible;
+                self.possible |= other;
+            }
+        };
+
         fn propagate(self: *Planner, worlds: u64, probe: Probe, action: union(enum) {
+            branch: *Branch,
             arrival: u64,
             requirements: *Bounds,
         }) void {
@@ -477,6 +492,7 @@ pub const Observation = struct {
                     if (other != child and child & other == child) continue :scan;
                 }
                 switch (action) {
+                    .branch => |branch| branch.combine(state.paths.possible),
                     .arrival => |cost| state.price.spent = @min(state.price.spent, cost),
                     .requirements => |bounds| {
                         bounds.required |= state.bounds.required;
@@ -518,11 +534,9 @@ pub const Observation = struct {
                 }
             }
             var worlds = self.active;
-            self.first_only = self.entry(worlds).uses.choices;
             while (worlds != 0) : (worlds = (worlds - 1) & self.active) {
                 const choices = self.entry(worlds).uses.choices;
                 if (choices == 0) continue;
-                if (worlds != self.active) self.first_only &= ~choices;
                 var remaining = live;
                 while (remaining != 0) : (remaining &= remaining - 1) {
                     const i = @ctz(remaining);
@@ -554,9 +568,32 @@ pub const Observation = struct {
             for (0..self.probes.len) |i| {
                 var rest = self.incompatible[i];
                 while (rest != 0) : (rest &= rest - 1) self.incompatible[@ctz(rest)] |= bit(i);
-                if (self.first_only & bit(i) != 0) self.incompatible[i] |= self.first_only ^ bit(i);
             }
+            self.indexCompanions(representatives);
             return representatives;
+        }
+
+        fn indexCompanions(self: *Planner, representatives: u64) void {
+            var worlds: u64 = 0;
+            var companions: [63]u64 = @splat(0);
+            while (worlds != self.active) {
+                worlds = (worlds -% self.active) & self.active;
+                const state = self.entry(worlds);
+                var choices = state.uses.choices & representatives;
+                state.paths.possible = 0;
+                while (choices != 0) : (choices &= choices - 1) {
+                    const i = @ctz(choices);
+                    var branch = Branch{ .possible = bit(i), .companions = &companions };
+                    self.propagate(worlds, self.probes[i], .{ .branch = &branch });
+                    state.paths.possible |= branch.possible;
+                }
+            }
+            for (0..self.probes.len) |i| {
+                if (representatives & bit(i) == 0) continue;
+                const absent = representatives & ~(companions[i] | bit(i));
+                if (absent != 0) self.exclusive |= bit(i);
+                self.incompatible[i] |= absent;
+            }
         }
 
         fn priorExclusions(priors: []const Alternative, required: u64, available: u64, blocked: u64, found: ?*u64) u64 {
@@ -719,8 +756,8 @@ pub const Observation = struct {
             if (extra == 0) return self.emit(required, live.cost);
             var prior = live.probes;
             if (live.probes < self.cutoff) {
-                if (self.first_only & extra != 0) {
-                    prior = self.first_only;
+                if (self.exclusive & extra != 0) {
+                    prior = self.exclusive;
                 } else _ = priorExclusions(self.output[0..self.count], live.probes, live.probes, 0, &prior);
             }
             const split = std.math.floorPowerOfTwo(u64, prior & extra);

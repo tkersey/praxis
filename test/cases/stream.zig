@@ -807,3 +807,25 @@ test "fixed buffer reuse after persistent sessions in either call order" {
         }
     }
 }
+
+test "persistent handler alignment preserves a live prefix across retries" {
+    var bytes: [1024]u8 align(16) = undefined;
+    for ([_]stream.Order{ .oldest_first, .newest_first }) |order| {
+        for (0..8) |prefix| {
+            var region = std.heap.FixedBufferAllocator.init(&bytes);
+            const keep = try region.allocator().alloc(u8, prefix);
+            @memset(keep, 0xa5);
+            for (0..200) |i| {
+                const session = try S.compile(region.allocator(), pair[0..1], .{ .latest_switch = null, .order = order }, .{});
+                if (i == 0) {
+                    while (session.push(0)) {} else |err| try equal(error.OutOfMemory, err);
+                    try session.seal(.{ .first = 0, .second = 0, .after = 0, .seed = 1 });
+                    try equal(1, (try session.reply(bytes.len)).terminal);
+                }
+                session.deinit();
+                try equal(prefix, region.end_index);
+                for (keep) |byte| try equal(0xa5, byte);
+            }
+        }
+    }
+}

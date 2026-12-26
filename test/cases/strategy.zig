@@ -1259,3 +1259,49 @@ test "E3 preferred item or fallback with one early or late membership read" {
     try equal(6, best[0]);
     try equal(8, best[1]);
 }
+
+test "§7.3 mandatory free observations preserve exclusions and independent branches" {
+    var scratch: [4096]s.Step = undefined;
+    var output: [10]s.Alternative = undefined;
+    const fork = s.Observation{ .allowed = &.{ 1, 2, 4, 8 }, .goal = .full_menu };
+    const policy = try fork.plans(15, &.{
+        .{ .price = 0, .outcomes = &.{ 3, 12 } },
+        .{ .price = 1, .outcomes = &.{ 1, 2, 12 } },
+        .{ .price = 1, .outcomes = &.{ 3, 4, 8 } },
+    }, 1, 8, &scratch, &output);
+    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 7, .cost = 1 }}, policy.alternatives);
+
+    const problem = s.Observation{ .allowed = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 2 }, .goal = .one };
+    var halves: [22]u64 = undefined;
+    var count: usize = 0;
+    for (1..128) |x| {
+        if (@popCount(x) != 4) continue;
+        halves[count..][0..2].* = .{ 255 ^ x, x };
+        count += 2;
+        if (count == halves.len) break;
+    }
+    var probes: [23]s.Probe = undefined;
+    var rows: [probes.len][24]u64 = undefined;
+    probes[0] = .{ .price = 0, .outcomes = &.{ 1023, 1024, 2048 } };
+    for ([_]usize{ 3, 7, 10 }) |pairs| {
+        const n = 3 + 2 * pairs;
+        for ([_]u64{ 256, 512 }, 1..) |single, i| {
+            rows[i][0..2].* = .{ 1023 ^ single, 3072 };
+            for (halves[0 .. n - 1], 2..) |x, j| rows[i][j] = x | single;
+            probes[i] = .{ .price = 1, .outcomes = rows[i][0 .. n + 1] };
+        }
+        for (halves[0 .. 2 * pairs], 3..) |x, i| {
+            rows[i][0..4].* = .{ x | 256, x | 512, 255, 3072 };
+            probes[i] = .{ .price = 2, .outcomes = rows[i][0..4] };
+        }
+        const base = try problem.plans(1023, probes[1..n], 5, bit(n - 1), &scratch, &output);
+        try equal(pairs, base.alternatives.len);
+        const extended = try problem.plans(4095, probes[0..n], 5, bit(n), &scratch, &output);
+        try equal(bit(n), extended.checked);
+        try equal(pairs, extended.alternatives.len);
+        for (extended.alternatives, 0..) |answer, i| {
+            try equal(s.Alternative{ .probes = 1 | (3 * bit(3 + 2 * i)), .cost = 4 }, answer);
+        }
+        try expect(extended.visited <= 2 * base.visited);
+    }
+}

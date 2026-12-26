@@ -72,3 +72,22 @@ test "equal answers do not identify a receiver when the observer can see the ins
     try fails(error.Exhausted, p.compiler.compileScope(alloc, source, .{ .max_work = 0 }, &bytes));
     try fails(error.ShortOutput, p.compiler.compileScope(alloc, source, .{}, bytes[0..1]));
 }
+
+test "scoped scratch is reusable after short output and exhausted derivation" {
+    var storage: [256]u8 align(16) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&storage);
+    const scratch = region.allocator();
+    for ([_]bool{ false, true }) |show| {
+        const source = p.language.Scope{ .handlers = .{ 1, 1, 1 }, .target = .scoped, .show_receiver = show };
+        var out: [512]u8 = @splat(0xa5);
+        try fails(error.ShortOutput, p.compiler.compileScope(scratch, source, .{}, out[0..1]));
+        try equal(0, region.end_index);
+        try fails(error.Exhausted, p.compiler.compileScope(scratch, source, .{ .max_work = 30 }, &out));
+        for (out) |byte| try equal(0xa5, byte);
+        const compiled = try p.compiler.compileScope(scratch, source, .{}, &out);
+        const plan = try p.check.admit(alloc, compiled.bytes, compiled.entry.identity, .{});
+        defer plan.deinit();
+        _ = try p.run.enter(plan, compiled.entry);
+        try equal(0, region.end_index);
+    }
+}

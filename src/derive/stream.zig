@@ -394,6 +394,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         const Node = struct { symbol: u8, next: ?*Node = null };
         const Stack = struct {
             handlers: []const Handler,
+            allocation_len: usize,
             first: ?*Node = null,
             last: ?*Node = null,
 
@@ -464,23 +465,23 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             pub fn deinit(self: *Session) void {
                 const owner = self.state();
                 const alloc = owner.allocator;
-                const handlers = switch (owner.machine) {
+                const storage = switch (owner.machine) {
                     .table => |*t| blk: {
                         t.code.freeRows();
-                        break :blk t.code.handlers;
+                        break :blk std.mem.sliceAsBytes(t.code.handlers);
                     },
                     .window => |*w| blk: {
                         alloc.free(w.buffer);
                         w.code.freeRows();
-                        break :blk w.code.handlers;
+                        break :blk std.mem.sliceAsBytes(w.code.handlers);
                     },
                     .persistent => |*stack| blk: {
                         stack.freeNodes(alloc, owner.contract.order);
-                        break :blk stack.handlers;
+                        break :blk std.mem.sliceAsBytes(stack.handlers).ptr[0..stack.allocation_len];
                     },
                 };
                 alloc.destroy(owner);
-                alloc.free(handlers);
+                alloc.free(storage);
             }
 
             pub fn representation(self: *Session) Representation {
@@ -650,7 +651,12 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 }
             }
             const owned = try allocator.alloc(Handler, handlers.len);
-            errdefer allocator.free(owned);
+            var storage = std.mem.sliceAsBytes(owned);
+            errdefer allocator.free(storage);
+            if (first == null) {
+                const padding = std.mem.alignPointerOffset(storage.ptr + storage.len, @alignOf(Owner)) orelse 0;
+                if (padding != 0 and allocator.resize(storage, storage.len + padding)) storage.len += padding;
+            }
             switch (source) {
                 .direct => @memcpy(owned, handlers),
                 .generator => |mapping| for (owned, handlers) |*row, *handler| {
@@ -659,7 +665,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             }
             const owner = try allocator.create(Owner);
             errdefer allocator.destroy(owner);
-            var machine = Machine{ .persistent = .{ .handlers = owned } };
+            var machine = Machine{ .persistent = .{ .handlers = owned, .allocation_len = storage.len } };
             if (first) |shape| {
                 if (bounded(allocator, owned, contract.latest_switch.?, contract.order, shape, limits)) |finite| {
                     machine = finite;
