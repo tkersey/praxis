@@ -1032,6 +1032,7 @@ test "§7.3 disjoint pair search preserves solutions across redundant and mixed 
         try expect(priced.visited <= (n + 1) * (n + 1));
         try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, priced.alternatives);
         try compareFreeAnswers(probes[0..n]);
+        try compareRepeatedWorld(probes[0..n]);
         extended[0].outcomes = &nested;
         for (0..2) |_| {
             const redundant = try problem.plans(511, extended[0..n], 2, bit(n), &steps, &other);
@@ -1052,6 +1053,51 @@ test "§7.3 disjoint pair search preserves solutions across redundant and mixed 
     try equal(.exact, possible.status());
     try equal(1, possible.alternatives.len);
     try equal(s.Alternative{ .probes = 511, .cost = 3 }, possible.alternatives[0]);
+}
+
+fn compareRepeatedWorld(pairs: []const s.Probe) !void {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 9 }, .goal = .full_menu };
+    var probes: [63]s.Probe = undefined;
+    var rows: [62][5]u64 = undefined;
+    var free: [63]u64 = undefined;
+    for (pairs, 0..) |probe, i| {
+        rows[i] = probe.outcomes[0..5].*;
+        rows[i][4] |= 512;
+        free[i + 1] = rows[i][4];
+        probes[i + 1] = .{ .outcomes = &rows[i], .price = probe.price };
+    }
+    const n = pairs.len + 1;
+    probes[0] = .{ .outcomes = free[0..n], .price = 0 };
+    var steps: [1024]s.Step = undefined;
+    var output: [31]s.Alternative = undefined;
+    for ([_]u64{ 1023, 511, 767 }) |answer| {
+        free[0] = answer;
+        const plans = try problem.plans(1023, probes[0..n], 2, bit(n), &steps, &output);
+        try equal(.exact, plans.status());
+        try equal(pairs.len / 2, plans.alternatives.len);
+        for (plans.alternatives, 0..) |choice, i| {
+            try equal(s.Alternative{ .probes = 3 * bit(2 * i + 1), .cost = 2 }, choice);
+        }
+        try expect(plans.visited <= n * n);
+    }
+}
+
+test "equal menus still need different observations after distinct answers" {
+    const probes = [_]s.Probe{
+        .{ .outcomes = &.{ 5, 2 }, .price = 2 },
+        .{ .outcomes = &.{ 6, 1 }, .price = 3 },
+    };
+    var steps: [8]s.Step = undefined;
+    var output: [3]s.Alternative = undefined;
+    for ([_]s.Goal{ .one, .full_menu }) |goal| {
+        const problem = s.Observation{ .allowed = &.{ 1, 1, 2 }, .goal = goal };
+        const plans = try problem.plans(7, &probes, 5, 4, &steps, &output);
+        try equal(.exact, plans.status());
+        try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 3, .cost = 5 }}, plans.alternatives);
+        const policy = try problem.policy(7, &probes, 3, &steps);
+        try equal(1, (try policy.lookup(5)).probe.index);
+        try equal(0, (try policy.lookup(6)).probe.index);
+    }
 }
 
 fn compareFreeAnswers(pairs: []const s.Probe) !void {

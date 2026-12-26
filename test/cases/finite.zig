@@ -491,3 +491,24 @@ test "K equal witness counts cannot justify a different assignment or stale supp
     std.mem.reverse(@TypeOf(mutant[0]), &mutant);
     try fails(error.NoncanonicalOrder, Pair.restore(uses, mutant));
 }
+
+test "two wide evidence rows keep each label attached to its use" {
+    const width = 65536;
+    const T = e.Transport(2, width);
+    const uses = [2]e.Use{ use(7, 9), use(7, 2) };
+    var whole: T.Whole = undefined;
+    for (0..width) |i| {
+        whole[2 * i] = @truncate(i);
+        whole[2 * i + 1] = @truncate(i >> 3);
+    }
+    const local = try T.abstract(uses, whole);
+    try deep(uses[1], local.rows[0].use);
+    try deep(uses[0], local.rows[1].use);
+    const restored = try T.restore(uses, try local.freeze());
+    const reversed = try restored.evaluate(.{ uses[1], uses[0] });
+    for (0..width) |i| {
+        try equal(whole[2 * i + 1], reversed[2 * i]);
+        try equal(whole[2 * i], reversed[2 * i + 1]);
+    }
+    try fails(error.DuplicateUse, T.abstract(.{ uses[0], uses[0] }, whole));
+}

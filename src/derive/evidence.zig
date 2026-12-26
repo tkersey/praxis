@@ -63,7 +63,7 @@ pub fn Transport(comptime n: usize, comptime middle: usize) type {
 
         fn canonical(rows: [n]Local) Error!Self {
             var local: Self = .{ .rows = rows };
-            std.mem.sort(Local, &local.rows, {}, Local.lessThan);
+            std.mem.sortUnstable(Local, &local.rows, {}, Local.lessThan);
             try local.validate();
             return local;
         }

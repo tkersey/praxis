@@ -460,6 +460,30 @@ pub const Observation = struct {
             }
         };
 
+        fn reduceWorlds(self: *Planner, selected: u64) void {
+            const worlds = self.active;
+            var remaining = worlds;
+            while (remaining != 0) : (remaining &= remaining - 1) {
+                const i = @ctz(remaining);
+                var witnesses: u64 = 0;
+                var others = self.active & ~bit(i);
+                while (others != 0) : (others &= others - 1) {
+                    const j = @ctz(others);
+                    if (self.problem.allowed[i] == self.problem.allowed[j]) witnesses |= bit(j);
+                }
+                var probes = selected;
+                while (witnesses != 0 and probes != 0) : (probes &= probes - 1) {
+                    for (self.probes[@ctz(probes)].outcomes) |answer| {
+                        if (answer & bit(i) == 0 or answer & witnesses == witnesses) continue;
+                        if (self.problem.menu(answer & worlds) == 0) witnesses &= answer;
+                        if (witnesses == 0) break;
+                    }
+                }
+                if (witnesses != 0) self.active &= ~bit(i);
+            }
+            self.cells.len = Policy.requiredSteps(self.active) catch unreachable;
+        }
+
         fn entry(self: *Planner, worlds: u64) *Cell {
             return &self.cells[Policy.index(self.active, worlds)];
         }
@@ -853,6 +877,7 @@ pub const Observation = struct {
         }
         if (available != 0) {
             defer @memset(table.steps, .impossible);
+            planner.reduceWorlds(available);
             if (planner.affordable(0, available, true)) |live| {
                 planner.block(0, live.probes, live);
                 for (planner.substitutes, 0..) |source, i| {
