@@ -68,6 +68,9 @@ pub fn build(b: *Build) void {
     const reference = b.step("test-oracle", "Run the literal source semantics in isolation");
     runTests(b, reference, oracle);
     for ([_]*Build.Step{ kernel, boundary, lineage }) |s| s.dependOn(reference);
+    const context = b.step("test-context", "Check finite witnesses for retained context");
+    context.dependOn(reference);
+    all.dependOn(context);
     const strategy = b.step("test-strategy", "Check decentralized strategies and probes");
     const stream = b.step("test-stream", "Check delayed interpretation and change of handler");
     const protocol = b.step("test-protocol", "Check serialized runtime against source histories");
@@ -77,7 +80,21 @@ pub fn build(b: *Build) void {
     all.dependOn(strategy);
     all.dependOn(stream);
     const Suite = struct { *Build.Step, []const u8 };
-    const suites = [_]Suite{ .{ kernel, "finite" }, .{ kernel, "transposition" }, .{ boundary, "boundary" }, .{ boundary, "amendments" }, .{ strategy, "strategy" }, .{ stream, "stream" }, .{ protocol, "lineage" }, .{ lineage, "scoped" }, .{ lineage, "owner" }, .{ lineage, "wire" } };
+    const suites = [_]Suite{
+        .{ kernel, "finite" },
+        .{ kernel, "transposition" },
+        .{ boundary, "boundary" },
+        .{ boundary, "amendments" },
+        .{ strategy, "strategy" },
+        .{ stream, "stream" },
+        .{ protocol, "lineage" },
+        .{ lineage, "scoped" },
+        .{ lineage, "owner" },
+        .{ lineage, "wire" },
+        .{ context, "context_late" },
+        .{ context, "context_choice" },
+        .{ context, "context_coordination" },
+    };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {
         const path = b.fmt("test/cases/{s}.zig", .{suite[1]});
