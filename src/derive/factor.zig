@@ -49,6 +49,10 @@ const Port = struct {
     fn items(self: *const Port) []const u64 {
         return self.questions[0..self.len];
     }
+
+    fn fitsWidth(self: *const Port, mask: u64) bool {
+        return self.len == 64 or mask < bit(self.len);
+    }
 };
 
 pub const Separation = struct {
@@ -63,7 +67,7 @@ pub const Lift = struct {
     rows: [64]u64 = @splat(0),
 
     pub fn groups(self: *const Lift) []const u64 {
-        return self.rows[0..self.target.len];
+        return self.rows[0..@min(self.target.len, self.rows.len)];
     }
 
     pub fn support(self: *const Lift) u64 {
@@ -72,12 +76,19 @@ pub const Lift = struct {
         return mask;
     }
 
+    fn validate(self: *const Lift) Error!void {
+        if (self.source.len > 64 or self.target.len > 64) return error.TooManyQuestions;
+        for (self.groups(), self.target.items()) |row, demand| {
+            if (!self.source.fitsWidth(row)) return error.InvalidCover;
+            if (unionOf(self.source.items(), row) != demand) return error.InvalidCover;
+        }
+    }
+
     pub fn decode(self: *const Lift, observed: u64, available: u64) Error!u64 {
+        try self.validate();
         const needed = self.support();
         if (!coversDemand(available, needed)) return error.MissingSupport;
-        if (self.source.len < 64 and observed >= bit(self.source.len)) {
-            return error.UnreachableInput;
-        }
+        if (!self.source.fitsWidth(observed)) return error.UnreachableInput;
         const known = unionOf(self.source.items(), observed & needed);
         const possible = try answers(known, self.source.items());
         if ((possible ^ observed) & needed != 0) return error.UnreachableInput;
@@ -85,6 +96,8 @@ pub const Lift = struct {
     }
 
     pub fn then(self: *const Lift, next: *const Lift) Error!Lift {
+        try self.validate();
+        try next.validate();
         if (!std.mem.eql(u64, self.target.items(), next.source.items())) {
             return error.IncompatiblePorts;
         }
@@ -96,14 +109,14 @@ pub const Lift = struct {
     }
 
     pub fn select(self: *const Lift, rows: []const u64) Error!Lift {
+        try self.validate();
         if (rows.len != self.target.len) return error.InvalidCover;
         var chosen = self.*;
         for (rows, 0..) |selection, y| {
             if (!coversDemand(self.rows[y], selection)) return error.InvalidCover;
-            const covered = unionOf(self.source.items(), selection);
-            if (covered != self.target.questions[y]) return error.InvalidCover;
             chosen.rows[y] = selection;
         }
+        try chosen.validate();
         return chosen;
     }
 };

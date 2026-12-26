@@ -242,6 +242,7 @@ pub const Problem = struct {
         var pairs: [64]u64 = @splat(0);
         if (worlds) |allowed| {
             if (allowed.len == 0) return error.NoCoverage;
+            if (allowed.len > limits.tuples or allowed.len > limits.work) return error.Inconclusive;
             for (allowed) |world| {
                 if (world.prefix >= 64 or world.suffix >= 64 or
                     self.prefix.mask & bit(world.prefix) == 0 or
@@ -347,7 +348,11 @@ pub const Projection = struct {
     pub fn advance(self: *Projection, limits: Limits) Error!Family {
         if (limits.bytes < @sizeOf(Projection)) return error.Inconclusive;
         const h = self.source.hom;
-        if (h.to.size <= 1) return self.source;
+        if (h.to.size <= 1) {
+            self.candidate = h.to.size;
+            self.answer = self.source;
+            return self.answer;
+        }
         const size = try h.count();
         const end: u8 = @as(u8, 1) << @intCast(h.from.size);
         var budget = limits;

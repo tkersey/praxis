@@ -16,7 +16,7 @@ const Rows = struct {
             var target: [4]u64 = undefined;
             for (demands, 0..) |demand, y| target[y] = demand;
             const cover = (try factor.lift(&.{ 1, 2, 4, 8 }, &target)).exact;
-            for (0..16) |s| rows.menus[x * 16 + s] = @intCast(try cover.decode(s, 15));
+            for (0..16) |s| rows.menus[x * 16 + s] = @intCast(try factor.answers(s, cover.groups()));
             for (cover.groups(), 0..) |group, y| {
                 rows.outputs[x][y] = .{ @truncate(group >> 1), @truncate(group >> 3) };
             }

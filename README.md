@@ -67,11 +67,19 @@ For two identical inner functions, observing only the answer permits three state
 
 `compiler.compile` uses one logical work budget for source binding, port derivation, emission, refinement and the final simulation. It charges instruction visits, finite table coordinates, states, transitions and refinement work. The checker evaluates the 32 input triples directly and reuses those scalar answers across permission masks. Cancellation and exhaustion discard the candidate. The original term can still run. These counts describe logical operations, independent of elapsed time.
 
-Emission writes directly into open, armed and terminal row ranges in discovery order. The refinement frontier needs three u32 arrays over the reachable states. Separate limits cover states, edges, proof storage and separator pairs. The frontier and proof limits count peak live allocation requests in those categories, including overlapping buffers. They exclude allocator bookkeeping, stack space and the emitted machine. Pair search grows in separate blocks. Refinement reserves room for a replacement descriptor array before each growth and returns the initialized prefix without copying it. `Plans.checked` counts the covered prefix of probe subsets, including supersets ruled out by a smaller sufficient choice. `Plans.visited` counts the subsets the loop actually visited.
+Emission writes directly into open, armed and terminal row ranges in discovery order. The refinement frontier needs three u32 arrays over the reachable states. Separate limits cover states, edges, proof storage and separator pairs. The frontier and proof limits count peak live allocation requests in those categories, including overlapping buffers. They exclude allocator bookkeeping, stack space and the emitted machine. Pair search grows in separate blocks. Refinement reserves room for a replacement descriptor array before each growth and returns the initialized prefix without copying it.
+
+`Problem.start` charges one tuple and one work unit per supplied world before deduplication. Each `advance` call gets a fresh budget for the remaining search over distinct worlds.
+
+Probe sets are ordered by numeric mask. `Plans.checked` counts the prefix covered within `max_sets`, stopping before the first minimum that cannot fit in the output. `Plans.visited` counts calls to the solver. Adding probes cannot increase the best achievable cost, so an unaffordable set rules out every subset. A sufficient set rules out every strict superset as a minimum. The search can still take exponential time.
 
 `Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
 
-Start a finite stream with `Table.initial()`. Each `push` returns a summary that carries its table’s identity through the next push or answer. Independently deriving the same table preserves that identity. A different switch limit, call order or handler family requires a new summary. Do not relabel an old class when changing interpretation.
+Start a finite stream with `Table.initial()`. Each `push` returns a summary that carries its table’s identity through the next push or answer. Independently deriving the same table preserves that identity. A different switch limit, call order or handler family requires a new summary. Treat the table as read-only until deinitialization.
+
+The stream optimizer caps each row, row array and window at one quarter of the address space to leave room for scratch storage and growth. Its class index also respects the hash table’s load and capacity limits. When neither finite representation fits those limits, `Stream.compile` reports `DerivationLimit` and `Stream.lower` can retain the pending calls under the original switch bound. Allocation failure still propagates.
+
+Use each stream session from one caller at a time. During a persistent push, an allocator callback cannot seal, park or push the session. A failed allocation leaves it open with the prior history intact. Deinitialize only after all calls and callbacks have returned.
 
 ## Trust and scope
 

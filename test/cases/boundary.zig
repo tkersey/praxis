@@ -127,6 +127,65 @@ test "A1 an empty conjunction is legal only for covered demands" {
     try witness(&.{3}, &.{1}, &histories, wrong_way);
 }
 
+test "A1 default rows can only answer empty demands" {
+    const identity = (try factor.lift(&.{1}, &.{1})).exact;
+    const missing = factor.Lift{ .source = identity.source, .target = identity.target };
+    try expectError(error.InvalidCover, missing.decode(0, 0));
+    try expectError(error.MissingSupport, identity.decode(0, 0));
+    const empty = (try factor.lift(&.{0}, &.{0})).exact;
+    const constant = factor.Lift{ .source = empty.source, .target = empty.target };
+    try equal(1, try constant.decode(0, 0));
+    try expectError(error.MissingSupport, empty.decode(0, 0));
+}
+
+test "A1 public rows must agree with direct answers before decoding, narrowing or composition" {
+    for (0..16) |i| {
+        const source = questions(2, 4, i);
+        const before = (try factor.lift(&source, &source)).exact;
+        for ([_]u64{ 1, 2, 3, 0 }) |demand| {
+            const target = [_]u64{demand};
+            const discard = (try factor.lift(&target, &.{})).exact;
+            var route = factor.Lift{ .source = before.source, .target = discard.source };
+            for (0..8) |row| {
+                route.rows[0] = row;
+                const exact = for (0..4) |history| {
+                    const observed = direct(history, &source);
+                    if (direct(observed, &.{row}) != direct(history, &target)) break false;
+                } else true;
+                if (exact) {
+                    for (0..4) |history| {
+                        const observed = direct(history, &source);
+                        try equal(direct(history, &target), try route.decode(observed, row));
+                    }
+                    if (row != 0) try expectError(error.MissingSupport, route.decode(0, 0));
+                    continue;
+                }
+                try expectError(error.InvalidCover, route.decode(0, 0));
+                try expectError(error.InvalidCover, route.select(&.{row & 3}));
+                try expectError(error.InvalidCover, before.then(&route));
+                try expectError(error.InvalidCover, route.then(&discard));
+            }
+        }
+    }
+}
+
+test "A1 every public row and both port lengths must fit their domains" {
+    const identity = (try factor.lift(&.{ 1, 2 }, &.{ 1, 2 })).exact;
+    var invalid = identity;
+    invalid.rows[1] |= bit(63);
+    try expectError(error.InvalidCover, invalid.decode(3, all));
+    try expectError(error.InvalidCover, invalid.select(identity.groups()));
+    invalid = identity;
+    invalid.source.len = 65;
+    try expectError(error.TooManyQuestions, invalid.decode(0, 0));
+    try expectError(error.TooManyQuestions, identity.then(&invalid));
+    invalid = identity;
+    invalid.target.len = 65;
+    try expectError(error.TooManyQuestions, invalid.decode(0, 0));
+    try expectError(error.TooManyQuestions, invalid.then(&identity));
+    try expectError(error.TooManyQuestions, invalid.select(&.{}));
+}
+
 test "A2 comparison over all ports when a and b always co-occur" {
     var decodable: usize = 0;
     var impossible: usize = 0;

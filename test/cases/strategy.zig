@@ -492,6 +492,104 @@ test "§7.3 dominated probe sets do not require a scan of their numeric interval
     }
 }
 
+test "§7.3 unaffordable and impossible plans rule out whole blocks of probe sets" {
+    const problem = s.Observation{ .allowed = &.{ 3, 5 }, .goal = .full_menu };
+    var probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 2 }, .price = 1 });
+    var steps: [8]s.Step = undefined;
+    var output: [1]s.Alternative = undefined;
+    for ([_]usize{ 20, 63 }) |n| {
+        const all = try problem.plans(3, probes[0..n], 0, bit(n), &steps, &output);
+        try equal(.exact, all.status());
+        try equal(bit(n), all.checked);
+        try equal(0, all.alternatives.len);
+        try expect(all.visited <= 2 * n);
+    }
+    const three = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
+    @memset(&probes, .{ .outcomes = &.{ 1, 6 }, .price = 0 });
+    for ([_]u64{ bit(62) - 3, bit(63) }) |limit| {
+        const none = try three.plans(7, &probes, 0, limit, &steps, &output);
+        try equal(limit, none.checked);
+        try equal(0, none.alternatives.len);
+        try expect(none.visited <= 4 * probes.len);
+    }
+    @memset(&probes, .{ .outcomes = &.{ 1, 2, 3 }, .price = 0 });
+    for ([_]usize{ 0, 62 }) |index| {
+        const blind = probes[index];
+        probes[index] = .{ .outcomes = &.{ 1, 2 }, .price = 0 };
+        const sole = try problem.plans(3, &probes, 0, bit(63), &steps, &output);
+        try equal(.exact, sole.status());
+        try expect(sole.visited <= 2 * probes.len);
+        try equal(1, sole.alternatives.len);
+        try equal(s.Alternative{ .probes = bit(index), .cost = 0 }, sole.alternatives[0]);
+        probes[index] = blind;
+    }
+}
+
+test "§7.3 the only sufficient pair can lie anywhere among 63 probes" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
+    var steps: [8]s.Step = undefined;
+    var output: [1]s.Alternative = undefined;
+    for ([_]usize{ 12, 63 }) |n| for ([_][2]usize{
+        .{ 0, 1 }, .{ 0, n - 1 }, .{ n / 2, n - 1 }, .{ n - 2, n - 1 },
+    }) |pair| {
+        var probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 6 }, .price = 5 });
+        probes[pair[0]] = .{ .outcomes = &.{ 1, 6 }, .price = 2 };
+        probes[pair[1]] = .{ .outcomes = &.{ 2, 5 }, .price = 3 };
+        const mask = bit(pair[0]) | bit(pair[1]);
+        const sole = try problem.plans(7, probes[0..n], 5, bit(n), &steps, &output);
+        try equal(.exact, sole.status());
+        try expect(sole.visited <= 4 * n);
+        try equal(1, sole.alternatives.len);
+        try equal(s.Alternative{ .probes = mask, .cost = 5 }, sole.alternatives[0]);
+        const blocked = try problem.plans(7, probes[0..n], 5, bit(n), &steps, output[0..0]);
+        try equal(mask, blocked.checked);
+        try equal(.partial, blocked.status());
+        try equal(0, blocked.alternatives.len);
+    };
+}
+
+test "§7.3 every prefix, output limit and price agrees with the direct three-world alternatives" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
+    const probes = [_]s.Probe{
+        .{ .outcomes = &.{ 1, 6 }, .price = 4 },
+        .{ .outcomes = &.{ 2, 5 }, .price = 2 },
+        .{ .outcomes = &.{ 1, 6 }, .price = 0 },
+        .{ .outcomes = &.{ 4, 3 }, .price = 2 },
+        .{ .outcomes = &.{ 1, 2, 4 }, .price = 1 },
+        .{ .outcomes = &.{ 3, 4, 7 }, .price = 0 },
+    };
+    const by_price = [_]s.Alternative{
+        .{ .probes = 16, .cost = 1 }, .{ .probes = 6, .cost = 2 },
+        .{ .probes = 12, .cost = 2 }, .{ .probes = 10, .cost = 4 },
+        .{ .probes = 3, .cost = 6 },  .{ .probes = 9, .cost = 6 },
+    };
+    var steps: [8]s.Step = undefined;
+    var output: [by_price.len]s.Alternative = undefined;
+    const total = bit(probes.len);
+    for (0..7) |ceiling| for (0..total + 2) |budget| for (0..output.len + 1) |cap| {
+        const plans = try problem.plans(7, &probes, ceiling, budget, &steps, output[0..cap]);
+        var checked: usize = 0;
+        var count: usize = 0;
+        scan: while (checked < @min(total, budget)) : (checked += 1) {
+            for (by_price) |choice| {
+                if (choice.probes != checked or choice.cost > ceiling) continue;
+                if (count == cap) break :scan;
+                count += 1;
+            }
+        }
+        try equal(checked, plans.checked);
+        try equal(total, plans.total);
+        try expect(plans.visited <= @min(total, budget));
+        try equal(count, plans.alternatives.len);
+        var index: usize = 0;
+        for (by_price) |choice| {
+            if (choice.probes >= checked or choice.cost > ceiling) continue;
+            try equal(choice, plans.alternatives[index]);
+            index += 1;
+        }
+    };
+}
+
 test "§7.3 adaptive probes price the worst required path and retain the zero-probe solution" {
     var problem = s.Observation{ .allowed = &.{ 3, 5, 9, 17 }, .goal = .one };
     const probes = [_]s.Probe{

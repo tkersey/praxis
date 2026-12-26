@@ -415,6 +415,83 @@ test "admission, class and resource errors stay explicit" {
     try reject(error.CapacityExceeded, zero.extend(1));
 }
 
+fn expectPersistentLimit(cap: usize, limits: stream.Limits) !void {
+    const Unit = stream.Stream(1, 1);
+    const one = [_]Unit.Handler{.{.{0}}};
+    var storage: [4096]u8 = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&storage);
+    const alloc = region.allocator();
+    try reject(error.DerivationLimit, Unit.compile(alloc, &one, .{ .latest_switch = cap }, limits));
+    const session = try Unit.lower(alloc, .{ .body = .{ .{ .consume = .{0} }, .previous } }, &one, .{ .latest_switch = cap }, limits);
+    defer session.deinit();
+    try equal(.persistent, session.representation());
+    try session.push(0);
+    try session.seal(.{ .first = 0, .second = 0, .after = cap, .seed = 0 });
+    try equal(.pending, try session.reply(0));
+    try equal(0, (try session.reply(1)).terminal);
+}
+
+test "a window cannot occupy the entire address space" {
+    const max = std.math.maxInt(usize);
+    try expectPersistentLimit(max, .{ .max_window_bytes = max });
+}
+
+test "a coordinate row and its scratch space must fit together" {
+    const max = std.math.maxInt(usize);
+    for ([_]usize{ max - 1, max / 2 }) |cap| {
+        try expectPersistentLimit(cap, .{ .max_coordinates = max, .max_work = max });
+    }
+}
+
+const SealOnAllocation = struct {
+    session: ?*S.Session = null,
+    result: ?(stream.Error!void) = null,
+    fail: bool,
+
+    const query: S.Query = .{ .first = identity, .second = parity, .after = 0, .seed = 0 };
+
+    fn allocator(self: *SealOnAllocation) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = acquire,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = release,
+        } };
+    }
+
+    fn acquire(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *SealOnAllocation = @ptrCast(@alignCast(ctx));
+        if (self.session) |session| {
+            self.session = null;
+            self.result = session.seal(query);
+            if (self.fail) return null;
+        }
+        return testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn release(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(bytes, alignment, ra);
+    }
+};
+
+test "a persistent push excludes reentrant sealing even when allocation fails" {
+    const generator = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    for ([_]bool{ false, true }) |fail| {
+        var probe = SealOnAllocation{ .fail = fail };
+        const session = try S.lower(probe.allocator(), generator, &handlers, .{ .latest_switch = 0 }, .{ .max_classes = 0 });
+        defer session.deinit();
+        try equal(.persistent, session.representation());
+        probe.session = session;
+        if (fail) try reject(error.OutOfMemory, session.push(1)) else try session.push(1);
+        try reject(error.WrongPhase, probe.result orelse return error.MissingCallback);
+        if (fail) try session.push(1);
+        try session.seal(SealOnAllocation.query);
+        try equal(.pending, try session.reply(0));
+        try equal(1, (try session.reply(1)).terminal);
+        try reject(error.WrongPhase, session.reply(1));
+    }
+}
+
 test "a failed push leaves accepted calls and the one terminal right intact" {
     var local = handlers;
     var failing = testing.FailingAllocator.init(testing.allocator, .{});

@@ -1,6 +1,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const max_block = std.math.maxInt(usize) / 4;
+const slot_bytes = 1 + @sizeOf([]const u8) + @sizeOf(u32);
+const max_slots = std.math.floorPowerOfTwo(u32, @min(std.math.maxInt(u32), max_block / slot_bytes));
+const max_index_rows: u32 = @intCast(@as(u64, max_slots) * std.hash_map.default_max_load_percentage / 100);
+
+fn wrap(head: usize, offset: usize, size: usize) usize {
+    const tail = size - head;
+    return if (offset < tail) head + offset else offset - tail;
+}
+
 pub const Order = enum { newest_first, oldest_first };
 pub const Visibility = enum { terminal, terminal_and_work };
 pub const Contract = struct {
@@ -93,17 +103,22 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             handlers: []const Handler,
             cap: usize,
             order: Order,
-            rows: std.ArrayList(Row) = .empty,
+            rows: []const Row,
+            capacity: usize,
+
+            fn freeRows(self: *const Table) void {
+                for (self.rows) |row| self.allocator.free(row.answers);
+                self.allocator.free(self.rows.ptr[0..self.capacity]);
+            }
 
             pub fn deinit(self: *Table) void {
-                for (self.rows.items) |row| self.allocator.free(row.answers);
-                self.rows.deinit(self.allocator);
+                self.freeRows();
                 self.allocator.free(self.handlers);
                 self.* = undefined;
             }
 
             pub fn count(self: *const Table) usize {
-                return self.rows.items.len;
+                return self.rows.len;
             }
 
             pub fn initial(self: *const Table) Summary {
@@ -113,7 +128,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             fn rowFor(self: *const Table, summary: Summary) Error!*const Row {
                 if (!std.mem.eql(u8, &summary.origin, &self.origin)) return error.IncompatibleSummary;
                 if (summary.class >= self.count()) return error.InvalidClass;
-                return &self.rows.items[summary.class];
+                return &self.rows[summary.class];
             }
 
             pub fn push(self: *const Table, summary: Summary, symbol: u8) Error!Summary {
@@ -130,12 +145,22 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 const test_index = pair * (self.cap + 1) + query.after;
                 return row.answers[test_index * states + query.seed];
             }
+        };
 
-            fn intern(self: *Table, seen: *Index, answers: []const u8, max: u32) Error!u32 {
+        const Builder = struct {
+            allocator: Allocator,
+            handlers: []const Handler,
+            cap: usize,
+            order: Order,
+            rows: std.ArrayList(Row) = .empty,
+
+            fn intern(self: *Builder, seen: *Index, answers: []const u8, max: u32) Error!u32 {
                 if (seen.get(answers)) |class| return class;
-                if (self.count() >= max) return error.DerivationLimit;
-                const class: u32 = @intCast(self.count());
-                try self.rows.ensureUnusedCapacity(self.allocator, 1);
+                if (self.rows.items.len >= max) return error.DerivationLimit;
+                const class: u32 = @intCast(self.rows.items.len);
+                if (class == self.rows.capacity) {
+                    try self.rows.ensureTotalCapacityPrecise(self.allocator, @min(max, 2 * class + 1));
+                }
                 const owned = try self.allocator.dupe(u8, answers);
                 errdefer self.allocator.free(owned);
                 try seen.putNoClobber(self.allocator, owned, class);
@@ -143,7 +168,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 return class;
             }
 
-            fn advance(self: *const Table, from: []const u8, symbol: u8, to: []u8) void {
+            fn advance(self: *const Builder, from: []const u8, symbol: u8, to: []u8) void {
                 const first_count = if (self.cap == 0) 1 else self.handlers.len;
                 var base: usize = 0;
                 for (self.handlers[0..first_count]) |first| {
@@ -171,27 +196,31 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             order: Order,
             limits: Limits,
         ) Error!Table {
+            try validate(handlers);
+            if (cap > 0 and order == .oldest_first) return error.UnsupportedOrder;
             var budget = limits;
-            return deriveWithin(allocator, handlers, cap, order, &budget);
+            const owned = try allocator.dupe(Handler, handlers);
+            errdefer allocator.free(owned);
+            return deriveWithin(allocator, owned, cap, order, &budget);
         }
 
         fn deriveWithin(allocator: Allocator, handlers: []const Handler, cap: usize, order: Order, limits: *Limits) Error!Table {
-            try validate(handlers);
-            if (cap > 0 and order == .oldest_first) return error.UnsupportedOrder;
             const first_count = if (cap == 0) 1 else handlers.len;
-            const max_switches = limits.max_coordinates / first_count / handlers.len / states;
+            const max_switches = @min(limits.max_coordinates, max_block) / first_count / handlers.len / states;
             if (cap >= max_switches) return error.DerivationLimit;
             const width = first_count * handlers.len * states * (cap + 1);
-            const max_rows = @min(limits.max_classes, limits.max_work / width / alphabet);
+            const max_rows = @min(limits.max_classes, max_index_rows, max_block / @sizeOf(Row), limits.max_work / width / alphabet);
             if (max_rows == 0) return error.DerivationLimit;
-            var table = Table{
+            var table = Builder{
                 .allocator = allocator,
-                .origin = tableOrigin(handlers, cap, order),
-                .handlers = try allocator.dupe(Handler, handlers),
+                .handlers = handlers,
                 .order = order,
                 .cap = cap,
             };
-            errdefer table.deinit();
+            errdefer {
+                for (table.rows.items) |row| allocator.free(row.answers);
+                table.rows.deinit(allocator);
+            }
             var seen: Index = .empty;
             defer seen.deinit(allocator);
             const scratch = try allocator.alloc(u8, width);
@@ -199,7 +228,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             for (scratch, 0..) |*entry, i| entry.* = @intCast(i % states);
             _ = try table.intern(&seen, scratch, max_rows);
             var current: usize = 0;
-            while (current < table.count()) : (current += 1) {
+            while (current < table.rows.items.len) : (current += 1) {
                 const from = table.rows.items[current].answers;
                 for (0..alphabet) |symbol| {
                     limits.max_work -= width;
@@ -208,7 +237,15 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     table.rows.items[current].edges[symbol] = next;
                 }
             }
-            return table;
+            return .{
+                .allocator = allocator,
+                .origin = tableOrigin(handlers, cap, order),
+                .handlers = handlers,
+                .order = order,
+                .cap = cap,
+                .rows = table.rows.items,
+                .capacity = table.rows.capacity,
+            };
         }
 
         const Ring = struct {
@@ -233,12 +270,12 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     self.head = (self.head + 1) % storage.len;
                     self.len -= 1;
                 } else _ = try table.rowFor(self.older);
-                storage[(self.head + self.len) % storage.len] = symbol;
+                storage[wrap(self.head, self.len, storage.len)] = symbol;
                 self.len += 1;
             }
 
             fn symbolAt(self: Ring, storage: []const u8, offset: usize) u8 {
-                return storage[(self.head + offset) % storage.len];
+                return storage[wrap(self.head, offset, storage.len)];
             }
 
             fn finish(self: Ring, table: *const Table, query: Query) Error!u8 {
@@ -338,6 +375,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             machine: Machine,
             status: union(enum) {
                 active: Phase,
+                pushing,
                 parked: struct { phase: Phase, ticket: Checkpoint },
                 delivered,
             } = .{ .active = .open },
@@ -389,7 +427,11 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 switch (owner.machine) {
                     .table => |*t| t.summary = try t.code.push(t.summary, symbol),
                     .window => |*w| try w.ring.push(&w.code, w.buffer, w.buffer.len, symbol),
-                    .persistent => |*s| try s.append(owner.allocator, owner.contract.order, symbol),
+                    .persistent => |*s| {
+                        owner.status = .pushing;
+                        defer owner.status = .{ .active = .open };
+                        try s.append(owner.allocator, owner.contract.order, symbol);
+                    },
                 }
             }
 
@@ -475,12 +517,12 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             if (deriveWithin(allocator, handlers, cap, order, &budget)) |table| {
                 return .{ .table = .{ .code = table, .summary = table.initial() } };
             } else |err| {
-                if (err != error.DerivationLimit or cap == 0 or cap > limits.max_window_bytes) {
+                if (err != error.DerivationLimit or cap == 0 or cap > @min(limits.max_window_bytes, max_block)) {
                     return err;
                 }
             }
-            var summary = try deriveWithin(allocator, handlers, 0, order, &budget);
-            errdefer summary.deinit();
+            const summary = try deriveWithin(allocator, handlers, 0, order, &budget);
+            errdefer summary.freeRows();
             const buffer = try allocator.alloc(u8, cap);
             return .{ .window = .{ .code = summary, .buffer = buffer, .ring = .{ .older = summary.initial() } } };
         }
@@ -502,7 +544,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             const newest = generator.body[0] == .consume;
             const mapping = generator.body[@intFromBool(!newest)].consume;
             const rows = try allocator.alloc(Handler, handlers.len);
-            defer allocator.free(rows);
+            errdefer allocator.free(rows);
             for (rows, handlers) |*row, handler| {
                 for (mapping, 0..) |symbol, i| row[i] = handler[symbol];
             }
@@ -511,18 +553,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 .order = if (newest) .newest_first else .oldest_first,
                 .visibility = observer.visibility,
             };
-            return compile(allocator, rows, contract, limits) catch |err| switch (err) {
-                error.DerivationLimit => persistent(allocator, rows, contract),
-                else => err,
-            };
-        }
-
-        fn persistent(allocator: Allocator, handlers: []const Handler, contract: Contract) Error!*Session {
-            try validate(handlers);
-            const owner = try allocator.create(Owner);
-            errdefer allocator.destroy(owner);
-            owner.* = .{ .allocator = allocator, .contract = contract, .machine = .{ .persistent = .{ .handlers = try allocator.dupe(Handler, handlers) } } };
-            return @ptrCast(owner);
+            return start(allocator, rows, contract, limits, .allow_persistent);
         }
 
         pub fn compile(
@@ -531,13 +562,31 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             contract: Contract,
             limits: Limits,
         ) Error!*Session {
-            const cap = contract.latest_switch;
-            const finite = cap != null and contract.visibility == .terminal and
-                (contract.order == .newest_first or cap.? == 0);
-            if (!finite) return persistent(allocator, handlers, contract);
+            try validate(handlers);
+            const owned = try allocator.dupe(Handler, handlers);
+            errdefer allocator.free(owned);
+            return start(allocator, owned, contract, limits, .require_finite);
+        }
+
+        fn start(
+            allocator: Allocator,
+            owned: []const Handler,
+            contract: Contract,
+            limits: Limits,
+            fallback: enum { allow_persistent, require_finite },
+        ) Error!*Session {
             const owner = try allocator.create(Owner);
             errdefer allocator.destroy(owner);
-            const machine = try bounded(allocator, handlers, cap.?, contract.order, limits);
+            var machine = Machine{ .persistent = .{ .handlers = owned } };
+            if (contract.latest_switch) |cap| {
+                if (contract.visibility == .terminal and (contract.order == .newest_first or cap == 0)) {
+                    if (bounded(allocator, owned, cap, contract.order, limits)) |finite| {
+                        machine = finite;
+                    } else |err| {
+                        if (err != error.DerivationLimit or fallback == .require_finite) return err;
+                    }
+                }
+            }
             owner.* = .{ .allocator = allocator, .contract = contract, .machine = machine };
             return @ptrCast(owner);
         }

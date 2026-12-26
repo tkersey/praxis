@@ -124,6 +124,10 @@ test "K empty carrier, singleton, invalid IDs and out of profile sizes" {
     const singleton: f.Hom = .{ .from = empty, .to = empty };
     try equal(0, try none.count());
     try equal(1, try singleton.count());
+    const sole = try f.Family.init(singleton, 1);
+    const task: f.Problem = .{ .prefix = sole, .suffix = sole, .goal = sole };
+    var cursor = try task.start(&.{.{ .prefix = 0, .suffix = 0 }}, .{ .tuples = 1, .work = 1 });
+    try deep(sole, try cursor.advance(.{ .tuples = 1, .work = 0 }));
     try fails(error.InvalidArrow, f.Family.init(none, 1));
     try fails(error.InvalidInput, singleton.apply(0, 0));
     try fails(error.InvalidArrow, endo.apply(4, 0));
@@ -136,6 +140,33 @@ test "K empty carrier, singleton, invalid IDs and out of profile sizes" {
     const only = try f.Family.init(unit, 1);
     try deep(only, try f.closure(only, 7, .{}));
     try equal(0, try unit.apply(0, 254));
+
+    const idle: f.Limits = .{ .candidates = 0, .tuples = 0, .work = 0 };
+    for ([_]f.Family{ only, try .init(unit, 0), try .init(none, 0) }) |source| {
+        for (1..@as(usize, source.hom.from.size) + 1) |arity| {
+            var projection = try f.Projection.start(source, @intCast(arity), idle);
+            try deep(source, try projection.advance(idle));
+            try deep(source, projection.answer);
+            try equal(try source.hom.count(), projection.candidate);
+            try deep(source, try projection.advance(idle));
+        }
+    }
+}
+
+test "K joint admission bounds supplied worlds before validation and deduplication" {
+    const task = problem(2, 2, 15);
+    var copies: [4]f.World = @splat(.{ .prefix = 1, .suffix = 1 });
+    try fails(error.Inconclusive, task.start(&copies, .{ .tuples = 0, .work = 0 }));
+    for (1..copies.len + 1) |n| {
+        const worlds = copies[0..n];
+        try fails(error.Inconclusive, task.start(worlds, .{ .tuples = n - 1 }));
+        try fails(error.Inconclusive, task.start(worlds, .{ .work = n - 1 }));
+        var cursor = try task.start(worlds, .{ .candidates = 0, .tuples = n, .work = n });
+        try deep(family(15), try cursor.advance(.{ .candidates = 4, .tuples = 4, .work = 8 }));
+    }
+    copies[0].prefix = 0;
+    try fails(error.Inconclusive, task.start(&copies, .{ .work = 1 }));
+    try fails(error.UnknownWorld, task.start(&copies, .{}));
 }
 
 test "K diagonal is a joint relation and a reachable service requires coverage" {

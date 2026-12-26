@@ -187,7 +187,16 @@ pub const Game = struct {
 
 pub const Decision = union(enum) { menu: u64, conflict: u64 };
 pub const Goal = enum { one, full_menu };
-pub const Probe = struct { outcomes: []const u64, price: u32 };
+pub const Probe = struct {
+    outcomes: []const u64,
+    price: u32,
+
+    fn useful(self: Probe, worlds: u64, ceiling: u64) bool {
+        if (self.price > ceiling) return false;
+        for (self.outcomes) |answer| if (answer & worlds == worlds) return false;
+        return true;
+    }
+};
 
 pub const Alternative = struct {
     probes: u64,
@@ -195,12 +204,6 @@ pub const Alternative = struct {
 
     fn before(_: void, a: Alternative, b: Alternative) bool {
         return a.cost < b.cost or (a.cost == b.cost and a.probes < b.probes);
-    }
-
-    fn lastConsecutiveSuperset(self: Alternative, mask: u64, limit: u64) u64 {
-        if (self.probes == 0) return limit - 1;
-        const lower_bits = self.probes - 1;
-        return @min(mask | lower_bits, limit - 1);
     }
 };
 
@@ -382,6 +385,63 @@ pub const Observation = struct {
         return .{ .active = worlds, .steps = table.steps };
     }
 
+    const Planner = struct {
+        problem: Observation,
+        probes: []const Probe,
+        table: Table,
+        ceiling: u64,
+        output: []Alternative,
+        count: usize = 0,
+        visited: u64 = 0,
+
+        fn affordable(self: *Planner, selected: u64) ?Alternative {
+            self.visited += 1;
+            const cost = self.problem.solve(self.probes, selected, self.table).cost() orelse return null;
+            if (cost > self.ceiling) return null;
+            return .{ .probes = selected, .cost = cost };
+        }
+
+        fn block(
+            self: *Planner,
+            required: u64,
+            optional: u64,
+            failed: bool,
+            known: ?Alternative,
+        ) ?u64 {
+            var omit: u64 = 0;
+            for (self.output[0..self.count]) |prior| {
+                const missing = prior.probes & ~required;
+                if (missing == 0) return null;
+                if (missing & ~optional != 0) continue;
+                if (std.math.isPowerOfTwo(missing)) {
+                    const keep = known != null and known.?.probes & missing == 0;
+                    return self.block(required, optional ^ missing, failed, if (keep) known else null);
+                }
+                omit = bit(@ctz(missing));
+            }
+            if (failed and optional == 0) return null;
+            const upper = required | (optional ^ omit);
+            const witness = known orelse self.affordable(upper) orelse {
+                if (omit == 0) return null;
+                return self.block(required | omit, optional ^ omit, false, null);
+            };
+            if (!failed) {
+                const first = if (witness.probes == required) witness else self.affordable(required);
+                if (first) |choice| {
+                    if (self.count == self.output.len) return required;
+                    self.output[self.count] = choice;
+                    self.count += 1;
+                    return null;
+                }
+            }
+            const high = std.math.floorPowerOfTwo(u64, optional);
+            const rest = optional ^ high;
+            const left = witness.probes & high == 0;
+            return self.block(required, rest, true, if (left) witness else null) orelse
+                self.block(required | high, rest, false, if (left) null else witness);
+        }
+    };
+
     pub fn plans(
         self: Observation,
         worlds: u64,
@@ -394,26 +454,31 @@ pub const Observation = struct {
         const table = try self.prepare(worlds, probes, scratch, .compact);
         const total = bit(probes.len);
         const limit = @min(total, max_sets);
-        var count: usize = 0;
-        var visited: u64 = 0;
+        var available: u64 = 0;
+        for (probes, 0..) |probe, i| {
+            if (probe.useful(worlds, ceiling)) available |= bit(i);
+        }
+        var planner = Planner{
+            .problem = self,
+            .probes = probes,
+            .table = table,
+            .ceiling = ceiling,
+            .output = output,
+        };
         var selected: u64 = 0;
-        next: while (selected < limit) : (selected += 1) {
-            visited += 1;
-            for (output[0..count]) |prior| {
-                if (selected & prior.probes == prior.probes) {
-                    selected = prior.lastConsecutiveSuperset(selected, limit);
-                    continue :next;
+        while (selected < limit) {
+            const aligned = @max(1, selected & -%selected);
+            const width = @min(aligned, std.math.floorPowerOfTwo(u64, limit - selected));
+            if (selected & ~available == 0) {
+                if (planner.block(selected, (width - 1) & available, false, null)) |blocked| {
+                    selected = blocked;
+                    break;
                 }
             }
-            const first = self.solve(probes, selected, table);
-            const cost = first.cost() orelse continue;
-            if (cost > ceiling) continue;
-            if (count == output.len) break;
-            output[count] = .{ .probes = selected, .cost = cost };
-            selected = output[count].lastConsecutiveSuperset(selected, limit);
-            count += 1;
+            selected += width;
         }
-        std.mem.sort(Alternative, output[0..count], {}, Alternative.before);
-        return .{ .alternatives = output[0..count], .checked = selected, .total = total, .visited = visited };
+        const choices = output[0..planner.count];
+        std.mem.sort(Alternative, choices, {}, Alternative.before);
+        return .{ .alternatives = choices, .checked = selected, .total = total, .visited = planner.visited };
     }
 };
