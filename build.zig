@@ -18,8 +18,16 @@ pub fn build(b: *Build) void {
     const data = b.addModule("praxis_data", .{ .root_source_file = b.path("src/data/root.zig"), .target = target, .optimize = optimize });
     const lib = b.addModule("praxis", .{ .root_source_file = b.path("src/praxis.zig"), .target = target, .optimize = optimize });
     lib.addImport("praxis_data", data);
+    const law = b.createModule(.{ .root_source_file = b.path("src/law/root.zig"), .target = target, .optimize = optimize });
+    law.addImport("praxis_data", data);
+    lib.addImport("law", law);
+    const language = b.createModule(.{ .root_source_file = b.path("src/language/root.zig"), .target = target, .optimize = optimize });
+    language.addImport("praxis_data", data);
+    language.addImport("law", law);
+    lib.addImport("language", language);
     const derive = b.createModule(.{ .root_source_file = b.path("src/derive/root.zig"), .target = target, .optimize = optimize });
     derive.addImport("praxis_data", data);
+    derive.addImport("law", law);
     lib.addImport("derive", derive);
     const oracle = b.createModule(.{ .root_source_file = b.path("test/oracle/bits.zig"), .target = target, .optimize = optimize });
     const check = b.step("check", "Check formatting, imports, inventory and downstream use");

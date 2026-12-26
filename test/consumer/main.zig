@@ -6,3 +6,48 @@ test "portable modules share one data vocabulary" {
     const e: d.Edge = try m.transition(0, 0);
     if (e.target != 0 or e.output != 2) return error.UnexpectedEdge;
 }
+
+const std = @import("std");
+const l = p.language;
+const equal = std.testing.expectEqual;
+const fails = std.testing.expectError;
+const identity = l.Converter{ .values = .{ 0, 1 } };
+const complement = l.Converter{ .values = .{ 1, 0 } };
+
+test "an independent author fills either slot across a checkpoint" {
+    const open = try l.Residual.enter(l.Term.xor(), 10);
+    try equal(l.Status.missing_both, try open.status());
+    const partial = try open.bind(.first, identity);
+    try equal(4, (try partial.status()).missing_second);
+    try fails(error.Incomplete, partial.respond(0));
+    try fails(error.Blocked, partial.bind(.second, identity));
+    var buf: [l.record_size]u8 = undefined;
+    const saved = try partial.freeze(&buf);
+    try std.testing.expectEqualSlices(u8, "PXB1\x0a\x01\x04\x02\x05\x01\x04\x01\x05\x07", saved);
+    const restored = try l.Residual.restore(saved);
+    const armed = try restored.bind(.second, complement);
+    try equal(l.Status.waiting, try armed.status());
+    const reverse = try open.bind(.second, complement);
+    try equal(2, (try reverse.status()).missing_first);
+    try equal(armed, try reverse.bind(.first, identity));
+    const done = try armed.respond(1);
+    try equal(1, (try done.status()).returned);
+    try equal(done, try done.respond(1));
+    try fails(error.Conflict, done.respond(0));
+    for (0..saved.len) |n| try fails(error.InvalidRecord, l.Residual.restore(saved[0..n]));
+    buf[7] = 1;
+    try fails(error.Incomplete, l.Residual.restore(saved));
+    buf[8] = 255;
+    try fails(error.InvalidRecord, l.Residual.restore(saved));
+}
+
+test "sharing a converter cannot recover an erased input unless the observer restores it" {
+    const erased = try l.Term.init(&.{ .zero, .first });
+    const restored = try l.Term.init(&.{ .zero, .first, .reply, .xor_bits });
+    try equal(0, (try p.law.derive(erased)).bindSecond(0, 9));
+    try equal(3, (try p.law.derive(restored)).bindSecond(0, 9));
+    const diagonal = try l.Term.init(&.{ .reply, .first, .reply, .first, .xor_bits });
+    try equal(0, (try p.law.derive(diagonal)).bindSecond(0, 9));
+    try fails(error.InvalidTerm, l.Term.init(&.{.first}));
+    try fails(error.InvalidTerm, l.Term.init(&.{ .zero, .one }));
+}
