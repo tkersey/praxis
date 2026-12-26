@@ -146,6 +146,29 @@ pub const Inventory = union(enum) {
     unknown,
 };
 
+const Index = struct {
+    const none = std.math.maxInt(u32);
+
+    children: [][2]u32,
+    root: u32 = none,
+
+    fn intern(self: *Index, rows: anytype, input: u64) ?u32 {
+        var link = &self.root;
+        var bits = input;
+        while (link.* != none) : (bits >>= 1) {
+            const row = rows[link.*];
+            const key = if (@TypeOf(row) == u64) row else row.input;
+            if (key == input) return link.*;
+            link = &self.children[link.*][@as(u1, @truncate(bits))];
+        }
+        if (rows.len == self.children.len) return null;
+        const id: u32 = @intCast(rows.len);
+        link.* = id;
+        self.children[id] = @splat(none);
+        return id;
+    }
+};
+
 pub fn Restricted(comptime capacity: u32) type {
     return union(enum) {
         exact: Table,
@@ -176,48 +199,70 @@ pub fn Restricted(comptime capacity: u32) type {
             }
         };
 
+        pub const Scratch = [capacity][2]u32;
+
+        pub const Outcome = union(enum) {
+            exact: *const Table,
+            impossible: Separation,
+            unknown,
+            exhausted,
+        };
+
         pub fn derive(
             source: []const u64,
             target: []const u64,
             inventory: Inventory,
         ) Error!@This() {
+            var table: Table = undefined;
+            var scratch: Scratch = undefined;
+            switch (try deriveInto(source, target, inventory, &table, &scratch)) {
+                .exact => return .{ .exact = table },
+                .impossible => |witness| return .{ .impossible = witness },
+                .unknown => return .unknown,
+                .exhausted => return .exhausted,
+            }
+        }
+
+        pub fn deriveInto(
+            source: []const u64,
+            target: []const u64,
+            inventory: Inventory,
+            table: *Table,
+            scratch: *Scratch,
+        ) Error!Outcome {
             if (source.len > 64 or target.len > 64) return error.TooManyQuestions;
             const histories = switch (inventory) {
-                .unknown => return .unknown,
+                .unknown => {
+                    table.count = 0;
+                    return .unknown;
+                },
                 .complete => |cases| cases,
             };
             if (histories.len == 0) return error.EmptyDomain;
+            table.count = 0;
             if (capacity == 0) return .exhausted;
-            var children: [capacity][2]u32 = undefined;
-            var root: u32 = capacity;
-            var table: Table = .{};
-            scan: for (histories) |history| {
+            var index = Index{ .children = scratch };
+            var count: u32 = 0;
+            for (histories) |history| {
                 const input = try answers(history, source);
-                var link = &root;
-                var bits = input;
-                while (link.* != capacity) : (bits >>= 1) {
-                    const entry = table.entries[link.*];
-                    if (entry.input == input) {
-                        const first = entry.output;
-                        const difference = try answers(first, target) ^ try answers(history, target);
-                        if (difference == 0) continue :scan;
-                        return .{ .impossible = .{
-                            .left = first,
-                            .right = history,
-                            .question = @intCast(@ctz(difference)),
-                        } };
-                    }
-                    link = &children[link.*][@as(u1, @truncate(bits))];
+                const id = index.intern(table.entries[0..count], input) orelse return .exhausted;
+                if (id == count) {
+                    table.entries[id] = .{ .input = input, .output = history };
+                    count += 1;
+                    continue;
                 }
-                if (table.count == capacity) return .exhausted;
-                link.* = table.count;
-                children[table.count] = @splat(capacity);
-                table.entries[table.count] = .{ .input = input, .output = history };
-                table.count += 1;
+                const first = table.entries[id].output;
+                const difference = try answers(first, target) ^ try answers(history, target);
+                if (difference != 0) return .{ .impossible = .{
+                    .left = first,
+                    .right = history,
+                    .question = @intCast(@ctz(difference)),
+                } };
             }
-            const entries = table.entries[0..table.count];
+            const entries = table.entries[0..count];
             for (entries) |*entry| entry.output = try answers(entry.output, target);
             std.mem.sortUnstable(Row, entries, {}, Row.before);
+            table.count = count;
             return .{ .exact = table };
         }
     };
@@ -229,20 +274,34 @@ pub fn Menus(comptime contexts: u32) type {
         row_of: [contexts]u32 = undefined,
         count: u32 = 0,
 
+        pub const Scratch = [contexts][2]u32;
+
         pub fn compile(histories: [contexts]u64, policies: []const u64) Error!@This() {
+            var result: @This() = undefined;
+            var scratch: Scratch = undefined;
+            try result.compileInto(&histories, policies, &scratch);
+            return result;
+        }
+
+        pub fn compileInto(
+            self: *@This(),
+            histories: *const [contexts]u64,
+            policies: []const u64,
+            scratch: *Scratch,
+        ) Error!void {
             if (contexts == 0) return error.EmptyDomain;
-            var result: @This() = .{};
+            if (policies.len > 64) return error.TooManyQuestions;
+            self.count = 0;
+            var index = Index{ .children = scratch };
             for (histories, 0..) |history, context| {
                 const menu = try answers(history, policies);
-                const used = result.rows[0..result.count];
-                const index = std.mem.findScalar(u64, used, menu) orelse i: {
-                    result.rows[result.count] = menu;
-                    result.count += 1;
-                    break :i used.len;
-                };
-                result.row_of[context] = @intCast(index);
+                const id = index.intern(self.rows[0..self.count], menu) orelse unreachable;
+                if (id == self.count) {
+                    self.rows[id] = menu;
+                    self.count += 1;
+                }
+                self.row_of[context] = id;
             }
-            return result;
         }
 
         pub fn uniform(self: *const @This()) u64 {

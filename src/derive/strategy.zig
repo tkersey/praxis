@@ -876,8 +876,9 @@ pub const Observation = struct {
             }
         }
         if (available != 0) {
-            defer @memset(table.steps, .impossible);
             planner.reduceWorlds(available);
+            const used = @divCeil(std.mem.sliceAsBytes(planner.cells).len, @sizeOf(Step));
+            defer @memset(table.steps[0..used], .impossible);
             if (planner.affordable(0, available, true)) |live| {
                 planner.block(0, live.probes, live);
                 for (planner.substitutes, 0..) |source, i| {

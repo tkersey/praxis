@@ -1369,3 +1369,26 @@ test "§7.3 mandatory free observations preserve exclusions and independent bran
         try expect(extended.visited <= 2 * base.visited);
     }
 }
+
+test "§7.3 reduced worlds clear only the steps used for search" {
+    var steps: [1024]s.Step = undefined;
+    var output: [1]s.Alternative = undefined;
+    for (4..11) |n| {
+        const worlds = bit(n) - 1;
+        var allowed: [10]u64 = @splat(1);
+        allowed[0] = 2;
+        allowed[1] = 4;
+        const problem = s.Observation{ .allowed = allowed[0..n], .goal = .full_menu };
+        const probes = [_]s.Probe{
+            .{ .outcomes = &.{ 1, worlds ^ 1 }, .price = 1 },
+            .{ .outcomes = &.{ 2, worlds ^ 2 }, .price = 1 },
+        };
+        @memset(&steps, .{ .menu = 42 });
+        const result = try problem.plans(worlds, &probes, 2, 4, &steps, &output);
+        try equal(1, result.alternatives.len);
+        try equal(3, result.alternatives[0].probes);
+        try equal(2, result.alternatives[0].cost);
+        try equal(.impossible, steps[0]);
+        for (steps[8..]) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+    }
+}

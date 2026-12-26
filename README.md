@@ -71,7 +71,9 @@ Emission writes directly into open, armed and terminal row ranges in discovery o
 
 Evidence rows are ordered by candidate and occurrence. Evaluation and restoration match each requested use against this order, check its full identity and mark its position once. Only evaluation writes a whole assignment. Reindexing starts at the first row for each source. Duplicate detection for unordered substitution targets can still take quadratic time. Evidence and snapshots are fixed-size values, so callers must allow stack space for their chosen dimensions.
 
-A restricted table first maps each observed input to its earliest history. During construction, the input’s successive bits direct each lookup through at most 65 entries. A conflicting output returns that history and the current one. At completion the table replaces each representative with its target answer and sorts by input for binary search.
+Restricted tables and menus use successive input bits to locate a row in at most 65 visits. Menus keep the first discovery order. A restricted table first maps each observed input to its earliest history. A conflicting output returns that history and the current one. At completion the table replaces each representative with its target answer and sorts by input for binary search.
+
+For large inventories use `R.deriveInto(source, target, inventory, &table, &scratch)` with `R = factor.Restricted(n)`, `R.Table` and `R.Scratch`. The exact result borrows the table until its next use as an output. Other outcomes leave it empty. For `M = factor.Menus(n)` use `menus.compileInto(&histories, policies, &scratch)` with an `M` and `M.Scratch`. Errors preserve the previous result. Keep writable storage disjoint from inputs and from each other. Both operations take eight scratch bytes per slot and retain none. The value forms `derive` and `compile` also need room on the stack for their local scratch, values and copies.
 
 `Problem.start` charges one tuple and one work unit per supplied world before deduplication. Each `advance` call gets a fresh budget for the remaining search over distinct worlds.
 
@@ -97,7 +99,7 @@ Inside the prefix the planner chooses among the undecided probes of a known mini
 
 The planner skips ranges of earlier results whose shared bits rule out a match. When exclusions shrink the available set, it recalculates the price. A cheaper policy that needs extra probes cannot lower the reported price of a smaller set. The search can still take exponential time, including when overlapping answers allow many combinations of continuations that lead to the same minima.
 
-`Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
+`Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. After reducing worlds, `plans` resets only the scratch entries its search workspace overlaps. The caller still supplies the full buffer and its allocator may initialize all of it. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
 
 Start a finite stream with `Table.initial()`. Each `push` returns a summary that carries its table’s identity through the next push or answer. Independently deriving the same table preserves that identity. A different switch limit, call order or handler family requires a new summary. Treat the table as read-only until deinitialization.
 

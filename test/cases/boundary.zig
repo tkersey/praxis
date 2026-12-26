@@ -478,3 +478,64 @@ test "A2 restricted inputs sharing 63 low bits stay distinct" {
     for (uses) |history| try equal(history >> 63, try table.decode(history));
     try expectError(error.UnreachableInput, table.decode(3));
 }
+
+test "A2 large restricted tables and menus outlive their shared scratch" {
+    const n = 1 << 17;
+    const R = factor.Restricted(n);
+    const M = factor.Menus(n);
+    const Buffer = struct {
+        var inputs: [n]u64 = undefined;
+        var links: R.Scratch = undefined;
+        var table: R.Table = undefined;
+        var menus: M = undefined;
+    };
+    var singletons: [17]u64 = undefined;
+    for (&singletons, 0..) |*q, i| q.* = bit(i);
+    for (&Buffer.inputs, 0..) |*h, i| h.* = n - 1 - i;
+    const result = try R.deriveInto(&singletons, &.{8}, .{ .complete = &Buffer.inputs }, &Buffer.table, &Buffer.links);
+    try Buffer.menus.compileInto(&Buffer.inputs, &singletons, &Buffer.links);
+    @memset(&Buffer.links, .{ 0, 0 });
+    try equal(n, result.exact.count);
+    try equal(n, Buffer.menus.count);
+    for (&Buffer.inputs, 0..) |history, i| {
+        try equal((history >> 3) & 1, try result.exact.decode(history));
+        try equal(i, Buffer.menus.row_of[i]);
+        try equal(history, Buffer.menus.rows[i]);
+    }
+    try equal(0, Buffer.menus.uniform());
+}
+
+test "A2 failed requests preserve the table and nonexact outcomes expose no partial rows" {
+    const R = factor.Restricted(2);
+    var table: R.Table = undefined;
+    var scratch: R.Scratch = undefined;
+    const full = factor.Inventory{ .complete = &.{ 1, 2, 3 } };
+    const result = try R.deriveInto(&.{1}, &.{1}, full, &table, &scratch);
+    const too_many: [65]u64 = @splat(0);
+    try expectError(error.TooManyQuestions, R.deriveInto(&too_many, &.{}, .unknown, &table, &scratch));
+    try expectError(error.EmptyDomain, R.deriveInto(&.{}, &.{}, .{ .complete = &.{} }, &table, &scratch));
+    try equal(1, try result.exact.decode(1));
+    const conflict = (try R.deriveInto(&.{1}, &.{2}, full, &table, &scratch)).impossible;
+    try equal(1, conflict.left);
+    try equal(3, conflict.right);
+    try expectError(error.UnreachableInput, table.decode(1));
+    try expect((try R.deriveInto(&.{ 1, 2 }, &.{1}, full, &table, &scratch)) == .exhausted);
+    try equal(0, table.count);
+    _ = try R.deriveInto(&.{1}, &.{1}, full, &table, &scratch);
+    try expect((try R.deriveInto(&.{}, &.{}, .unknown, &table, &scratch)) == .unknown);
+    try equal(0, table.count);
+}
+
+test "A5 menus preserve first discovery through the last bit and repeated rows" {
+    var singletons: [64]u64 = undefined;
+    for (&singletons, 0..) |*q, i| q.* = bit(i);
+    const inputs = singletons ++ [_]u64{ 0, 0, bit(63) };
+    const menus = try factor.Menus(inputs.len).compile(inputs, &singletons);
+    try equal(65, menus.count);
+    for (inputs[0..65], 0..) |history, i| {
+        try equal(history, menus.rows[i]);
+        try equal(i, menus.row_of[i]);
+    }
+    try equal(64, menus.row_of[65]);
+    try equal(63, menus.row_of[66]);
+}
