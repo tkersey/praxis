@@ -193,9 +193,10 @@ pub fn Restricted(comptime capacity: u32) type {
             count: u32 = 0,
 
             pub fn decode(self: *const Table, observed: u64) Error!u64 {
-                const i = std.sort.binarySearch(Row, self.entries[0..self.count], observed, Row.compare) orelse
+                const entries = self.entries[0..self.count];
+                const i = std.sort.binarySearch(Row, entries, observed, Row.compare) orelse
                     return error.UnreachableInput;
-                return self.entries[i].output;
+                return entries[i].output;
             }
         };
 
@@ -306,8 +307,8 @@ pub fn Menus(comptime contexts: u32) type {
 
         pub fn uniform(self: *const @This()) u64 {
             std.debug.assert(self.count != 0);
-            var result = self.rows[0];
-            for (self.rows[1..self.count]) |row| result &= row;
+            var result: u64 = std.math.maxInt(u64);
+            for (self.rows[0..self.count]) |row| result &= row;
             return result;
         }
     };

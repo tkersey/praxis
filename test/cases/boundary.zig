@@ -539,3 +539,31 @@ test "A5 menus preserve first discovery through the last bit and repeated rows" 
     try equal(64, menus.row_of[65]);
     try equal(63, menus.row_of[66]);
 }
+
+test "A2 callers can decode an exact result even when a specialization exhausts" {
+    const Caller = struct {
+        fn read(comptime n: u32) factor.Error!?u64 {
+            const R = factor.Restricted(n);
+            const result = try R.derive(&.{1}, &.{1}, .{ .complete = &.{1} });
+            return switch (result) {
+                .exact => |table| try table.decode(1),
+                .exhausted => null,
+                else => unreachable,
+            };
+        }
+    };
+    try equal(null, try Caller.read(0));
+    try equal(1, try Caller.read(1));
+    const table = factor.Restricted(0).Table{};
+    try expectError(error.UnreachableInput, table.decode(0));
+}
+
+test "A5 a uniform query propagates an empty domain through the same caller" {
+    const Caller = struct {
+        fn read(comptime n: u32, inputs: [n]u64) factor.Error!u64 {
+            return (try factor.Menus(n).compile(inputs, &.{ 1, 2 })).uniform();
+        }
+    };
+    try expectError(error.EmptyDomain, Caller.read(0, .{}));
+    try equal(1, try Caller.read(2, .{ 1, 3 }));
+}
