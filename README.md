@@ -13,7 +13,7 @@ zig build bench
 zig build wasm test-wasm
 ```
 
-The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Node with WASI preview 1. The native tests need a POSIX shell, awk and cmp.
+The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Node with WASI preview 1. The native tests use `cmp` to compare the recorded inventory. Both `check` and `test` use Zig’s tokenizer to check import direction, including multiline imports, and compare case files with the registered suites.
 
 ## One program, four contracts
 

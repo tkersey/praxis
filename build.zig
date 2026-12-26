@@ -48,9 +48,11 @@ pub fn build(b: *Build) void {
     const conventional = b.createModule(.{ .root_source_file = b.path("test/conventional/root.zig"), .target = target, .optimize = optimize });
     const oracle = b.createModule(.{ .root_source_file = b.path("test/oracle/bits.zig"), .target = target, .optimize = optimize });
     const audit_step = b.step("check", "Check formatting, imports, inventory and downstream use");
-    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("apps"), b.path("test"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("apps"), b.path("test"), b.path("tools"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
     audit_step.dependOn(&fmt.step);
-    const audit = b.addSystemCommand(&.{ "sh", "tools/check.sh" });
+    const audit_root = b.createModule(.{ .root_source_file = b.path("tools/check.zig"), .target = b.graph.host, .optimize = optimize });
+    const audit = b.addRunArtifact(b.addTest(.{ .root_module = audit_root }));
+    audit.has_side_effects = true;
     audit.setCwd(b.path("."));
     audit_step.dependOn(&audit.step);
     const consumer = b.createModule(.{ .root_source_file = b.path("test/consumer/main.zig"), .target = target, .optimize = optimize });
@@ -75,9 +77,11 @@ pub fn build(b: *Build) void {
     all.dependOn(strategy);
     all.dependOn(stream);
     const Suite = struct { *Build.Step, []const u8 };
-    for ([_]Suite{ .{ kernel, "finite" }, .{ kernel, "transposition" }, .{ boundary, "boundary" }, .{ boundary, "amendments" }, .{ strategy, "strategy" }, .{ stream, "stream" }, .{ protocol, "lineage" }, .{ lineage, "scoped" }, .{ lineage, "owner" }, .{ lineage, "wire" } }) |suite| {
+    const suites = [_]Suite{ .{ kernel, "finite" }, .{ kernel, "transposition" }, .{ boundary, "boundary" }, .{ boundary, "amendments" }, .{ strategy, "strategy" }, .{ stream, "stream" }, .{ protocol, "lineage" }, .{ lineage, "scoped" }, .{ lineage, "owner" }, .{ lineage, "wire" } };
+    var paths: [suites.len][]const u8 = undefined;
+    for (suites, &paths) |suite, *registered| {
         const path = b.fmt("test/cases/{s}.zig", .{suite[1]});
-        audit.addArg(path);
+        registered.* = path;
         const root = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
         root.addImport("praxis", lib);
         root.addImport("oracle", oracle);
@@ -85,6 +89,10 @@ pub fn build(b: *Build) void {
         root.addImport("praxis_data", data);
         runTests(b, suite[0], root);
     }
+
+    const suite_list = b.addOptions();
+    suite_list.addOption([]const []const u8, "suites", &paths);
+    audit_root.addOptions("suite_list", suite_list);
 
     const demo = b.step("demo", "Compile a fresh open program and continue in an isolated process");
     const driver = b.createModule(.{ .root_source_file = b.path("apps/demo.zig"), .target = target, .optimize = optimize });
