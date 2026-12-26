@@ -554,6 +554,29 @@ test "§7.3 deciding the empty set needs no subset table writes" {
     try expectError(error.InsufficientSpace, problem.plans(3, &probes, 1, 1, steps[0..3], &output));
 }
 
+test "§7.3 a world without actions rules out every probe policy before indexing" {
+    var actions = [_]u64{ 1, 2, 4, 8 };
+    const probes = [_]s.Probe{
+        .{ .outcomes = &.{ 3, 12 }, .price = 1 },
+        .{ .outcomes = &.{ 5, 10 }, .price = 1 },
+    };
+    var steps: [16]s.Step = @splat(.{ .menu = 42 });
+    var output: [1]s.Alternative = undefined;
+    for (&actions) |*row| {
+        const prior = row.*;
+        row.* = 0;
+        for ([_]s.Goal{ .one, .full_menu }) |goal| {
+            const obs = s.Observation{ .allowed = &actions, .goal = goal };
+            const none = try obs.plans(15, &probes, 2, 4, &steps, &output);
+            try equal(.exact, none.status());
+            try equal(0, none.alternatives.len);
+            try equal(1, none.visited);
+            for (steps) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+        }
+        row.* = prior;
+    }
+}
+
 test "§7.3 unaffordable and impossible plans rule out whole blocks of probe sets" {
     const problem = s.Observation{ .allowed = &.{ 3, 5 }, .goal = .full_menu };
     var probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 2 }, .price = 1 });
@@ -850,15 +873,17 @@ test "§7.3 duplicating a conditional choice changes the output without repeatin
     const problem = s.Observation{ .allowed = &singles, .goal = .full_menu };
     const pairs = [_]u64{ 9, 17, 18, 20, 24, 33, 34, 36, 40, 48, 65, 66 };
     var steps: [256]s.Step = undefined;
-    var output: [pairs.len]s.Alternative = undefined;
-    var probes: [2 * pairs.len]s.Probe = undefined;
-    var answers: [probes.len][singles.len + pairs.len]u64 = undefined;
+    var output: [2 * pairs.len]s.Alternative = undefined;
+    var probes: [5 * (pairs.len / 2)]s.Probe = undefined;
+    var answers: [probes.len][singles.len + pairs.len + 1]u64 = undefined;
     var visits: u64 = 0;
-    for ([_]usize{ 3, 4 }) |width| {
+    for ([_]usize{ 3, 4, 5 }) |width| {
+        const left: usize = if (width == 5) 2 else 1;
+        const variants = left * (width - 1 - left);
         const n = width * (pairs.len / 2);
         for (probes[0..n], answers[0..n], 0..) |*probe, *row, i| {
             const pos = 2 * (i / width);
-            const role = i % width;
+            const role = if (width == 5) (i % width + 1) / 2 else i % width;
             row[0..8].* = singles;
             if (role == 0) {
                 row[8..12].* = .{ 3, 12, pairs[pos], pairs[pos + 1] };
@@ -871,26 +896,52 @@ test "§7.3 duplicating a conditional choice changes the output without repeatin
                     row[j] = pair;
                     j += 1;
                 }
-                probe.* = .{ .price = 2, .outcomes = row };
+                if (width == 5 and i % width % 2 == 1) {
+                    row[j] = 129;
+                    j += 1;
+                }
+                probe.* = .{ .price = 2, .outcomes = row[0..j] };
             }
         }
-        const count = (width - 2) * (pairs.len / 2);
+        const count = variants * (pairs.len / 2);
         const plans = try problem.plans(255, probes[0..n], 5, bit(n), &steps, &output);
         try equal(bit(n), plans.checked);
         try equal(count, plans.alternatives.len);
         for (plans.alternatives, 0..) |choice, i| {
-            const start = width * (i / (width - 2));
-            const expected = 3 * bit(start) | bit(start + 2 + i % (width - 2));
+            const start = width * (i / variants);
+            const expected = bit(start) | bit(start + 1 + i % left) | bit(start + 1 + left + i % variants / left);
             try equal(s.Alternative{ .probes = expected, .cost = 5 }, choice);
         }
         if (width == 3) visits = plans.visited else try equal(visits, plans.visited);
-        var partial: [pairs.len]s.Alternative = undefined;
+        var partial: [output.len]s.Alternative = undefined;
         for (0..count) |cap| {
             const cut = output[cap].probes;
             const prefix = try problem.plans(255, probes[0..n], 5, cut + 1, &steps, partial[0..cap]);
             try equal(cut, prefix.checked);
             try std.testing.expectEqualSlices(s.Alternative, output[0..cap], prefix.alternatives);
         }
+    }
+}
+
+test "§7.3 affordable uses reached by a cheap probe do not erase a higher path price" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
+    const probes = [_]s.Probe{
+        .{ .price = 10, .outcomes = &.{ 1, 6 } },
+        .{ .price = 11, .outcomes = &.{ 1, 6 } },
+        .{ .price = 6, .outcomes = &.{ 2, 5 } },
+        .{ .price = 7, .outcomes = &.{ 2, 5 } },
+    };
+    var steps: [8]s.Step = undefined;
+    var output: [4]s.Alternative = undefined;
+    for ([_]u64{ 16, 17, 18 }, [_]usize{ 1, 3, 4 }) |ceiling, count| {
+        const plans = try problem.plans(7, &probes, ceiling, 16, &steps, &output);
+        try equal(.exact, plans.status());
+        try equal(count, plans.alternatives.len);
+        const expected = [_]s.Alternative{
+            .{ .probes = 5, .cost = 16 }, .{ .probes = 6, .cost = 17 },
+            .{ .probes = 9, .cost = 17 }, .{ .probes = 10, .cost = 18 },
+        };
+        try std.testing.expectEqualSlices(s.Alternative, expected[0..count], plans.alternatives);
     }
 }
 

@@ -63,8 +63,10 @@ test "complete imports keep their meaning across formatting and literal escapes"
     try imports(oracle, "// @import(\"praxis_data\")\nconst text = \"@embedFile\"; const s = @import(\"std\");");
 }
 
-test "every Zig source respects its layer and every case has a build target" {
+test "every Zig source respects its layer and case files match registered suites" {
     const cwd = std.Io.Dir.cwd();
+    const suites = @import("suite_list").suites;
+    var seen: [suites.len]bool = @splat(false);
     for ([_]Text{ "test/oracle/bits.zig", "test/consumer/main.zig", "test/fixtures/boolean-v1.jsonl" }) |required| {
         if ((try cwd.statFile(io, required, .{})).size == 0) return error.EmptyFixture;
     }
@@ -79,10 +81,23 @@ test "every Zig source respects its layer and every case has a build target" {
             defer alloc.free(path);
             mem.replaceScalar(u8, path, std.fs.path.sep, '/');
             errdefer std.debug.print("Checking {s}\n", .{path});
-            if (mem.startsWith(u8, path, "test/cases/") and !among(path, @import("suite_list").suites)) return error.UnregisteredSuite;
+            if (mem.startsWith(u8, path, "test/cases/")) {
+                var registered = false;
+                for (suites, &seen) |suite, *found| {
+                    if (!mem.eql(u8, path, suite)) continue;
+                    found.* = true;
+                    registered = true;
+                }
+                if (!registered) return error.UnregisteredSuite;
+            }
             const source = try entry.dir.readFileAllocOptions(io, entry.basename, alloc, .unlimited, .of(u8), 0);
             defer alloc.free(source);
             try imports(path, source);
         }
+    }
+    for (suites, seen) |suite, found| {
+        if (found) continue;
+        std.debug.print("Missing {s}\n", .{suite});
+        return error.MissingSuite;
     }
 }

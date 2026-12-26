@@ -434,6 +434,7 @@ pub const Observation = struct {
         cells: []Cell,
         incompatible: [63]u64 = @splat(0),
         substitutes: [63]u64 = @splat(0),
+        first_only: u64 = 0,
         ceiling: u64,
         output: []Alternative,
         cutoff: u64,
@@ -447,7 +448,7 @@ pub const Observation = struct {
         };
         const Cell = extern union {
             price: extern struct { best: u64, spent: u64 },
-            choices: u64,
+            uses: extern struct { choices: u64 = 0, covering: u64 = 0 },
             bounds: Bounds,
 
             fn cost(self: Cell) ?u64 {
@@ -468,40 +469,64 @@ pub const Observation = struct {
         const impossible = std.math.maxInt(u64);
         const terminal = Bounds{ .required = 0, .forbidden = 0 };
 
-        fn indexRefinements(self: *Planner, available: u64) void {
-            @memset(self.cells, .{ .choices = 0 });
+        fn indexRefinements(self: *Planner, live: u64) u64 {
+            self.cells[0].uses = .{};
             for (self.probes, 0..) |probe, i| {
-                if (available & bit(i) == 0) continue;
-                for (probe.outcomes) |answer| self.entry(answer & self.active).choices |= bit(i);
+                if (live & bit(i) == 0) continue;
+                for (probe.outcomes) |answer| self.entry(answer & self.active).uses.covering |= bit(i);
+                for (self.probes, 0..) |other, j| {
+                    if (i != j and live & bit(j) != 0 and probe.price <= other.price) self.incompatible[i] |= bit(j);
+                }
             }
             var slot = self.cells.len - 1;
             while (slot != 0) : (slot -= 1) {
-                const contained = self.cells[slot].choices;
+                const contained = self.cells[slot].uses.covering;
                 if (contained == 0) continue;
                 var subset = slot;
                 while (subset != 0) : (subset &= subset - 1) {
-                    self.cells[slot ^ (subset & -%subset)].choices |= contained;
+                    self.cells[slot ^ (subset & -%subset)].uses.covering |= contained;
                 }
             }
-            for (self.probes, 0..) |probe, i| {
-                if (available & bit(i) == 0) continue;
-                var coarser = available ^ bit(i);
-                for (probe.outcomes) |answer| {
-                    const worlds = answer & self.active;
-                    if (worlds == 0 or self.problem.menu(worlds) != 0) continue;
-                    coarser &= self.entry(worlds).choices;
+            var worlds = self.active;
+            self.first_only = self.entry(worlds).uses.choices;
+            while (worlds != 0) : (worlds = (worlds - 1) & self.active) {
+                const choices = self.entry(worlds).uses.choices;
+                if (choices == 0) continue;
+                if (worlds != self.active) self.first_only &= ~choices;
+                var remaining = live;
+                while (remaining != 0) : (remaining &= remaining - 1) {
+                    const i = @ctz(remaining);
+                    var replaces = self.incompatible[i] & choices;
+                    if (replaces == 0) continue;
+                    if (choices & bit(i) == 0) {
+                        self.incompatible[i] &= ~choices;
+                        continue;
+                    }
+                    for (self.probes[i].outcomes) |answer| {
+                        const child = worlds & answer;
+                        if (child == 0 or self.problem.menu(child) != 0) continue;
+                        replaces &= self.entry(child).uses.covering;
+                        if (replaces == 0) break;
+                    }
+                    self.incompatible[i] &= ~choices | replaces;
                 }
-                while (coarser != 0) : (coarser &= coarser - 1) {
-                    const j = @ctz(coarser);
-                    if (probe.price > self.probes[j].price) continue;
-                    if (self.incompatible[j] & bit(i) != 0) self.substitutes[i] |= bit(j);
-                    self.incompatible[i] |= bit(j);
+            }
+            var representatives = live;
+            for (0..self.probes.len) |i| {
+                var earlier = self.incompatible[i] & (bit(i) - 1);
+                while (earlier != 0) : (earlier &= earlier - 1) {
+                    if (self.incompatible[@ctz(earlier)] & bit(i) == 0) continue;
+                    self.substitutes[i] = earlier & -%earlier;
+                    representatives &= ~bit(i);
+                    break;
                 }
             }
             for (0..self.probes.len) |i| {
                 var rest = self.incompatible[i];
                 while (rest != 0) : (rest &= rest - 1) self.incompatible[@ctz(rest)] |= bit(i);
+                if (self.first_only & bit(i) != 0) self.incompatible[i] |= self.first_only ^ bit(i);
             }
+            return representatives;
         }
 
         fn priorExclusions(priors: []const Alternative, required: u64, available: u64, blocked: u64, found: ?*u64) u64 {
@@ -555,7 +580,7 @@ pub const Observation = struct {
             return common;
         }
 
-        fn affordable(self: *Planner, required: u64, selected: u64) ?Candidate {
+        fn affordable(self: *Planner, required: u64, selected: u64, initial: bool) ?Candidate {
             if (@popCount(selected) < 2) return null;
             self.visited += 1;
             var worlds: u64 = 0;
@@ -572,7 +597,7 @@ pub const Observation = struct {
             while (worlds != 0) : (worlds = (worlds - 1) & self.active) {
                 const state = self.entry(worlds);
                 const spent = state.price.spent;
-                state.* = .{ .choices = 0 };
+                state.* = .{ .uses = .{} };
                 if (spent == unreachable_cost or self.problem.menu(worlds) != 0) continue;
                 var remaining = selected;
                 while (remaining != 0) : (remaining &= remaining - 1) {
@@ -580,7 +605,7 @@ pub const Observation = struct {
                     const probe = self.probes[i];
                     const price = probeCost(probe, worlds, self) orelse continue;
                     if (price > self.ceiling - spent) continue;
-                    state.choices |= bit(i);
+                    state.uses.choices |= bit(i);
                     const next = spent + probe.price;
                     for (probe.outcomes) |answer| {
                         const child = worlds & answer;
@@ -589,18 +614,19 @@ pub const Observation = struct {
                         previous.* = @min(previous.*, next);
                     }
                 }
-                live |= state.choices;
+                live |= state.uses.choices;
             }
             if (required & ~live != 0) return null;
+            if (initial) live = self.indexRefinements(live);
             while (worlds != self.active) {
                 worlds = (worlds -% self.active) & self.active;
                 const state = self.entry(worlds);
-                const bounds = self.obligations(worlds, state.choices, required, live);
+                const bounds = self.obligations(worlds, state.uses.choices & live, required, live);
                 state.* = .{ .bounds = bounds };
             }
             if (root.bounds.forbidden == impossible) return null;
             const remaining = live & ~root.bounds.forbidden;
-            if (remaining != live) return self.affordable(required | root.bounds.required, remaining);
+            if (remaining != live) return self.affordable(required | root.bounds.required, remaining, false);
             return .{ .probes = live, .mandatory = root.bounds.required, .cost = cost };
         }
 
@@ -669,14 +695,16 @@ pub const Observation = struct {
             const live = if (known != null and known.?.probes == upper)
                 known.?
             else
-                self.affordable(required, upper) orelse return;
+                self.affordable(required, upper, false) orelse return;
             required |= live.mandatory;
             if (required >= self.cutoff or self.forbidden(required, live.probes) == impossible) return;
             const extra = live.probes & ~required;
             if (extra == 0) return self.emit(required, live.cost);
             var prior = live.probes;
             if (live.probes < self.cutoff) {
-                _ = priorExclusions(self.output[0..self.count], live.probes, live.probes, 0, &prior);
+                if (self.first_only & extra != 0) {
+                    prior = self.first_only;
+                } else _ = priorExclusions(self.output[0..self.count], live.probes, live.probes, 0, &prior);
             }
             const split = std.math.floorPowerOfTwo(u64, prior & extra);
             const rest = extra ^ split;
@@ -708,6 +736,12 @@ pub const Observation = struct {
                 .total = total,
                 .visited = 1,
             };
+        }
+        var active = worlds;
+        while (active != 0) : (active &= active - 1) {
+            if (self.allowed[@ctz(active)] == 0) {
+                return .{ .alternatives = output[0..0], .checked = limit, .total = total, .visited = 1 };
+            }
         }
         const bytes = std.mem.sliceAsBytes(table.steps);
         comptime std.debug.assert(@sizeOf(Planner.Cell) <= @sizeOf(Step));
@@ -754,14 +788,11 @@ pub const Observation = struct {
         }
         if (available != 0) {
             defer @memset(table.steps, .impossible);
-            planner.indexRefinements(available);
-            var representatives = available;
-            for (planner.substitutes, 0..) |earlier, i| {
-                if (earlier != 0) representatives &= ~bit(i);
-            }
-            planner.block(0, representatives, null);
-            for (planner.substitutes, 0..) |earlier, i| {
-                if (earlier != 0) planner.expand(earlier & -%earlier, bit(i));
+            if (planner.affordable(0, available, true)) |live| {
+                planner.block(0, live.probes, live);
+                for (planner.substitutes, 0..) |source, i| {
+                    if (source != 0) planner.expand(source, bit(i));
+                }
             }
         }
         while (singles != 0) : (singles &= singles - 1) {
