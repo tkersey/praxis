@@ -492,6 +492,25 @@ test "§7.3 dominated probe sets do not require a scan of their numeric interval
     }
 }
 
+test "§7.3 deciding the empty set needs no subset table writes" {
+    const probes = [_]s.Probe{.{ .outcomes = &.{ 1, 2 }, .price = 1 }};
+    var steps: [4]s.Step = @splat(.{ .menu = 42 });
+    var output: [1]s.Alternative = undefined;
+    var problem = s.Observation{ .allowed = &.{ 3, 5 }, .goal = .full_menu };
+    const none = try problem.plans(3, &probes, 1, 1, &steps, output[0..0]);
+    try equal(1, none.checked);
+    try equal(0, none.alternatives.len);
+    try equal(1, none.visited);
+    for (steps) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+    problem.goal = .one;
+    const all = try problem.plans(3, &probes, 1, 2, &steps, &output);
+    try equal(.exact, all.status());
+    try equal(s.Alternative{ .probes = 0, .cost = 0 }, all.alternatives[0]);
+    for (steps) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+    try expectError(error.InvalidProbe, problem.plans(3, &.{.{ .outcomes = &.{1}, .price = 1 }}, 1, 1, &steps, &output));
+    try expectError(error.InsufficientSpace, problem.plans(3, &probes, 1, 1, steps[0..3], &output));
+}
+
 test "§7.3 unaffordable and impossible plans rule out whole blocks of probe sets" {
     const problem = s.Observation{ .allowed = &.{ 3, 5 }, .goal = .full_menu };
     var probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 2 }, .price = 1 });
@@ -732,6 +751,37 @@ test "§7.3 cheaper policies that use extra probes do not replace minimal triple
     }
     for (expanded[1 + answers.len ..], [_]u64{ 22, 25, 37, 26, 38, 41 }, 0..) |choice, triple, i| {
         try equal(s.Alternative{ .probes = triple, .cost = 4 + i / 3 }, choice);
+    }
+}
+
+test "§7.3 each answer must fit the remaining price even when several probes serve each role" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7 }, .goal = .full_menu };
+    const singles = [_]u64{ 1, 2, 4, 8, 16, 32, 64 };
+    var probes: [63]s.Probe = undefined;
+    @memset(probes[0..2], .{ .price = 1, .outcomes = &(singles ++ [_]u64{ 15, 33 }) });
+    @memset(probes[2..4], .{ .price = 1, .outcomes = &(singles ++ [_]u64{ 17, 33, 18 }) });
+    @memset(probes[4..6], .{ .price = 1, .outcomes = &(singles ++ [_]u64{ 15, 17 }) });
+    var answers: [probes.len - 6][singles.len + 6]u64 = undefined;
+    var count: usize = 0;
+    triples: for (0..4) |i| for (i + 1..5) |j| for (j + 1..6) |k| {
+        for ([_]u64{ 14, 13, 11 }) |t| {
+            answers[count] = singles ++ [_]u64{ 17, 33, t, 64 | bit(i), 64 | bit(j), 64 | bit(k) };
+            probes[6 + count] = .{ .price = 1, .outcomes = &answers[count] };
+            count += 1;
+            if (count == answers.len) break :triples;
+        }
+    };
+    try equal(answers.len, count);
+    var steps: [128]s.Step = undefined;
+    var output: [8]s.Alternative = undefined;
+    for ([_]usize{ 16, probes.len }) |n| {
+        const plans = try problem.plans(127, probes[0..n], 2, bit(n), &steps, &output);
+        try equal(bit(n), plans.checked);
+        try equal(output.len, plans.alternatives.len);
+        for (plans.alternatives, [_]u64{ 21, 22, 25, 26, 37, 38, 41, 42 }) |choice, triple| {
+            try equal(s.Alternative{ .probes = triple, .cost = 2 }, choice);
+        }
+        try expect(plans.visited <= n * n);
     }
 }
 

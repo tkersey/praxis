@@ -73,13 +73,13 @@ Emission writes directly into open, armed and terminal row ranges in discovery o
 
 `Observation.plans` keeps the smallest numeric masks of all minimal affordable probe sets within `max_sets`, then sorts them by cost and mask. `Plans.checked` counts the covered prefix, stopping before the first omitted minimum. `Plans.visited` counts solver calls.
 
-The planner finds minima in numeric order. It rules out smaller subsets before accepting a set. If even the largest set in a group cannot meet the budget, the whole group fails. Otherwise the planner computes the cheapest way to finish from each group of worlds and the least already spent to reach it. This rules out probes that no affordable policy can use.
+The planner rules out proper subsets before accepting a set. If even the largest set in a group cannot meet the budget, the whole group fails. Otherwise the planner computes the cheapest way to finish from each group of worlds and the least already spent to reach it. This rules out probes that no affordable policy can use.
 
 For each possible first probe, the planner combines the requirements of all its answers. A probe required by one answer and ruled out by another makes that choice impossible. Across the remaining choices, only shared requirements and exclusions carry back to the caller. This keeps the search from repeating a known minimum even when several probes can play the same role.
 
 Two probes cannot both be necessary if one costs no more and each of its unresolved answers is contained in an answer of the other. Answers that already admit a menu need no more work. When equal-price probes can replace each other, the planner can swap IDs in earlier minima to produce the next group in order. Each caller choice remains distinct.
 
-A policy must also work when the initial worlds are restricted to any nonempty subset. If that subset needs a decision, some probe must make progress there within the original budget. This can make a group of probes necessary without making any one ID necessary. When an earlier minimum fits inside the available set, the planner checks these groups together. It explores at most twice the number of earlier minima plus one branch in this check. On reaching that limit it keeps every unresolved choice for the main search.
+If a group of candidates still contains a known minimum, the planner chooses an undecided probe from that minimum. It first explores sets without the probe and then sets with it. This separates choices that could repeat an old answer before branching on unrelated probes. It may find a larger mask first, so it keeps the smallest masks seen and tracks the smallest one displaced when the output fills.
 
 The planner skips ranges of earlier results whose shared bits rule out a match. When exclusions shrink the available set, it recalculates the price. A cheaper policy that needs extra probes cannot lower the reported price of a smaller set. The search can still take exponential time.
 
