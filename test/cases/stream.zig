@@ -285,6 +285,36 @@ test "retained summaries accept the same contract and reject equal-size changes"
     }
 }
 
+test "checkpoint ownership spans stream specializations and reply phases" {
+    const B = stream.Stream(2, 3);
+    const toggle = B.Handler{ .{ 0, 1, 2 }, .{ 1, 0, 2 } };
+    inline for (.{ stream.Stream(1, 1), stream.Stream(1, 3), S }) |Other| {
+        const a = try Other.compile(testing.allocator, &.{@splat(@splat(0))}, .{ .latest_switch = null }, .{});
+        defer a.deinit();
+        const b = try B.compile(testing.allocator, &.{toggle}, .{ .latest_switch = null }, .{});
+        defer b.deinit();
+        try b.push(1);
+        try b.push(0);
+        try b.seal(.{ .first = 0, .second = 0, .after = 0, .seed = 0 });
+        try equal(.pending, try b.reply(1));
+        for (0..3) |_| {
+            const open = try a.checkpoint();
+            const replying = try b.checkpoint();
+            try reject(error.WrongCheckpoint, b.restore(open));
+            try reject(error.WrongCheckpoint, a.restore(replying));
+            try a.restore(open);
+            try b.restore(replying);
+            try reject(error.WrongCheckpoint, a.restore(open));
+            try reject(error.WrongCheckpoint, b.restore(replying));
+            try a.push(0);
+        }
+        try a.seal(.{ .first = 0, .second = 0, .after = 0, .seed = 0 });
+        try equal(0, (try a.reply(3)).terminal);
+        try equal(1, (try b.reply(1)).terminal);
+        try reject(error.WrongPhase, b.reply(1));
+    }
+}
+
 test "long compilation stays factored when enumeration exceeds the local work limit" {
     try reject(error.DerivationLimit, S.derive(testing.allocator, &handlers, 100, .newest_first, .{}));
     var base = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});

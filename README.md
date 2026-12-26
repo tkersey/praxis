@@ -95,7 +95,7 @@ A `Window` can change its switch limit while it still holds the entire input, pr
 
 Before copying handlers for a finite stream, the optimizer checks that at least one representation can fit a row within the specified limits. It caps each row, row array and window at one quarter of the address space to leave room for scratch storage and growth. Its class index also respects the hash table’s load and capacity limits. When neither finite representation fits those limits, `Stream.compile` reports `DerivationLimit` and `Stream.lower` can retain the pending calls under the original switch bound. Allocation failure still propagates.
 
-Use each stream session from one caller at a time. During a persistent push, an allocator callback cannot seal, park or push the session. A failed allocation leaves it open with the prior history intact. Deinitialize only after all calls and callbacks have returned.
+Use each stream session from one caller at a time. All stream types in the module share one nonwrapping checkpoint counter. A checkpoint resumes only the session that issued it, once. Presenting another session’s checkpoint leaves the original reply cursor and ticket intact. During a persistent push, an allocator callback cannot seal, park or push the session. A failed allocation leaves it open with the prior history intact. Deinitialize only after all calls and callbacks have returned.
 
 ## Trust and scope
 

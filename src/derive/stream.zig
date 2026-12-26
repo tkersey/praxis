@@ -38,6 +38,21 @@ pub const Error = Allocator.Error || error{
     CounterExhausted,
 };
 
+const Ticket = enum(usize) {
+    _,
+
+    var next = std.atomic.Value(usize).init(1);
+
+    fn issue() Error!Ticket {
+        var id = next.load(.monotonic);
+        while (id != std.math.maxInt(usize)) {
+            id = next.cmpxchgWeak(id, id + 1, .monotonic, .monotonic) orelse
+                return @fromBackingInt(@intCast(id));
+        }
+        return error.CounterExhausted;
+    }
+};
+
 pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
     if (alphabet == 0 or alphabet > 256 or states == 0 or states > 256) {
         @compileError("Symbols and handler states must form nonempty byte domains");
@@ -410,17 +425,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             }
         };
 
-        pub const Checkpoint = enum(usize) { _ };
-        var next_ticket = std.atomic.Value(usize).init(1);
-
-        fn ticketId() Error!Checkpoint {
-            var id = next_ticket.load(.monotonic);
-            while (id != std.math.maxInt(usize)) {
-                id = next_ticket.cmpxchgWeak(id, id + 1, .monotonic, .monotonic) orelse
-                    return @fromBackingInt(@intCast(id));
-            }
-            return error.CounterExhausted;
-        }
+        pub const Checkpoint = Ticket;
 
         pub const Session = opaque {
             fn state(self: *Session) *Owner {
@@ -515,7 +520,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             pub fn checkpoint(self: *Session) Error!Checkpoint {
                 const owner = self.state();
                 const active = (try owner.active()).*;
-                const ticket = try ticketId();
+                const ticket = try Ticket.issue();
                 owner.status = .{ .parked = .{ .phase = active, .ticket = ticket } };
                 return ticket;
             }
