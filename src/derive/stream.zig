@@ -84,8 +84,8 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             if (handlers.len == 0 or handlers.len > std.math.maxInt(u32)) {
                 return error.InvalidHandler;
             }
-            for (handlers) |handler| {
-                for (handler) |outputs| {
+            for (handlers) |*handler| {
+                for (handler) |*outputs| {
                     for (outputs) |output| if (output >= states) return error.InvalidHandler;
                 }
             }
@@ -193,10 +193,10 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             fn advance(self: *const Builder, from: []const u8, symbol: u8, to: []u8) void {
                 const first_count = if (self.cap == 0) 1 else self.handlers.len;
                 var base: usize = 0;
-                for (self.handlers[0..first_count]) |first| {
-                    for (self.handlers) |second| {
+                for (self.handlers[0..first_count]) |*first| {
+                    for (self.handlers) |*second| {
                         for (0..self.cap + 1) |after| {
-                            const action = if (after == 0) second[symbol] else first[symbol];
+                            const action = if (after == 0) &second[symbol] else &first[symbol];
                             const older = if (after == 0) base else base - states;
                             for (action, 0..) |next, seed| {
                                 to[base + seed] = switch (self.order) {

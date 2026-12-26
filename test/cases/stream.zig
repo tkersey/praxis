@@ -851,3 +851,27 @@ test "fixed workspace supports repeated table construction and fallback" {
         }
     }
 }
+
+test "byte-wide stream cycle covers every transition at the exact work limit" {
+    const Wide = stream.Stream(256, 256);
+    var source: [1]Wide.Handler = undefined;
+    for (&source[0], 0..) |*row, symbol| {
+        for (row, 0..) |*entry, seed| entry.* = @truncate(seed + symbol + 1);
+    }
+    const work = 256 * 256 * 256;
+    try reject(error.DerivationLimit, Wide.derive(testing.allocator, &source, 0, .newest_first, .{ .max_work = work - 1 }));
+    var table = try Wide.derive(testing.allocator, &source, 0, .newest_first, .{ .max_work = work });
+    defer table.deinit();
+    try equal(256, table.count());
+    var summary = table.initial();
+    for (0..256) |offset| {
+        for (0..256) |symbol| {
+            const next = try table.push(summary, @intCast(symbol));
+            const seed: u8 = @truncate(offset * 19 + symbol * 23);
+            const expected: u8 = @truncate(seed + offset + symbol + 1);
+            try equal(expected, try table.answer(next, .{ .first = 0, .second = 0, .after = 0, .seed = seed }));
+        }
+        summary = try table.push(summary, 0);
+    }
+    try equal(table.initial().class, summary.class);
+}
