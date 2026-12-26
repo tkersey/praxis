@@ -501,6 +501,18 @@ pub const Observation = struct {
             }
         };
 
+        fn resolvesWithFirstChoice(self: *Planner, sibling: u64, child: u64) bool {
+            var choices = self.entry(sibling).paths.choices & ~visited_child;
+            if (choices == 0 or choices & ~self.entry(child).paths.choices != 0) return false;
+            while (choices != 0) : (choices &= choices - 1) {
+                for (self.probes[@ctz(choices)].outcomes) |answer| {
+                    const next = child & answer;
+                    if (next != 0 and self.problem.menu(next) == 0) return false;
+                }
+            }
+            return true;
+        }
+
         fn propagate(self: *Planner, worlds: u64, probe: Probe, action: union(enum) {
             branch: *Branch,
             arrival: u64,
@@ -512,12 +524,17 @@ pub const Observation = struct {
                 const state = self.entry(child);
                 if (state.first_word & visited_child != 0) continue;
                 defer state.first_word |= visited_child;
+                var largest = child;
                 for (probe.outcomes) |alternative| {
                     const other = alternative & worlds;
                     if (other != child and child & other == child) continue :scan;
+                    if (action == .branch and @popCount(other) > @popCount(largest)) largest = other;
                 }
                 switch (action) {
-                    .branch => |branch| branch.combine(state.paths.possible),
+                    .branch => |branch| {
+                        if (largest != child and self.resolvesWithFirstChoice(largest, child)) continue;
+                        branch.combine(state.paths.possible);
+                    },
                     .arrival => |cost| state.price.spent = @min(state.price.spent, cost),
                     .requirements => |bounds| {
                         bounds.required |= state.bounds.required;

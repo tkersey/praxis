@@ -1392,3 +1392,54 @@ test "§7.3 reduced worlds clear only the steps used for search" {
         for (steps[8..]) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
     }
 }
+
+test "§7.3 only a complete answer can discharge another branch" {
+    var steps: [1024]s.Step = undefined;
+    var output: [14]s.Alternative = undefined;
+    const split = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7 }, .goal = .full_menu };
+    const required = try split.plans(127, &.{
+        .{ .price = 0, .outcomes = &.{ 15, 112 } },
+        .{ .price = 1, .outcomes = &.{ 17, 98, 4, 8 } },
+        .{ .price = 1, .outcomes = &.{ 63, 64 } },
+    }, 2, 8, &steps, &output);
+    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 7, .cost = 2 }}, required.alternatives);
+
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, .goal = .full_menu };
+    var probes: [29]s.Probe = undefined;
+    var rows: [probes.len][5]u64 = undefined;
+    for (1..8) |parity| {
+        var half: u64 = 0;
+        for (0..8) |w| {
+            if (@popCount(w & parity) % 2 == 1) half |= bit(w);
+        }
+        const first = 1 + 4 * (parity - 1);
+        rows[first][0..3].* = .{ half, 511 ^ half, 512 };
+        probes[first] = .{ .price = 7, .outcomes = rows[first][0..3] };
+        for ([_]u64{ half, half, 255 ^ half }, [_]u32{ 5, 6, 5 }, first + 1..) |part, price, i| {
+            var rest = part;
+            for (rows[i][0..3]) |*x| {
+                x.* = rest & -%rest;
+                rest &= rest - 1;
+            }
+            rows[i][3..5].* = .{ 255 ^ part ^ rest, 512 };
+            for (&rows[i]) |*x| {
+                if (x.* & 1 != 0) x.* |= 256;
+            }
+            probes[i] = .{ .price = price, .outcomes = &rows[i] };
+        }
+        if (parity < 2) continue;
+        const n = first + 4;
+        for ([_][]const u64{ &.{ 255, 256, 512 }, &.{ 255, 768 }, &.{ 768, 255 } }) |answers| {
+            probes[0] = .{ .price = 0, .outcomes = answers };
+            const plans = try problem.plans(1023, probes[0..n], 13, bit(n), &steps, &output);
+            try equal(bit(n), plans.checked);
+            try equal(2 * parity, plans.alternatives.len);
+            for (plans.alternatives, 0..) |plan, i| {
+                const mask: u64 = if (i < parity) 11 else 13;
+                try equal(1 | mask * bit(1 + 4 * (i % parity)), plan.probes);
+                try equal(12 + i / parity, plan.cost);
+            }
+            try expect(plans.visited <= 2 * n);
+        }
+    }
+}
