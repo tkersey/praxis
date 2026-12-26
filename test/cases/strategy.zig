@@ -522,6 +522,15 @@ test "§7.3 unaffordable and impossible plans rule out whole blocks of probe set
         try equal(bit(n), all.checked);
         try equal(0, all.alternatives.len);
         try expect(all.visited <= 2 * n);
+        const affordable = probes[n - 1];
+        probes[n - 1].price = 0;
+        @memset(&steps, .{ .menu = 42 });
+        const sole = try problem.plans(3, probes[0..n], 0, bit(n), &steps, &output);
+        try equal(.exact, sole.status());
+        try equal(s.Alternative{ .probes = bit(n - 1), .cost = 0 }, sole.alternatives[0]);
+        try equal(2, sole.visited);
+        for (steps) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+        probes[n - 1] = affordable;
     }
     const three = s.Observation{ .allowed = &.{ 1, 2, 4 }, .goal = .full_menu };
     @memset(&probes, .{ .outcomes = &.{ 1, 6 }, .price = 0 });
@@ -529,7 +538,7 @@ test "§7.3 unaffordable and impossible plans rule out whole blocks of probe set
         const none = try three.plans(7, &probes, 0, limit, &steps, &output);
         try equal(limit, none.checked);
         try equal(0, none.alternatives.len);
-        try expect(none.visited <= 4 * probes.len);
+        try expect(none.visited <= 2);
     }
     @memset(&probes, .{ .outcomes = &.{ 1, 2, 3 }, .price = 0 });
     for ([_]usize{ 0, 62 }) |index| {

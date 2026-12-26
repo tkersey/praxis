@@ -424,11 +424,10 @@ pub const Observation = struct {
         const impossible = std.math.maxInt(u64);
         const terminal = Bounds{ .required = 0, .forbidden = 0 };
 
-        fn indexRefinements(self: *Planner) void {
-            const count: usize = @bitSizeOf(u64) - @clz(self.cutoff - 1);
-            if (count < 2) return;
+        fn indexRefinements(self: *Planner, available: u64) void {
             @memset(self.cells, .{ .choices = 0 });
-            for (self.probes[0..count], 0..) |probe, i| {
+            for (self.probes, 0..) |probe, i| {
+                if (available & bit(i) == 0) continue;
                 for (probe.outcomes) |answer| self.entry(answer & self.active).choices |= bit(i);
             }
             var slot = self.cells.len - 1;
@@ -440,23 +439,22 @@ pub const Observation = struct {
                     self.cells[slot ^ (subset & -%subset)].choices |= contained;
                 }
             }
-            for (self.probes[0..count], 0..) |probe, i| {
-                var coarser = (bit(count) - 1) ^ bit(i);
-                var resolves = true;
+            for (self.probes, 0..) |probe, i| {
+                if (available & bit(i) == 0) continue;
+                var coarser = available ^ bit(i);
                 for (probe.outcomes) |answer| {
                     const worlds = answer & self.active;
                     if (worlds == 0 or self.problem.menu(worlds) != 0) continue;
-                    resolves = false;
                     coarser &= self.entry(worlds).choices;
                 }
                 while (coarser != 0) : (coarser &= coarser - 1) {
                     const j = @ctz(coarser);
                     if (probe.price > self.probes[j].price) continue;
-                    if (!resolves and self.incompatible[j] & bit(i) != 0) self.substitutes[i] |= bit(j);
+                    if (self.incompatible[j] & bit(i) != 0) self.substitutes[i] |= bit(j);
                     self.incompatible[i] |= bit(j);
                 }
             }
-            for (0..count) |i| {
+            for (0..self.probes.len) |i| {
                 var rest = self.incompatible[i];
                 while (rest != 0) : (rest &= rest - 1) self.incompatible[@ctz(rest)] |= bit(i);
             }
@@ -514,6 +512,7 @@ pub const Observation = struct {
         }
 
         fn affordable(self: *Planner, required: u64, selected: u64) ?Candidate {
+            if (@popCount(selected) < 2) return null;
             self.visited += 1;
             var worlds: u64 = 0;
             while (worlds != self.active) {
@@ -608,11 +607,13 @@ pub const Observation = struct {
             else
                 self.affordable(required, upper) orelse return;
             required |= live.mandatory;
-            if (self.forbidden(required, live.probes) == impossible) return;
+            if (required >= self.cutoff or self.forbidden(required, live.probes) == impossible) return;
             const extra = live.probes & ~required;
             if (extra == 0) return self.emit(required, live.cost);
             var prior = live.probes;
-            _ = priorExclusions(self.output[0..self.count], live.probes, live.probes, 0, &prior);
+            if (live.probes < self.cutoff) {
+                _ = priorExclusions(self.output[0..self.count], live.probes, live.probes, 0, &prior);
+            }
             const split = std.math.floorPowerOfTwo(u64, prior & extra);
             const rest = extra ^ split;
             const start = self.count;
@@ -649,7 +650,6 @@ pub const Observation = struct {
         const bytes = std.mem.sliceAsBytes(table.steps);
         comptime std.debug.assert(@sizeOf(Planner.Cell) <= @sizeOf(Step));
         const cells = std.mem.bytesAsSlice(Planner.Cell, bytes[0 .. table.steps.len * @sizeOf(Planner.Cell)]);
-        defer @memset(table.steps, .impossible);
         var planner = Planner{
             .problem = self,
             .probes = probes,
@@ -660,17 +660,36 @@ pub const Observation = struct {
             .cutoff = limit,
             .visited = 1,
         };
-        planner.indexRefinements();
-        var selected: u64 = 1;
-        while (selected < planner.cutoff) {
-            if (std.math.isPowerOfTwo(selected) and planner.substitute(0, selected, selected - 1)) {
-                selected *= 2;
-                continue;
+        var singles: u64 = 0;
+        var available: u64 = 0;
+        scan: for (probes, 0..) |probe, i| {
+            if (bit(i) >= limit) break;
+            if (probe.price > ceiling) continue;
+            var resolves = true;
+            for (probe.outcomes) |answer| {
+                const child = answer & worlds;
+                if (child == worlds) continue :scan;
+                if (child != 0 and self.menu(child) == 0) resolves = false;
             }
-            const aligned = selected & -%selected;
-            const width = @min(aligned, std.math.floorPowerOfTwo(u64, limit - selected));
-            planner.block(selected, width - 1, null);
-            selected += width;
+            if (resolves) {
+                planner.visited += 1;
+                if (@popCount(singles) == output.len) {
+                    planner.cutoff = bit(i);
+                    break;
+                }
+                singles |= bit(i);
+            } else {
+                available |= bit(i);
+            }
+        }
+        if (@popCount(available) >= 2) {
+            defer @memset(table.steps, .impossible);
+            planner.indexRefinements(available);
+            planner.block(0, available, null);
+        }
+        while (singles != 0) : (singles &= singles - 1) {
+            const i = @ctz(singles);
+            planner.emit(bit(i), probes[i].price);
         }
         const choices = output[0..planner.count];
         std.mem.sort(Alternative, choices, {}, Alternative.before);
