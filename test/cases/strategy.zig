@@ -694,23 +694,44 @@ test "§7.3 root exclusions reprice surviving sets and preserve the first omissi
 
 test "§7.3 cheaper policies that use extra probes do not replace minimal triples" {
     const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .goal = .full_menu };
-    var probes: [63]s.Probe = @splat(.{ .price = 1, .outcomes = &.{ 3, 5, 17, 1, 2, 4, 8, 16, 32, 64, 128 } });
+    const common = [_]u64{ 3, 5, 17, 1, 2, 4, 8, 16, 32, 64, 128 };
+    var probes: [63]s.Probe = @splat(.{ .price = 1, .outcomes = &common });
+    var answers: [probes.len - 6][common.len + 2]u64 = undefined;
+    const left = [_]u64{ 6, 9, 10, 12, 18, 20, 24, 33 };
+    const right = [_]u64{ 34, 36, 40, 48, 65, 66, 68, 72 };
     var output: [8]s.Alternative = undefined;
     var steps: [256]s.Step = undefined;
     for ([_][]const u64{ &.{ 85, 170 }, &.{ 51, 204 }, &.{ 15, 240 } }, 0..) |pair, i| {
         @memset(probes[2 * i ..][0..2], .{ .price = 1, .outcomes = pair });
     }
-    for ([_]usize{ 16, probes.len }) |n| {
-        const plans = try problem.plans(255, probes[0..n], 3, bit(n), &steps, &output);
+    for (&answers, 0..) |*row, i| row.* = common ++ [_]u64{ left[i % 8], right[i / 8] };
+    for ([_]usize{ 16, probes.len }) |n| for ([_]enum { repeated, distinct, priced }{ .repeated, .distinct, .priced }) |variant| {
+        const priced = variant == .priced;
+        for (0..3) |j| probes[2 * j + 1].price = if (priced) @intCast(1 + bit(j)) else 1;
+        for (probes[6..], &answers) |*probe, *row| probe.outcomes = if (variant == .repeated) &common else row;
+        const plans = try problem.plans(255, probes[0..n], if (priced) 10 else 3, bit(n), &steps, &output);
         try equal(bit(n), plans.checked);
         try equal(output.len, plans.alternatives.len);
         for (plans.alternatives, 0..) |choice, i| {
             const triple = bit(i & 1) | bit(2 + (i >> 1 & 1)) | bit(4 + (i >> 2));
-            try equal(s.Alternative{ .probes = triple, .cost = 3 }, choice);
+            try equal(s.Alternative{ .probes = triple, .cost = if (priced) 3 + i else 3 }, choice);
         }
         try expect(plans.visited <= n * n);
         const best = try problem.policy(255, probes[0..n], bit(n) - 1, &steps);
         try equal(2, (try best.lookup(255)).probe.cost);
+    };
+    for (0..3) |j| probes[2 * j + 1].price = 2;
+    var expanded: [7 + answers.len]s.Alternative = undefined;
+    const cheaper = try problem.plans(255, &probes, 5, bit(probes.len), &steps, &expanded);
+    try equal(.exact, cheaper.status());
+    try equal(expanded.len, cheaper.alternatives.len);
+    try expect(cheaper.visited <= probes.len * probes.len);
+    try equal(s.Alternative{ .probes = 21, .cost = 3 }, expanded[0]);
+    for (expanded[1..][0..answers.len], 6..) |choice, i| {
+        try equal(s.Alternative{ .probes = 42 | bit(i), .cost = 3 }, choice);
+    }
+    for (expanded[1 + answers.len ..], [_]u64{ 22, 25, 37, 26, 38, 41 }, 0..) |choice, triple, i| {
+        try equal(s.Alternative{ .probes = triple, .cost = 4 + i / 3 }, choice);
     }
 }
 
