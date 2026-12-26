@@ -1,0 +1,130 @@
+# Praxis
+
+An executable first slice of open computation in Zig 0.17.1. A caller can ask which components fit, choose one later, and resume with a reply that was unknown when the question was asked. The repository starts with a bounded Boolean language and a separate experiment with streams of arbitrary length.
+
+## Try it
+
+Use the exact compiler in `.zigversion`. No package downloads, credentials or external services are needed.
+
+```sh
+zig build demo
+zig build check test --summary all
+zig build bench
+zig build wasm test-wasm
+```
+
+The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Node with WASI preview 1. The native tests use `cmp` to compare the recorded inventory. Both `check` and `test` use Zig’s tokenizer to check import direction, including multiline imports, and compare case files with the registered suites.
+
+## One program, four contracts
+
+Two independently supplied converters return one bit each. Their outputs are combined by XOR. Each converter is a pair in reply order, so 01 is identity and 10 is complement. Bit `2r + z` of the permission mask allows output `z` on reply `r`.
+
+For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection can merge those histories. Activating 00 and supplying reply 0 returns different bits, so a service supporting activation must preserve that distinction.
+
+| Available operations | Open classes | Total classes | Raw edges | Emitted edges | Runtime bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Inspection | 10 | 10 | 0 | 0 | 160 |
+| Activation and late reply with replay | 37 | 69 | 2,560 | 690 | 6,034 |
+| Also remove permissions | 37 | 69 | 3,584 | 966 | 8,242 |
+| Also add permissions | 64 | 96 | 4,608 | 1,728 | 14,500 |
+
+`bench` writes deterministic JSON Lines. `test-lineage` checks them against [the versioned inventory](test/fixtures/boolean-v1.jsonl). Each runtime is shared by its cuts. A serialized cut costs 126 bytes. The simulation uses one u32 per raw state. Its first 64 entries supply the 256-byte entry map. The detached encoder costs 320 bytes including that map and one shared plan identity. The counts exclude build scratch, executable code, allocator overhead and host records. They measure representation size only.
+
+## Write a consumer
+
+The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.
+
+```zig
+const l = @import("praxis").language;
+const source = try l.Residual.enter(l.Term.xor(), 10);
+const half = try source.bind(.first, .{ .values = .{ 0, 1 } });
+var buf: [l.record_size]u8 = undefined;
+const restored = try l.Residual.restore(try half.freeze(&buf));
+const waiting = try restored.bind(.second, .{ .values = .{ 1, 0 } });
+const done = try waiting.respond(1);
+const bit = (try done.status()).returned;
+```
+
+The Boolean term has two fixed lexical slots and a reply. Repeated uses of a slot share its vector. Its checked postfix body has up to 64 operations. The direct driver works without finite state enumeration. `PXB1` snapshots carry the term and its inert partial assignment. Replaying a snapshot cannot authorize a live effect.
+
+## What checks the compiler
+
+- `test-kernel` checks typed completion, evidence transport and both hole orders. `law.derive` evaluates all joint assignments symbolically before seeing either implementation. The emitter factors demands through four singleton questions, explores reachable histories and refines by observations, outputs and successors. The simulation checker reconstructs required observations and edges from scalar source evaluation. It checks preservation. The refinement procedure and independent separating tests address minimality.
+- `test-boundary` checks complete and restricted demand domains, separating examples and the difference between removals and prospective additions.
+- `test-strategy` checks private decisions under partial information, timing of disclosure, finite observation costs and exhausted searches. The caller supplies each actor's visible history.
+- `test-lineage` compares the emitted runtime, a literal oracle and a separately written whole-history control. It changes the observation promise, exercises all 10,752 baseline edges and runs 512 proposal races against the local owner. A matching table size alone cannot identify a plan.
+- `test-stream` checks a generator with two calls, one to the consumer through a symbol map and one to the previous closure. Call order is part of the source. The late consumer may change interpretation once. Finite profiles yield 21, 43, 87, 175 and 351 classes. When optimization runs out of work, `Stream.lower` can continue with the original pending calls. The table and window attempts share a budget of transition coordinates. Unbounded switching delay and visible work retain the sequence. Session checkpoints suspend a single process-local owner.
+
+## A scoped call after suspension
+
+`language.Scope` describes one suspended operation. Its three bit functions belong to the saved installation, its replacement and an outer installation, in that order. The body calls either the scoped binding or the explicit outer binding. `compiler.compileScope` returns a runtime image in the supplied buffer and a matching entry. Admit it with `check.admit` and pass the entry to `run.enter`.
+
+The first action keeps or replaces the scoped installation. The next action performs the call on zero or one. `Scope.Action` gives the action codes. A refusal returns 0 without changing the cut. Acceptance returns 1, then the operation returns `2 + bit` plus twice the receiver index when the contract exposes the receiver. The operation can run once per history. These are inert cuts.
+
+For two identical inner functions, observing only the answer permits three states. Observing the recipient forces four. Explicit outer calls still need only three. The [scope test](test/cases/scoped.zig) exercises all 256 source and observation combinations against independent histories and the handwritten control.
+
+## Resource limits and reuse
+
+`compiler.compile` uses one logical work budget for source binding, port derivation, emission, refinement and the final simulation. It charges instruction visits, finite table coordinates, states, transitions and refinement work. The checker evaluates the 32 input triples directly and reuses those scalar answers across permission masks. Cancellation and exhaustion discard the candidate. The original term can still run. These counts describe logical operations, independent of elapsed time.
+
+Emission writes directly into open, armed and terminal row ranges in discovery order. The refinement frontier needs three u32 arrays over the reachable states. Separate limits cover states, edges, proof storage and separator pairs. The frontier and proof limits count peak live allocation requests in those categories, including overlapping buffers. They exclude allocator bookkeeping, stack space and the emitted machine. Each refinement round computes its class map directly in the memory it will keep. The two indexing arrays live only during that calculation. The first eight round descriptors fit on the stack. For a shorter proof the result stores exactly the descriptors used. At eight rounds the compiler reserves space for the remaining possible splits within the proof budget. This can reserve unused descriptors for a deep proof. The descriptor alignment matches the class maps so a contiguous sequence of allocations can be released in reverse order.
+
+Separator search compares output and successor observations in breadth-first action order. When the pair and frontier limits leave room to index all but one state, it queues a pair only if it joins two previously disconnected groups. Any suffix that distinguishes an omitted pair must distinguish an earlier link in the connecting chain. The first distinguishing word therefore stays shortest, with ties broken by action order. The queue keeps actual states for replay and grows in separate blocks. With a smaller index the search records individual pairs instead, so a small reachable region can still fit. Both searches report exhaustion if a limit runs out.
+
+Evidence rows are ordered by candidate and occurrence. Evaluation and restoration match each requested use against this order, check its full identity and mark its position once. Only evaluation writes a whole assignment. Reindexing starts at the first row for each source. Duplicate detection for unordered substitution targets can still take quadratic time. Evidence and snapshots are fixed-size values, so callers must allow stack space for their chosen dimensions.
+
+Restricted tables and menus use successive input bits to locate a row in at most 65 visits. Menus keep the first discovery order. A restricted table first maps each observed input to its earliest history. A conflicting output returns that history and the current one. At completion the table replaces each representative with its target answer and sorts by input for binary search.
+
+For large inventories use `R.deriveInto(source, target, inventory, &table, &scratch)` with `R = factor.Restricted(n)`, `R.Table` and `R.Scratch`. The exact result borrows the table until its next use as an output. Other outcomes leave it empty. For `M = factor.Menus(n)` use `menus.compileInto(&histories, policies, &scratch)` with an `M` and `M.Scratch`. Errors preserve the previous result. Keep writable storage disjoint from inputs and from each other. Both operations take eight scratch bytes per slot and retain none. The value forms `derive` and `compile` also need room on the stack for their local scratch, values and copies.
+
+`Problem.start` charges one tuple and one work unit per supplied world before deduplication. Each `advance` call gets a fresh budget for the remaining search over distinct worlds.
+
+`Game` checks that each actor has at most one move per private history. With a nonempty node list, enumeration, inspection and projection reject a short binding or node buffer before validating the game. The checker scans ordered views once. For unordered views it sorts batches of keys and checks each batch against the remaining moves. Enumeration, inspection and projection use the caller’s binding scratch, so the number of batches stays bounded as the game grows. Treat that scratch as temporary across calls, including failures. The standalone `domain()` uses a fixed buffer and can still take quadratic time on large unordered inputs. Program numbers always follow declaration order.
+
+`Observation.plans` keeps the smallest numeric masks of all minimal affordable probe sets within `max_sets`, then sorts them by cost and mask. `Plans.checked` counts the covered prefix, stopping before the first omitted minimum. `Plans.visited` counts solver calls.
+
+The planner checks the empty set first. If any active world has no legal action, no probe policy can succeed. It discards probes that cost more than the budget or have an answer that leaves every world possible. A probe that resolves every answer on its own is a minimum by itself. Every probe needed by a larger minimum must share a path with a second probe. The planner keeps only probes that can form a pair within both the mask prefix and the price ceiling. If none can, it leaves the subset table untouched. Otherwise it checks the remaining probes together before splitting the search. If even this set cannot meet the budget, no subset can. Otherwise the planner computes the cheapest way to finish from each group of worlds and the least already spent to reach it. This rules out probes that no affordable policy can use.
+
+When searching combinations of probes, the planner can omit a world if a retained world has the same menu and accompanies it in every maximal unresolved answer of every available probe. The planner computes these relationships for all worlds together before dropping any. Once it finds a maximal answer, it sets aside all subsets of that answer and groups the remaining answers by the first world outside it. Each later intersection that still needs a decision preserves that relationship. Answers that already permit a decision need no further probes. A matching menu alone is insufficient. Policy lookup and the caller’s scratch requirements still use the original worlds.
+
+The planner intersects each answer with the worlds still possible at that decision. If one answer contains another, any policy for the larger set also works on the smaller one at no extra cost. Only the largest sets under inclusion carry the path’s price forward and contribute requirements on the way back. Otherwise a redundant answer can make a later decision look cheaper to reach. The containment check scans the probe’s answers once per distinct unresolved intersection.
+
+For each possible first probe, the planner combines the requirements of its remaining answers. A probe required by one answer and ruled out by another makes that choice impossible. Across the remaining choices, only shared requirements and exclusions carry back to the caller. This keeps the search from repeating a known minimum even when several probes can play the same role.
+
+The planner compares probes at every reachable decision where the original probe can be used within budget. A replacement must be available there, cost no more and have each unresolved answer contained in an answer of the original. A minimum never needs both. When equal-price probes can replace each other, the planner searches with the lowest ID of each group. It then expands each group one ID at a time, merging the new masks from the end of the output buffer. Every replacement increases the mask, so an omitted answer can never produce a smaller one. Callers still get each distinct choice.
+
+The planner rules out probe pairs that cannot occur together. A probe can have later choices on the same path, and different answers can require different continuations. For each maximal answer that still needs a decision, the planner checks whether every feasible first choice for a sibling settles this answer immediately. Both answers have the same remaining budget, so that sibling’s first probe suffices without adding a probe to the plan. Coverage is transitive. Mutually covering answers have identical first choices and all of them finish immediately. Only then does the planner use the lower world mask to break a tie. Each check considers a distinct sibling once, even when many answers project to it. The planner compares masks of feasible first choices and immediate solutions. It checks the resulting menus because another decision can be free. Pricing still considers every answer.
+
+No distinct maximal answer contains another. Pricing a first choice reads only proper subsets, so the planner temporarily stores the feasible choices in the slot for that answer’s best price. It restores the price from those choices before following the answer. An optimal choice must be present because the split itself is affordable.
+
+For each split the planner uses the budget left after paying for it. Reaching a child more cheaply elsewhere cannot pay for its continuations here. A probe that cannot split the child cannot split any subset of it. A probe that can split it but costs too much to finish immediately may still fit later. When that distinction matters, the planner follows affordable decisions from the child, including free probes. It reuses the scratch space that held arrival costs for smaller sets of worlds whose splits it has already processed. This can revisit subsets across different splits. The resulting pairs are candidates for the search. They need not occur together in a minimum.
+
+A feasibility check may use all the probes that occur in a prefix, even when their union lies outside it. The planner splits such a group on its highest undecided bit, so only one branch can still cross the limit. It reports only masks inside the prefix and makes at most `max_sets` solver calls.
+
+Inside the prefix the planner chooses among the undecided probes of a known minimum if the group still contains one. Otherwise it considers all undecided probes. It prefers the probe that rules out the most other undecided probes in this branch. It first explores sets without the probe and then sets with it. This separates choices that could repeat an old answer before branching on unrelated probes. It may find a larger mask first, so it keeps the smallest masks seen and tracks the smallest one displaced when the output fills.
+
+The planner skips ranges of earlier results whose shared bits rule out a match. When exclusions shrink the available set, it recalculates the price. A cheaper policy that needs extra probes cannot lower the reported price of a smaller set. The search can still take exponential time, including when overlapping answers allow many combinations of continuations that lead to the same minima.
+
+`Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. After reducing worlds, `plans` resets only the scratch entries its search workspace overlaps. The caller still supplies the full buffer and its allocator may initialize all of it. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
+
+Start a finite stream with `Table.initial()`. Each `push` returns a summary that carries its table’s identity through the next push or answer. Independently deriving the same table preserves that identity. A different switch limit, call order or handler family requires a new summary. Treat the table as read-only until deinitialization.
+
+A `Window` uses a newest-first table with a zero switch limit. It can change its switch limit while it still holds the entire input, provided the new limit covers the stored symbols and fits the buffer. Once any older input has been summarized, use `extend(symbol)` to gain one switch position with one new symbol. Simply raising `cap` then fails with `IncompatibleSummary`, even when the older input happens to act like the empty word.
+
+For a terminal answer with a finite switch limit `k`, the first `k` calls in invocation order can use either handler. All later calls use the second. A newest-first window keeps the latest `k` symbols and folds evicted symbols into a summary. An oldest-first session keeps the first `k` symbols and folds subsequent symbols in arrival order. Only the newest-first order supports increasing the limit with a new symbol once folding has started. Keep the window’s internal storage intact when copying it.
+
+Before copying handlers for a finite stream, the optimizer checks that at least one representation can fit a row within the specified limits. It caps each row, row array and window at one quarter of the address space to leave room for scratch storage and growth. Its class index also respects the hash table’s load and capacity limits. With a positive oldest-first limit, only the window is available. When no finite representation fits those limits, `Stream.compile` reports `DerivationLimit` and `Stream.lower` can retain the pending calls under the original switch bound. Allocation failure still propagates.
+
+Scoped compilation uses a local 512-byte scratch buffer with the caller’s allocator as fallback. No scratch survives that call. Stream sessions include alignment padding in the handler allocation when the allocator permits in-place growth. Persistent sessions release nodes in reverse allocation order.
+
+With Zig 0.17.1’s single-threaded `FixedBufferAllocator.allocator()`, emission, refinement, separator search and stream table construction temporarily reserve the unused part of the buffer. Raw machines and search blocks grow from the high end. Results grow from the low end. The frontier and proof limits apply to allocations inside this workspace. A failed attempt releases the reservation. Success returns the unused tail and keeps one allocation for the result, which can include intermediate table storage for streams. Release results in reverse order to recover the original capacity. Interleaving other live allocations can prevent recovery. Wrappers and thread-safe allocators use their own allocation and release behavior.
+
+Use each stream session from one caller at a time. All stream types in the module share one nonwrapping checkpoint counter. A checkpoint resumes only the session that issued it, once. Presenting another session’s checkpoint leaves the original reply cursor and ticket intact. During a persistent push, an allocator callback cannot seal, park or push the session. A failed allocation leaves it open with the prior history intact. Deinitialize only after all calls and callbacks have returned.
+
+## Trust and scope
+
+`Product.identity` checks the source simulation before issuing the expected identity. `check.admit` validates a finite PRAX runtime against a trusted identity and owns its decoded copy. The header, states, edges and alignment padding share one contiguous allocation. The demo transports both through a trusted local fixture. For external input the expected identity must come from an independent trusted source. The [catalog](src/data/catalog.zig) and [wire fixtures](test/cases/wire.zig) describe the two finite projections. They are experimental and carry no general service or migration guarantees.
+
+To start one computation, pass the result of `Product.entry(x, allowed)` to `run.enter` or `host.start`. For repeated selections, `Product.encoder()` checks the simulation once and copies the entry map and plan identity. Call `encoder.entry(x, allowed)` even after destroying the compiler product. A fresh admission of the same runtime accepts those entries. A different plan rejects them before starting a session. Entries are trusted producer data, just like the expected identity.
+
+Keep inputs stable during each call. Keep admitted plans alive while sessions borrow them. `host.start` starts a fresh local subject with a verified entry. Only the current handle can submit or transfer it. Pass the handle by value. Transfer checks the current checkpoint, advances the generation and invalidates prior handles without allocating. Handles assume cooperative in-process callers and must never be reconstructed from integers. Close sessions after all callers stop. Process restart in the demo recovers an inert computation. Durable ownership, general higher-order control, interpreter replacement and the integrated application remain outside this first implementation.

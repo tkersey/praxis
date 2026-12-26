@@ -1,0 +1,137 @@
+const std = @import("std");
+const Build = std.Build;
+const pin = std.mem.trim(u8, @embedFile(".zigversion"), " \n");
+comptime {
+    if (!std.mem.eql(u8, @import("builtin").zig_version_string, pin))
+        @compileError("Praxis requires Zig " ++ pin ++ ". Select that toolchain and retry.");
+}
+
+fn runTests(b: *Build, suite: *Build.Step, root: *Build.Module) void {
+    const test_bin = b.addTest(.{ .root_module = root });
+    const run = b.addRunArtifact(test_bin);
+    suite.dependOn(&run.step);
+}
+
+pub fn build(b: *Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const data = b.addModule("praxis_data", .{ .root_source_file = b.path("src/data/root.zig"), .target = target, .optimize = optimize });
+    const lib = b.addModule("praxis", .{ .root_source_file = b.path("src/praxis.zig"), .target = target, .optimize = optimize });
+    lib.addImport("praxis_data", data);
+    const law = b.createModule(.{ .root_source_file = b.path("src/law/root.zig"), .target = target, .optimize = optimize });
+    law.addImport("praxis_data", data);
+    lib.addImport("law", law);
+    const language = b.createModule(.{ .root_source_file = b.path("src/language/root.zig"), .target = target, .optimize = optimize });
+    language.addImport("praxis_data", data);
+    language.addImport("law", law);
+    lib.addImport("language", language);
+    const derive = b.createModule(.{ .root_source_file = b.path("src/derive/root.zig"), .target = target, .optimize = optimize });
+    derive.addImport("praxis_data", data);
+    derive.addImport("law", law);
+    lib.addImport("derive", derive);
+    const check = b.createModule(.{ .root_source_file = b.path("src/check/root.zig"), .target = target, .optimize = optimize });
+    check.addImport("praxis_data", data);
+    lib.addImport("check", check);
+    const simulation = b.createModule(.{ .root_source_file = b.path("src/check/boolean.zig"), .target = target, .optimize = optimize });
+    simulation.addImport("praxis_data", data);
+    simulation.addImport("law", law);
+    lib.addImport("simulation", simulation);
+    const run = b.createModule(.{ .root_source_file = b.path("src/run/root.zig"), .target = target, .optimize = optimize });
+    run.addImport("praxis_data", data);
+    run.addImport("check", check);
+    lib.addImport("run", run);
+    const host = b.createModule(.{ .root_source_file = b.path("src/host/root.zig"), .target = target, .optimize = optimize });
+    host.addImport("praxis_data", data);
+    host.addImport("check", check);
+    host.addImport("run", run);
+    lib.addImport("host", host);
+    const conventional = b.createModule(.{ .root_source_file = b.path("test/conventional/root.zig"), .target = target, .optimize = optimize });
+    const oracle = b.createModule(.{ .root_source_file = b.path("test/oracle/bits.zig"), .target = target, .optimize = optimize });
+    const audit_step = b.step("check", "Check formatting, imports, inventory and downstream use");
+    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("apps"), b.path("test"), b.path("tools"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    audit_step.dependOn(&fmt.step);
+    const audit_root = b.createModule(.{ .root_source_file = b.path("tools/check.zig"), .target = b.graph.host, .optimize = optimize });
+    const audit = b.addRunArtifact(b.addTest(.{ .root_module = audit_root }));
+    audit.has_side_effects = true;
+    audit.setCwd(b.path("."));
+    audit_step.dependOn(&audit.step);
+    const consumer = b.createModule(.{ .root_source_file = b.path("test/consumer/main.zig"), .target = target, .optimize = optimize });
+    consumer.addImport("praxis", lib);
+    consumer.addImport("praxis_data", data);
+    runTests(b, audit_step, consumer);
+    const all = b.step("test", "Run deterministic offline tests");
+    all.dependOn(&audit.step);
+    const kernel = b.step("test-kernel", "Check finite completion");
+    const boundary = b.step("test-boundary", "Check open terms and decoders");
+    const lineage = b.step("test-lineage", "Check replay and state histories");
+    for ([_]*Build.Step{ kernel, boundary, lineage }) |s| all.dependOn(s);
+    const reference = b.step("test-oracle", "Run the literal source semantics in isolation");
+    runTests(b, reference, oracle);
+    for ([_]*Build.Step{ kernel, boundary, lineage }) |s| s.dependOn(reference);
+    const strategy = b.step("test-strategy", "Check decentralized strategies and probes");
+    const stream = b.step("test-stream", "Check delayed interpretation and change of handler");
+    const protocol = b.step("test-protocol", "Check serialized runtime against source histories");
+    runTests(b, lineage, conventional);
+    kernel.dependOn(protocol);
+    lineage.dependOn(protocol);
+    all.dependOn(strategy);
+    all.dependOn(stream);
+    const Suite = struct { *Build.Step, []const u8 };
+    const suites = [_]Suite{ .{ kernel, "finite" }, .{ kernel, "transposition" }, .{ boundary, "boundary" }, .{ boundary, "amendments" }, .{ strategy, "strategy" }, .{ stream, "stream" }, .{ protocol, "lineage" }, .{ lineage, "scoped" }, .{ lineage, "owner" }, .{ lineage, "wire" } };
+    var paths: [suites.len][]const u8 = undefined;
+    for (suites, &paths) |suite, *registered| {
+        const path = b.fmt("test/cases/{s}.zig", .{suite[1]});
+        registered.* = path;
+        const root = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
+        root.addImport("praxis", lib);
+        root.addImport("oracle", oracle);
+        root.addImport("conventional", conventional);
+        root.addImport("praxis_data", data);
+        runTests(b, suite[0], root);
+    }
+
+    const suite_list = b.addOptions();
+    suite_list.addOption([]const []const u8, "suites", &paths);
+    audit_root.addOptions("suite_list", suite_list);
+
+    const demo = b.step("demo", "Compile a fresh open program and continue in an isolated process");
+    const driver = b.createModule(.{ .root_source_file = b.path("apps/demo.zig"), .target = target, .optimize = optimize });
+    driver.addImport("praxis", lib);
+    const producer = b.addExecutable(.{ .name = "praxis-demo", .root_module = driver });
+    const bench = b.step("bench", "Measure states, transitions and bytes as JSON Lines");
+    const measure = b.addRunArtifact(producer);
+    measure.addArg("--measure");
+    bench.dependOn(&measure.step);
+    const inventory = b.addRunArtifact(producer);
+    inventory.addArg("--measure");
+    const compare = b.addSystemCommand(&.{"cmp"});
+    compare.addFileArg(b.path("test/fixtures/boolean-v1.jsonl"));
+    compare.addFileArg(inventory.captureStdOut(.{}));
+    lineage.dependOn(&compare.step);
+    const produce = b.addRunArtifact(producer);
+    produce.has_side_effects = true;
+    const saved = produce.addOutputFileArg2("snapshot", .{});
+    const consumer_run = b.createModule(.{ .root_source_file = b.path("test/consumer/recover.zig"), .target = target, .optimize = optimize });
+    consumer_run.addImport("praxis_data", data);
+    consumer_run.addImport("check", check);
+    consumer_run.addImport("run", run);
+    const recover = b.addRunArtifact(b.addExecutable(.{ .name = "praxis-recover", .root_module = consumer_run }));
+    recover.addFileArg(saved);
+    demo.dependOn(&recover.step);
+    protocol.dependOn(demo);
+    const wasm = b.step("wasm", "Build the standalone recovery program for WASI");
+    const guest = b.createModule(.{ .root_source_file = b.path("test/consumer/recover.zig"), .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }), .optimize = .ReleaseSafe });
+    guest.addImport("praxis_data", data);
+    guest.addImport("check", check);
+    guest.addImport("run", run);
+    const wasi = b.addExecutable(.{ .name = "praxis-recover", .root_module = guest });
+    const artifact = b.addInstallArtifact(wasi, .{});
+    const replay = b.addSystemCommand(&.{"node"});
+    replay.addFileArg(b.path("tools/recover.mjs"));
+    replay.addArtifactArg(wasi);
+    replay.addFileArg(saved);
+    b.step("test-wasm", "Replay the native fixture in WASI with Node").dependOn(&replay.step);
+    wasm.dependOn(&artifact.step);
+    all.dependOn(audit_step);
+    b.default_step.dependOn(audit_step);
+}

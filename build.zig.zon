@@ -1,0 +1,7 @@
+.{
+    .name = .praxis,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x9db9462bd9cf7310,
+    .paths = .{ ".zigversion", "build.zig", "build.zig.zon", "src", "tools", "test", "apps", "README.md" },
+}
