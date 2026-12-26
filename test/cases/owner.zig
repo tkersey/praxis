@@ -179,3 +179,29 @@ test "one KiB supports repeated handoffs and storage reuse never revives an old 
     try expectError(error.NotOwner, next.session.view(retired));
     _ = try next.session.view(next.handle);
 }
+
+test "fixed workspace returns from a session to its plan and the caller" {
+    const fixture = try Fixture.load();
+    defer fixture.plan.deinit();
+    const entry = try fixture.encoder.entry(0, 15);
+    const bytes = try check.encode(alloc, fixture.plan.machine(), entry.identity.binding);
+    defer alloc.free(bytes);
+    var storage: [16000]u8 align(16) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&storage);
+    for (0..8) |prefix| {
+        const keep = try region.allocator().alloc(u8, prefix);
+        defer region.allocator().free(keep);
+        for (0..2) |_| {
+            const plan = try check.admit(region.allocator(), bytes, entry.identity, .{});
+            const end = region.end_index;
+            const first = try host.start(region.allocator(), plan, entry);
+            const second = try host.start(region.allocator(), plan, entry);
+            second.session.deinit();
+            _ = try first.session.view(first.handle);
+            first.session.deinit();
+            try equal(end, region.end_index);
+            plan.deinit();
+            try equal(prefix, region.end_index);
+        }
+    }
+}

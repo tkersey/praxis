@@ -1,4 +1,5 @@
 const std = @import("std");
+const Workspace = @import("workspace.zig");
 const law = @import("law");
 const d = @import("praxis_data");
 const q = @import("quotient.zig");
@@ -40,6 +41,14 @@ fn active(row: []d.Edge, here: u32, choice: u16, receipts: [2]u32, terminals: u3
 }
 
 pub fn lower(alloc: std.mem.Allocator, term: law.Term, promise: law.Promise, budget: *q.Limits) !q.Result {
+    var workspace = Workspace.init(alloc);
+    defer workspace.deinit();
+    var result = try emitMachine(&workspace, term, promise, budget);
+    workspace.finish(&result);
+    return result;
+}
+
+fn emitMachine(workspace: *Workspace, term: law.Term, promise: law.Promise, budget: *q.Limits) !q.Result {
     const rows = try Rows.lower(term, budget);
     const actions = promise.profile.actionCount();
     var armed_count: u32 = 0;
@@ -53,10 +62,10 @@ pub fn lower(alloc: std.mem.Allocator, term: law.Term, promise: law.Promise, bud
     const num_edges = count * actions;
     if (count > budget.max_states or num_edges > budget.max_edges) return error.Exhausted;
     try budget.charge(count + num_edges);
-    const states = try alloc.alloc(d.State, count);
-    defer alloc.free(states);
-    const edges = try alloc.alloc(d.Edge, num_edges);
-    defer alloc.free(edges);
+    const states = try workspace.temporary(d.State, count);
+    defer workspace.release(states);
+    const edges = try workspace.temporary(d.Edge, num_edges);
+    defer workspace.release(edges);
 
     var armed: u32 = open_count;
     var terminal: u32 = terminal_base;
@@ -91,7 +100,7 @@ pub fn lower(alloc: std.mem.Allocator, term: law.Term, promise: law.Promise, bud
         }
     }
     if (armed != terminal_base or terminal != count) return error.InvalidMachine;
-    return q.minimizeWithin(alloc, .{ .states = states, .edges = edges, .action_count = actions }, budget);
+    return q.minimizeWithin(workspace.allocator(), .{ .states = states, .edges = edges, .action_count = actions }, budget);
 }
 
 pub fn scoped(alloc: std.mem.Allocator, source: law.Scope, budget: *q.Limits) !q.Result {

@@ -319,6 +319,26 @@ test "two search pairs fit a 48-byte frontier even without remap" {
     try equal(limits.max_proof_bytes, trace.live);
     try trace.excludeRetained(witness.actions);
     try trace.expectPeakWithin(limits.max_frontier_bytes);
+    var storage: [52]u8 align(8) = undefined;
+    for (0..storage.len) |available| {
+        var limited = std.heap.FixedBufferAllocator.init(storage[0..available]);
+        if (q.separate(limited.threadSafeAllocator(), machine, 0, 1, limits)) |found| {
+            var saved = found.?;
+            try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, saved.actions);
+            saved.deinit();
+        } else |err| {
+            try equal(error.OutOfMemory, err);
+            try equal(0, limited.end_index);
+        }
+    }
+    var region = std.heap.FixedBufferAllocator.init(&storage);
+    for (0..3) |_| {
+        var saved = (try q.separate(region.allocator(), machine, 0, 1, limits)).?;
+        try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, saved.actions);
+        try equal(@as(usize, 4), region.end_index);
+        saved.deinit();
+        try equal(0, region.end_index);
+    }
 }
 
 fn proofPeak(n: usize, rounds: usize) !void {
@@ -389,6 +409,14 @@ test "refinement can retry after any work cutoff and release a completed proof" 
             again.deinit();
             try equal(0, region.end_index);
             break;
+        }
+        for (1..5) |offset| {
+            var prefixed = std.heap.FixedBufferAllocator.init(&storage);
+            const prefix = try prefixed.allocator().alloc(u8, offset);
+            defer prefixed.allocator().free(prefix);
+            var result = try q.minimize(prefixed.allocator(), raw, .{});
+            result.deinit();
+            try equal(offset, prefixed.end_index);
         }
         for (0..storage.len) |bytes| {
             var limited = std.heap.FixedBufferAllocator.init(storage[0..bytes]);

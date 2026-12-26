@@ -1,4 +1,5 @@
 const std = @import("std");
+const Workspace = @import("workspace.zig");
 const Allocator = std.mem.Allocator;
 
 const max_block = std.math.maxInt(usize) / 4;
@@ -124,8 +125,10 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             order: Order,
             rows: []const Row,
             capacity: usize,
+            storage: ?[]u8 = null,
 
             fn freeRows(self: *const Table) void {
+                if (self.storage) |bytes| return self.allocator.free(bytes);
                 for (self.rows) |row| self.allocator.free(row.answers);
                 self.allocator.free(self.rows.ptr[0..self.capacity]);
             }
@@ -246,6 +249,14 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         }
 
         fn deriveWithin(allocator: Allocator, handlers: []const Handler, shape: Dimensions, order: Order, limits: *Limits) Error!Table {
+            var workspace = Workspace.init(allocator);
+            defer workspace.deinit();
+            var table = try buildTable(workspace.allocator(), handlers, shape, order, limits);
+            workspace.finish(&table);
+            return table;
+        }
+
+        fn buildTable(allocator: Allocator, handlers: []const Handler, shape: Dimensions, order: Order, limits: *Limits) Error!Table {
             const cap = shape.cap;
             var table = Builder{
                 .allocator = allocator,
@@ -394,7 +405,6 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         const Node = struct { symbol: u8, next: ?*Node = null };
         const Stack = struct {
             handlers: []const Handler,
-            allocation_len: usize,
             first: ?*Node = null,
             last: ?*Node = null,
 
@@ -441,6 +451,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         const Owner = struct {
             allocator: Allocator,
             contract: Contract,
+            allocation_len: usize,
             machine: Machine,
             status: union(enum) {
                 active: Phase,
@@ -477,11 +488,12 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     },
                     .persistent => |*stack| blk: {
                         stack.freeNodes(alloc, owner.contract.order);
-                        break :blk std.mem.sliceAsBytes(stack.handlers).ptr[0..stack.allocation_len];
+                        break :blk std.mem.sliceAsBytes(stack.handlers);
                     },
                 };
+                const allocation = storage.ptr[0..owner.allocation_len];
                 alloc.destroy(owner);
-                alloc.free(storage);
+                alloc.free(allocation);
             }
 
             pub fn representation(self: *Session) Representation {
@@ -653,7 +665,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             const owned = try allocator.alloc(Handler, handlers.len);
             var storage = std.mem.sliceAsBytes(owned);
             errdefer allocator.free(storage);
-            if (first == null) {
+            {
                 const padding = std.mem.alignPointerOffset(storage.ptr + storage.len, @alignOf(Owner)) orelse 0;
                 if (padding != 0 and allocator.resize(storage, storage.len + padding)) storage.len += padding;
             }
@@ -665,7 +677,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             }
             const owner = try allocator.create(Owner);
             errdefer allocator.destroy(owner);
-            var machine = Machine{ .persistent = .{ .handlers = owned, .allocation_len = storage.len } };
+            var machine = Machine{ .persistent = .{ .handlers = owned } };
             if (first) |shape| {
                 if (bounded(allocator, owned, contract.latest_switch.?, contract.order, shape, limits)) |finite| {
                     machine = finite;
@@ -673,7 +685,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     if (err != error.DerivationLimit or source == .direct) return err;
                 }
             }
-            owner.* = .{ .allocator = allocator, .contract = contract, .machine = machine };
+            owner.* = .{ .allocator = allocator, .contract = contract, .allocation_len = storage.len, .machine = machine };
             return @ptrCast(owner);
         }
     };

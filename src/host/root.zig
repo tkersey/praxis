@@ -72,8 +72,16 @@ const State = struct {
 };
 
 pub const Session = opaque {
+    const size = @sizeOf(State) + @alignOf(State) - 1;
+
+    fn storage(self: *Session) *State {
+        const bytes: [*]u8 = @ptrCast(self);
+        const offset = std.mem.alignPointerOffset(bytes, @alignOf(State)).?;
+        return @ptrCast(@alignCast(bytes + offset));
+    }
+
     fn acquire(self: *Session, handle: Handle) !*State {
-        const state: *State = @ptrCast(@alignCast(self));
+        const state = self.storage();
         if (!state.mutex.tryLock()) return error.Busy;
         errdefer state.mutex.unlock();
         if (state.handle() != handle) return error.NotOwner;
@@ -140,8 +148,8 @@ pub const Session = opaque {
     }
 
     pub fn deinit(self: *Session) void {
-        const state: *State = @ptrCast(@alignCast(self));
-        state.alloc.destroy(state);
+        const state = self.storage();
+        state.alloc.free(@as([*]u8, @ptrCast(self))[0..size]);
     }
 };
 
@@ -153,13 +161,15 @@ pub const Started = struct {
 pub fn start(alloc: Allocator, plan: *const check.CheckedPlan, entry: run.Entry) !Started {
     const cut = try run.enter(plan, entry);
     if ((try run.view(plan, cut)).sort != 0) return error.NotEntry;
-    const state = try alloc.create(State);
-    errdefer alloc.destroy(state);
+    const bytes = try alloc.alloc(u8, Session.size);
+    errdefer alloc.free(bytes);
+    const session: *Session = @ptrCast(bytes.ptr);
+    const state = session.storage();
     state.* = .{
         .alloc = alloc,
         .plan = plan,
         .current = .{ .generation = try issue(), .revision = 0, .bytes = undefined },
     };
     _ = try run.freeze(plan, cut, &state.current.bytes);
-    return .{ .session = @ptrCast(state), .handle = state.handle() };
+    return .{ .session = session, .handle = state.handle() };
 }

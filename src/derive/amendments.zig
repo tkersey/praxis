@@ -1,4 +1,5 @@
 const std = @import("std");
+const Workspace = @import("workspace.zig");
 const d = @import("praxis_data");
 const q = @import("quotient.zig");
 
@@ -21,6 +22,14 @@ fn menu(replies: u8, mask: u8) u32 {
 }
 
 pub fn compile(alloc: std.mem.Allocator, replies: u8, mode: Mode, limits: q.Limits) !q.Result {
+    var workspace = Workspace.init(alloc);
+    defer workspace.deinit();
+    var result = try derive(&workspace, replies, mode, limits);
+    workspace.finish(&result);
+    return result;
+}
+
+fn derive(workspace: *Workspace, replies: u8, mode: Mode, limits: q.Limits) !q.Result {
     if (replies < 1 or replies > 4) return error.InvalidDomain;
     const width = 2 * replies;
     const count = @as(usize, 1) << @intCast(width);
@@ -32,10 +41,10 @@ pub fn compile(alloc: std.mem.Allocator, replies: u8, mode: Mode, limits: q.Limi
     if (count > limits.max_states or count * actions > limits.max_edges) return error.Exhausted;
     var work = limits;
     try work.charge(count * (1 + @as(usize, bit(replies)) * replies + actions));
-    const states = try alloc.alloc(d.State, count);
-    defer alloc.free(states);
-    const edges = try alloc.alloc(d.Edge, count * actions);
-    defer alloc.free(edges);
+    const states = try workspace.temporary(d.State, count);
+    defer workspace.release(states);
+    const edges = try workspace.temporary(d.Edge, count * actions);
+    defer workspace.release(edges);
     for (states, 0..) |*state, i| {
         const mask: u8 = @intCast(i);
         state.* = .{ .sort = 0, .view = menu(replies, mask) };
@@ -44,7 +53,7 @@ pub fn compile(alloc: std.mem.Allocator, replies: u8, mode: Mode, limits: q.Limi
             edges[i * actions + a] = .{ .output = 0, .target = target };
         }
     }
-    return q.minimize(alloc, .{ .states = states, .edges = edges, .action_count = actions }, work);
+    return q.minimize(workspace.allocator(), .{ .states = states, .edges = edges, .action_count = actions }, work);
 }
 
 pub fn encode3(mask: u8) !u5 {

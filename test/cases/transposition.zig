@@ -117,3 +117,49 @@ test "the sole refinement frontier is three u32 arrays over reachable rows" {
         try product.verify();
     }
 }
+
+test "fixed workspace handles late exhaustion and repeated emission" {
+    const term = l.Term.xor();
+    const promise = l.Promise{ .profile = .amend };
+    var storage: [65536]u8 align(16) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&storage);
+    const alloc = region.allocator();
+    const prefix = try alloc.alloc(u8, 3);
+    defer alloc.free(prefix);
+    @memset(prefix, 0xa5);
+    var lo: u64 = 0;
+    var hi: u64 = 1 << 20;
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        if (p.compiler.compile(alloc, term, promise, .{ .max_work = mid })) |product| {
+            var compiled = product;
+            compiled.deinit();
+            hi = mid;
+        } else |err| {
+            try equal(error.Exhausted, err);
+            lo = mid;
+        }
+        try equal(prefix.len, region.end_index);
+    }
+    try reject(error.Exhausted, p.compiler.compile(alloc, term, promise, .{ .max_work = lo }));
+    for (0..2) |_| {
+        var product = try p.compiler.compile(alloc, term, promise, .{ .max_work = hi });
+        _ = try product.entry(0, 15);
+        product.deinit();
+        try equal(prefix.len, region.end_index);
+        var result = try p.amendments.compile(alloc, 4, .remove, .{});
+        result.deinit();
+        try equal(prefix.len, region.end_index);
+    }
+    var held = try p.compiler.compile(alloc, term, promise, .{});
+    const row_size = @sizeOf(p.data.State) + @as(usize, held.quotient.machine.action_count) * @sizeOf(p.data.Edge);
+    try std.testing.expect(region.end_index <= storage.len - held.quotient.classes.len * row_size);
+    const live = try alloc.alloc(u8, 8);
+    @memset(live, 0x5a);
+    const end = region.end_index;
+    held.deinit();
+    try equal(end, region.end_index);
+    for (prefix) |byte| try equal(0xa5, byte);
+    for (live) |byte| try equal(0x5a, byte);
+    alloc.free(live);
+}

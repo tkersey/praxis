@@ -1,4 +1,5 @@
 const std = @import("std");
+const Workspace = @import("workspace.zig");
 const d = @import("praxis_data");
 const Allocator = std.mem.Allocator;
 const none = std.math.maxInt(u32);
@@ -34,9 +35,15 @@ pub const Result = struct {
     classes: []const u32,
     rounds: []const Round,
     round_capacity: usize,
+    storage: ?[]u8 = null,
 
     pub fn deinit(self: *Result) void {
         const alloc = self.allocator;
+        if (self.storage) |bytes| {
+            alloc.free(bytes);
+            self.* = undefined;
+            return;
+        }
         alloc.free(self.machine.edges);
         alloc.free(self.machine.states);
         releaseProof(alloc, self.rounds, self.round_capacity);
@@ -139,6 +146,14 @@ pub fn minimize(alloc: Allocator, raw: d.Machine, limits: Limits) Error!Result {
 }
 
 pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
+    var workspace = Workspace.init(alloc);
+    defer workspace.deinit();
+    var result = try refine(workspace.allocator(), raw, work);
+    workspace.finish(&result);
+    return result;
+}
+
+fn refine(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
     try start(raw, work);
     const n = raw.states.len;
     if (n > work.max_frontier_bytes / (3 * @sizeOf(u32))) return error.Exhausted;
@@ -210,9 +225,10 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
 pub const Witness = struct {
     allocator: Allocator,
     actions: []const u16,
+    storage: ?[]u8 = null,
 
     pub fn deinit(self: *Witness) void {
-        self.allocator.free(self.actions);
+        if (self.storage) |bytes| self.allocator.free(bytes) else self.allocator.free(self.actions);
         self.* = undefined;
     }
 };
@@ -243,7 +259,7 @@ const Pair = struct {
 };
 
 const Search = struct {
-    allocator: Allocator,
+    workspace: *Workspace,
     buckets: []u32,
     blocks: [32][]Pair = @splat(&.{}),
     len: u32 = 0,
@@ -254,7 +270,7 @@ const Search = struct {
         var n: usize = self.blocks.len;
         while (n != 0) {
             n -= 1;
-            if (self.blocks[n].len != 0) self.allocator.free(self.blocks[n]);
+            if (self.blocks[n].len != 0) self.workspace.release(self.blocks[n]);
         }
     }
 
@@ -289,7 +305,7 @@ const Search = struct {
         const slot = Slot.at(self.len);
         if (slot.offset == 0) {
             const count = @min(self.len + 1, self.capacity - self.len);
-            self.blocks[slot.block] = try self.allocator.alloc(Pair, count);
+            self.blocks[slot.block] = try self.workspace.temporary(Pair, count);
         }
         self.blocks[slot.block][slot.offset] = .{ .lo = lo, .hi = hi, .action = action, .parent = parent, .next = head.* };
         head.* = self.len;
@@ -305,7 +321,12 @@ const Search = struct {
         }
         if (len > self.work.max_proof_bytes / @sizeOf(u16)) return error.Exhausted;
         try self.work.charge(2 * @as(u64, len));
-        const actions = try self.allocator.alloc(u16, len);
+        const alloc = self.workspace.allocator();
+        if (self.workspace.fixed != null) {
+            alloc.free(self.buckets);
+            self.buckets = &.{};
+        }
+        const actions = try alloc.alloc(u16, len);
         actions[len - 1] = last;
         i = index;
         while (self.get(i).parent != none) : (i = self.get(i).parent) {
@@ -317,6 +338,15 @@ const Search = struct {
 };
 
 pub fn separate(alloc: Allocator, machine: d.Machine, left: u32, right: u32, limits: Limits) Error!?Witness {
+    var workspace = Workspace.init(alloc);
+    defer workspace.deinit();
+    var result = try findSeparator(&workspace, machine, left, right, limits);
+    if (result) |*witness| workspace.finish(witness);
+    return result;
+}
+
+fn findSeparator(workspace: *Workspace, machine: d.Machine, left: u32, right: u32, limits: Limits) Error!?Witness {
+    const alloc = workspace.allocator();
     var work = limits;
     try start(machine, &work);
     const n = machine.states.len;
@@ -333,14 +363,14 @@ pub fn separate(alloc: Allocator, machine: d.Machine, left: u32, right: u32, lim
     const bytes = limits.max_frontier_bytes - count * @sizeOf(u32);
     try work.charge(count);
     const buckets = try alloc.alloc(u32, count);
-    defer alloc.free(buckets);
     @memset(buckets, none);
     var search = Search{
-        .allocator = alloc,
+        .workspace = workspace,
         .buckets = buckets,
         .capacity = @min(limits.max_pairs, none, bytes / @sizeOf(Pair)),
         .work = work,
     };
+    defer alloc.free(search.buckets);
     defer search.deinit();
     try search.enqueue(left, right, none, 0);
     var i: u32 = 0;

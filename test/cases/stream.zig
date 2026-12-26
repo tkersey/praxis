@@ -829,3 +829,25 @@ test "persistent handler alignment preserves a live prefix across retries" {
         }
     }
 }
+
+test "fixed workspace supports repeated table construction and fallback" {
+    const g = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    var storage: [16384]u8 align(16) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&storage);
+    const alloc = region.allocator();
+    const prefix = try alloc.alloc(u8, 1);
+    defer alloc.free(prefix);
+    for (0..3) |_| {
+        var table = try S.derive(alloc, &pair, 1, .newest_first, .{});
+        _ = try table.push(table.initial(), 1);
+        table.deinit();
+        try equal(prefix.len, region.end_index);
+        for ([_]stream.Limits{ .{}, .{ .max_classes = 1 } }) |limits| {
+            const session = try S.lower(alloc, g, &pair, .{ .latest_switch = 1 }, limits);
+            try equal(if (limits.max_classes == 1) S.Representation.persistent else S.Representation.table, session.representation());
+            try session.push(0);
+            session.deinit();
+            try equal(prefix.len, region.end_index);
+        }
+    }
+}
