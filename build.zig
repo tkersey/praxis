@@ -18,6 +18,9 @@ pub fn build(b: *Build) void {
     const data = b.addModule("praxis_data", .{ .root_source_file = b.path("src/data/root.zig"), .target = target, .optimize = optimize });
     const lib = b.addModule("praxis", .{ .root_source_file = b.path("src/praxis.zig"), .target = target, .optimize = optimize });
     lib.addImport("praxis_data", data);
+    const derive = b.createModule(.{ .root_source_file = b.path("src/derive/root.zig"), .target = target, .optimize = optimize });
+    derive.addImport("praxis_data", data);
+    lib.addImport("derive", derive);
     const oracle = b.createModule(.{ .root_source_file = b.path("test/oracle/bits.zig"), .target = target, .optimize = optimize });
     const check = b.step("check", "Check formatting, imports, inventory and downstream use");
     const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("test"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
@@ -37,6 +40,14 @@ pub fn build(b: *Build) void {
     const reference = b.step("test-oracle", "Run the literal source semantics in isolation");
     runTests(b, reference, oracle);
     for ([_]*Build.Step{ kernel, boundary, lineage }) |s| s.dependOn(reference);
+    const Suite = struct { *Build.Step, []const u8 };
+    for ([_]Suite{ .{ kernel, "finite" }, .{ boundary, "boundary" } }) |suite| {
+        const root = b.createModule(.{ .root_source_file = b.path(b.fmt("test/cases/{s}.zig", .{suite[1]})), .target = target, .optimize = optimize });
+        root.addImport("praxis", lib);
+        root.addImport("oracle", oracle);
+        root.addImport("praxis_data", data);
+        runTests(b, suite[0], root);
+    }
     all.dependOn(check);
     b.default_step.dependOn(check);
 }
