@@ -68,20 +68,69 @@ pub const Game = struct {
     moves: []const Move,
     nodes: []const Node,
 
-    pub fn domain(self: Game) Error!u64 {
-        if (self.nodes.len == 0) return error.EmptyDomain;
+    fn view(move: Move) u64 {
+        return @as(u64, @backingInt(move.actor)) << 32 | @backingInt(move.history);
+    }
+
+    fn compare(key: u64, other: u64) std.math.Order {
+        return std.math.order(key, other);
+    }
+
+    fn distinct(moves: []const Move, keys: []u64) Error!void {
+        var remaining = moves;
+        while (remaining.len != 0) {
+            const batch = keys[0..@min(keys.len, remaining.len)];
+            for (batch, remaining[0..batch.len]) |*key, move| key.* = view(move);
+            std.mem.sortUnstable(u64, batch, {}, std.sort.asc(u64));
+            for (batch[1..], batch[0 .. batch.len - 1]) |key, prev| {
+                if (key == prev) return error.DuplicateView;
+            }
+            remaining = remaining[batch.len..];
+            for (remaining) |move| {
+                const key = view(move);
+                if (key < batch[0] or key > batch[batch.len - 1]) continue;
+                if (std.sort.binarySearch(u64, batch, key, compare) != null) return error.DuplicateView;
+            }
+        }
+    }
+
+    fn validateViews(moves: []const Move, scratch: []Binding) Error!void {
+        if (moves.len < 2) return;
+        for (moves[1..], moves[0 .. moves.len - 1]) |move, prev| {
+            if (view(move) <= view(prev)) break;
+        } else return;
+        var local: [256]u64 = undefined;
+        if (moves.len <= local.len or scratch.len < moves.len) return distinct(moves, &local);
+        const bindings = scratch[0..moves.len];
+        const bytes = std.mem.alignInSlice(std.mem.sliceAsBytes(bindings), @alignOf(u64)).?;
+        defer @memset(bindings, .{ .action = 0 });
+        return distinct(moves, std.mem.bytesAsSlice(u64, bytes[0 .. bytes.len / 8 * 8]));
+    }
+
+    fn programs(self: Game, through: *usize) Error!u64 {
         var count: u64 = 1;
         for (self.moves, 0..) |move, i| {
             if (move.actions == 0) return error.InvalidMove;
-            for (self.moves[0..i]) |other| {
-                if (move.actor == other.actor and move.history == other.history) return error.DuplicateView;
-            }
+            through.* = i + 1;
             if (move.committed) |action| {
                 if (action >= move.actions) return error.InvalidMove;
             } else {
                 count = std.math.mul(u64, count, move.actions) catch return error.DomainOverflow;
             }
         }
+        return count;
+    }
+
+    pub fn domain(self: Game) Error!u64 {
+        return self.validate(&.{});
+    }
+
+    fn validate(self: Game, scratch: []Binding) Error!u64 {
+        if (self.nodes.len == 0) return error.EmptyDomain;
+        var through: usize = 0;
+        const total = self.programs(&through);
+        try validateViews(self.moves[0..through], scratch);
+        const count = try total;
         for (self.nodes, 0..) |node, i| {
             const children = switch (node) {
                 .success, .failure, .unresolved => continue,
@@ -100,7 +149,7 @@ pub const Game = struct {
     }
 
     fn prepare(self: Game, work: Workspace) Error!u64 {
-        const total = try self.domain();
+        const total = try self.validate(work.bindings);
         if (work.bindings.len < self.moves.len or work.nodes.len < self.nodes.len) {
             return error.InsufficientSpace;
         }
@@ -578,17 +627,37 @@ pub const Observation = struct {
             self.count += 1;
         }
 
-        fn substitute(self: *Planner, start: usize, target: u64, lower: u64) bool {
-            const options = self.substitutes[@ctz(target)] & lower;
-            if (options == 0) return false;
-            const source = options & -%options;
-            for (self.output[start..self.count]) |prior| {
-                if (prior.probes & source == 0) continue;
-                const probes = prior.probes ^ source ^ target;
-                if (probes >= self.cutoff) break;
-                self.emit(probes, prior.cost);
+        fn retain(self: *Planner, index: usize, value: Alternative) void {
+            if (index < self.output.len) {
+                self.output[index] = value;
+            } else self.cutoff = value.probes;
+        }
+
+        fn expand(self: *Planner, source: u64, target: u64) void {
+            if (target >= self.cutoff) return;
+            const delta = target - source;
+            const limit = self.cutoff - delta;
+            var left = self.count;
+            var end = left;
+            for (self.output[0..left]) |prior| {
+                if (prior.probes >= limit) break;
+                if (prior.probes & source != 0) end += 1;
             }
-            return true;
+            self.count = @min(end, self.output.len);
+            var i = left;
+            while (end > left) {
+                i -= 1;
+                const prior = self.output[i];
+                if (prior.probes >= limit or prior.probes & source == 0) continue;
+                const expanded = prior.probes + delta;
+                while (self.output[left - 1].probes > expanded) {
+                    left -= 1;
+                    end -= 1;
+                    self.retain(end, self.output[left]);
+                }
+                end -= 1;
+                self.retain(end, .{ .probes = expanded, .cost = prior.cost });
+            }
         }
 
         fn block(self: *Planner, fixed: u64, optional: u64, known: ?Candidate) void {
@@ -616,10 +685,8 @@ pub const Observation = struct {
             }
             const split = std.math.floorPowerOfTwo(u64, prior & extra);
             const rest = extra ^ split;
-            const start = self.count;
-            const ordered = split > rest and (start == 0 or self.output[start - 1].probes < required);
             self.block(required, rest, null);
-            if (!ordered or !self.substitute(start, split, rest)) self.block(required | split, rest, live);
+            self.block(required | split, rest, live);
         }
     };
 
@@ -685,7 +752,14 @@ pub const Observation = struct {
         if (@popCount(available) >= 2) {
             defer @memset(table.steps, .impossible);
             planner.indexRefinements(available);
-            planner.block(0, available, null);
+            var representatives = available;
+            for (planner.substitutes, 0..) |earlier, i| {
+                if (earlier != 0) representatives &= ~bit(i);
+            }
+            planner.block(0, representatives, null);
+            for (planner.substitutes, 0..) |earlier, i| {
+                if (earlier != 0) planner.expand(earlier & -%earlier, bit(i));
+            }
         }
         while (singles != 0) : (singles &= singles - 1) {
             const i = @ctz(singles);

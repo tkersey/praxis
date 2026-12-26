@@ -71,13 +71,15 @@ Emission writes directly into open, armed and terminal row ranges in discovery o
 
 `Problem.start` charges one tuple and one work unit per supplied world before deduplication. Each `advance` call gets a fresh budget for the remaining search over distinct worlds.
 
+`Game` checks that each actor has at most one move per private history. It scans ordered views once. For unordered views it sorts batches of keys and checks each batch against the remaining moves. Enumeration, inspection and projection use the caller’s binding scratch, so the number of batches stays bounded as the game grows. Treat that scratch as temporary across calls, including failures. The standalone `domain()` uses a fixed buffer and can still take quadratic time on large unordered inputs. Program numbers always follow declaration order.
+
 `Observation.plans` keeps the smallest numeric masks of all minimal affordable probe sets within `max_sets`, then sorts them by cost and mask. `Plans.checked` counts the covered prefix, stopping before the first omitted minimum. `Plans.visited` counts solver calls.
 
 The planner checks the empty set first. It discards probes that cost more than the budget or have an answer that leaves every world possible. A probe that resolves every answer on its own is a minimum by itself. The planner checks the remaining probes together before splitting the search. If even this set cannot meet the budget, no subset can. Otherwise the planner computes the cheapest way to finish from each group of worlds and the least already spent to reach it. This rules out probes that no affordable policy can use.
 
 For each possible first probe, the planner combines the requirements of all its answers. A probe required by one answer and ruled out by another makes that choice impossible. Across the remaining choices, only shared requirements and exclusions carry back to the caller. This keeps the search from repeating a known minimum even when several probes can play the same role.
 
-Two probes cannot both be necessary if one costs no more and each of its unresolved answers is contained in an answer of the other. Answers that already admit a menu need no more work. When equal-price probes can replace each other, the planner can swap IDs in earlier minima to produce the next group in order. Each caller choice remains distinct.
+Two probes cannot both be necessary if one costs no more and each of its unresolved answers is contained in an answer of the other. Answers that already admit a menu need no more work. When equal-price probes can replace each other, the planner searches with the lowest ID of each group. It then expands each group one ID at a time, merging the new masks from the end of the output buffer. Every replacement increases the mask, so an omitted answer can never produce a smaller one. Callers still get each distinct choice.
 
 A feasibility check may use all the probes that occur in a prefix, even when their union lies outside it. The planner splits such a group on its highest undecided bit, so only one branch can still cross the limit. It reports only masks inside the prefix and makes at most `max_sets` solver calls.
 

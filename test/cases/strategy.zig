@@ -87,6 +87,39 @@ test "§2.6 invalid graphs, duplicated private views, overflow and empty coverag
     try expectError(error.DomainOverflow, game.domain());
 }
 
+test "§2.6 checking large private views keeps declaration order and sees changed commitments" {
+    var moves: [1025]s.Move = undefined;
+    var bindings: [moves.len + 1]s.Binding = undefined;
+    var evidence: [1]s.Evidence = undefined;
+    const game = s.Game{ .moves = &moves, .nodes = &.{.success} };
+    const work = s.Workspace{ .bindings = bindings[1..], .nodes = &evidence };
+    for (&moves, 0..) |*m, i| {
+        m.* = move(alice, (i * 101) % moves.len, 2);
+        if (i != 1 and i != 513) m.committed = @intCast(i & 1);
+    }
+    try equal(4, try game.domain());
+    for (0..4) |program| {
+        try equal(.success, try game.inspect(program, work));
+        for (work.bindings, 0..) |binding, i| {
+            const expected = if (i == 1) program & 1 else if (i == 513) program >> 1 else i & 1;
+            try equal(expected, binding.action);
+        }
+    }
+    const last = &moves[moves.len - 1];
+    last.* = moves[0];
+    try expectError(error.DuplicateView, game.domain());
+    try expectError(error.DuplicateView, game.inspect(0, work));
+    last.actor = bob;
+    last.committed = 1;
+    try equal(.success, try game.inspect(0, work));
+    try equal(1, work.bindings[moves.len - 1].action);
+    last.* = moves[moves.len - 2];
+    last.committed = 2;
+    try expectError(error.DuplicateView, game.inspect(0, work));
+    last.actions = 0;
+    try expectError(error.InvalidMove, game.inspect(0, work));
+}
+
 const World = struct { a: u8, b: u8, required: u8 };
 const Channel = enum { sealed, early, late, shared };
 
@@ -791,6 +824,55 @@ test "§7.3 each answer must fit the remaining price even when several probes se
             try equal(s.Alternative{ .probes = triple, .cost = 2 }, choice);
         }
         try expect(plans.visited <= n * n);
+    }
+}
+
+test "§7.3 duplicating a conditional choice changes the output without repeating the search" {
+    const singles = [_]u64{ 1, 2, 4, 8, 16, 32, 64, 128 };
+    const problem = s.Observation{ .allowed = &singles, .goal = .full_menu };
+    const pairs = [_]u64{ 9, 17, 18, 20, 24, 33, 34, 36, 40, 48, 65, 66 };
+    var steps: [256]s.Step = undefined;
+    var output: [pairs.len]s.Alternative = undefined;
+    var probes: [2 * pairs.len]s.Probe = undefined;
+    var answers: [probes.len][singles.len + pairs.len]u64 = undefined;
+    var visits: u64 = 0;
+    for ([_]usize{ 3, 4 }) |width| {
+        const n = width * (pairs.len / 2);
+        for (probes[0..n], answers[0..n], 0..) |*probe, *row, i| {
+            const pos = 2 * (i / width);
+            const role = i % width;
+            row[0..8].* = singles;
+            if (role == 0) {
+                row[8..12].* = .{ 3, 12, pairs[pos], pairs[pos + 1] };
+                probe.* = .{ .price = 3, .outcomes = row[0..12] };
+            } else {
+                row[8] = if (role == 1) 7 else 14;
+                var j: usize = 9;
+                for (pairs, 0..) |pair, k| {
+                    if (k == pos + @as(usize, @intFromBool(role != 1))) continue;
+                    row[j] = pair;
+                    j += 1;
+                }
+                probe.* = .{ .price = 2, .outcomes = row };
+            }
+        }
+        const count = (width - 2) * (pairs.len / 2);
+        const plans = try problem.plans(255, probes[0..n], 5, bit(n), &steps, &output);
+        try equal(bit(n), plans.checked);
+        try equal(count, plans.alternatives.len);
+        for (plans.alternatives, 0..) |choice, i| {
+            const start = width * (i / (width - 2));
+            const expected = 3 * bit(start) | bit(start + 2 + i % (width - 2));
+            try equal(s.Alternative{ .probes = expected, .cost = 5 }, choice);
+        }
+        if (width == 3) visits = plans.visited else try equal(visits, plans.visited);
+        var partial: [pairs.len]s.Alternative = undefined;
+        for (0..count) |cap| {
+            const cut = output[cap].probes;
+            const prefix = try problem.plans(255, probes[0..n], 5, cut + 1, &steps, partial[0..cap]);
+            try equal(cut, prefix.checked);
+            try std.testing.expectEqualSlices(s.Alternative, output[0..cap], prefix.alternatives);
+        }
     }
 }
 
