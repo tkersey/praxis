@@ -51,3 +51,30 @@ test "sharing a converter cannot recover an erased input unless the observer res
     try fails(error.InvalidTerm, l.Term.init(&.{.first}));
     try fails(error.InvalidTerm, l.Term.init(&.{ .zero, .one }));
 }
+
+test "§9.7 keeping both alternatives loses a later nested observation" {
+    const Domain = p.factor.Restricted(2);
+    var rows: [2]u64 = undefined;
+    const first: u64 = 1;
+    for ([_]u64{ 1, 3 }, &rows) |second, *row| {
+        const total = first + second;
+        const first_callback = first - 1;
+        const last = first_callback + second;
+        const old = first | ((total % 2) << 1) | ((total % 2) << 2) | (first_callback << 3) |
+            (((total -| 1) % 2) << 4) | (((total -| 2) % 2) << 5);
+        const retained: u64 = @intFromBool(second == 1);
+        row.* = old | (((last -| 2) % 2) << 6) | (retained << 7);
+    }
+    const pair = [_]u64{ 1, 2, 4, 8, 16, 32 };
+    const result = try Domain.derive(&pair, &.{64}, .{ .complete = &rows });
+    try equal(.impossible, std.meta.activeTag(result));
+    try equal(0, result.impossible.question);
+    try equal(64, (result.impossible.left ^ result.impossible.right) & 127);
+    const refined = pair ++ [_]u64{128};
+    const repair = try Domain.derive(&refined, &.{64}, .{ .complete = &rows });
+    try equal(.exact, std.meta.activeTag(repair));
+    for (rows, 0..) |row, expected| {
+        const saved = try p.factor.answers(row, &refined);
+        try equal(expected, try repair.exact.decode(saved));
+    }
+}

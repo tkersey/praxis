@@ -30,6 +30,14 @@ For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection c
 
 `bench` writes deterministic JSON Lines. `test-lineage` checks them against [the versioned inventory](test/fixtures/boolean-v1.jsonl). Each runtime is shared by its cuts. A serialized cut costs 126 bytes. The simulation uses one u32 per raw state. Its first 64 entries supply the 256-byte entry map. The detached encoder costs 320 bytes including that map and one shared plan identity. The counts exclude build scratch, executable code, allocator overhead and host records. They measure representation size only.
 
+## What changes when two choices can run in sequence?
+
+`zig build test-context` runs packet 0 of *Least adequate context for an adaptive computation* (2.0, 26 December 2026). A caller can decrement a counter once after the first four returns (A) or twice after all twelve (B). Across 4,096 histories, each alternative alone needs 12 classes. A one-time choice between them needs 16. Keeping both options and adding the right to try A and then B needs 19. The test derives a one-bit supplement for the three ambiguous classes and checks what happens if its source disappears.
+
+Two more examples show why a correct simulation can keep redundant state and why a chooser with one private bit cannot always implement a centralized decision. These are finite tests of the existing public API. They supply the experiments and visible histories explicitly. General program synthesis remains future work.
+
+The baseline is commit `b7d794d8071c5d8852baf9aa0f7f9a620d120857`, also the tree merged in `5209a47`. With Zig 0.17.1 on `aarch64-macos.27.4...27.4-none` in Debug, `zig build bench` produced the versioned inventory above, SHA-256 `1db38d6199928667050e27309fcf72d78512c56b8097b78d929e5221c790615f`.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.
