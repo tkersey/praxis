@@ -34,6 +34,7 @@ pub fn main(init: std.process.Init) !void {
                 .cut_bytes = p.run.cut_size,
                 .runtime_bytes = try p.check.encodedSize(table),
                 .entry_bytes = 64 * @sizeOf(u32),
+                .encoder_bytes = @sizeOf(p.compiler.Encoder),
                 .simulation_bytes = raw * @sizeOf(u32),
             }, .{});
             defer alloc.free(json);
@@ -44,7 +45,8 @@ pub fn main(init: std.process.Init) !void {
         }
         std.debug.print("{s}  {d} open / {d} total states / {d} edges\n", .{ @tagName(profile), count, table.states.len, table.edges.len });
         if (profile != .amend) continue;
-        const id = try product.identity();
+        const encoder = try product.encoder();
+        const id = encoder.identity;
         const offset = 64 + p.run.cut_size;
         const buffer = try alloc.alloc(u8, offset + try p.check.encodedSize(table));
         defer alloc.free(buffer);
@@ -53,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
         const image = try p.check.encodeInto(table, id.binding, buffer[offset..]);
         const plan = try p.check.admit(alloc, image, id, .{});
         defer plan.deinit();
-        const cut = try p.run.enter(plan, try product.entry(x, allowed));
+        const cut = try p.run.enter(plan, try encoder.entry(x, allowed));
         _ = try p.run.freeze(plan, cut, buffer[64..offset]);
         try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = buffer });
     }

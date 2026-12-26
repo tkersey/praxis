@@ -56,19 +56,19 @@ test "PRAX runtime and cut agree with independent byte fixtures and detach from 
     try t.expectEqualDeep(model, plan.machine());
     try t.expectEqualSlices(u8, &fixture(model_hex), try check.encodeInto(plan.machine(), binding, bytes));
 
-    const first = try run.enter(plan, 0);
+    const first = try run.enter(plan, .{ .identity = expected, .class = 0 });
     var frozen: [run.cut_size]u8 = undefined;
     try t.expectEqualSlices(u8, &fixture(cut_hex), try run.freeze(plan, first, &frozen));
     try t.expectEqual(first, try run.restore(plan, &frozen));
     try t.expectEqualSlices(u8, &fixture(cut_hex), try run.freeze(plan, try run.restore(plan, &frozen), &frozen));
     for (model.states, 0..) |state, i| {
-        const cut = try run.enter(plan, @intCast(i));
+        const cut = try run.enter(plan, .{ .identity = expected, .class = @intCast(i) });
         try t.expectEqual(state, try run.view(plan, cut));
         for (0..model.action_count) |action| {
             const edge = model.edges[i * model.action_count + action];
             const result = try run.step(plan, cut, @intCast(action));
             try t.expectEqual(edge.output, result.output);
-            try t.expectEqual(try run.enter(plan, edge.target), result.cut);
+            try t.expectEqual(try run.enter(plan, .{ .identity = expected, .class = edge.target }), result.cut);
             try t.expectEqual(result.cut, try run.restore(plan, try run.freeze(plan, result.cut, &frozen)));
         }
     }
@@ -165,7 +165,8 @@ test "equal dimensions do not transfer a class between runtime identities" {
     const id = try check.identity(model, binding);
     const plan = try check.admit(t.allocator, &fixture(model_hex), id, .{});
     defer plan.deinit();
-    const cut = try run.enter(plan, 0);
+    const entry = run.Entry{ .identity = id, .class = 0 };
+    const cut = try run.enter(plan, entry);
     var changed_edges = model.edges[0..4].*;
     changed_edges[3].output += 1;
     var changed_model = model;
@@ -177,7 +178,8 @@ test "equal dimensions do not transfer a class between runtime identities" {
         try t.expectError(error.WrongPlan, check.admit(t.allocator, bytes, id, .{}));
         const other = try check.admit(t.allocator, bytes, other_id, .{});
         defer other.deinit();
-        const fresh = try run.enter(other, cut.class);
+        try t.expectError(error.WrongPlan, run.enter(other, entry));
+        const fresh = try run.enter(other, .{ .identity = other_id, .class = 0 });
         try t.expectEqual(try run.view(plan, cut), try run.view(other, fresh));
         try t.expectError(error.WrongPlan, run.view(other, cut));
         try t.expectError(error.WrongPlan, run.step(other, cut, 0));
@@ -196,7 +198,7 @@ test "invalid models, short writes and overlapping table storage preserve prior 
     const id = try check.identity(model, binding);
     const plan = try check.admit(t.allocator, &fixture(model_hex), id, .{});
     defer plan.deinit();
-    const cut = try run.enter(plan, 0);
+    const cut = try run.enter(plan, .{ .identity = id, .class = 0 });
     for (0..size) |len| try t.expectError(error.ShortOutput, check.encodeInto(model, binding, out[0..len]));
     for (0..run.cut_size) |len| try t.expectError(error.ShortOutput, run.freeze(plan, cut, out[0..len]));
     var bad = model;
@@ -227,10 +229,10 @@ test "empty action alphabet admits inspections and refuses invalid indices" {
     const id = try check.identity(inspect, binding);
     const plan = try check.admit(t.allocator, bytes, id, .{ .max_edges = 0 });
     defer plan.deinit();
-    var cut = try run.enter(plan, 1);
+    var cut = try run.enter(plan, .{ .identity = id, .class = 1 });
     try t.expectEqual(model.states[1], try run.view(plan, cut));
     try t.expectError(error.InvalidAction, run.step(plan, cut, 0));
-    try t.expectError(error.InvalidClass, run.enter(plan, 2));
+    try t.expectError(error.InvalidClass, run.enter(plan, .{ .identity = id, .class = 2 }));
     cut.class = std.math.maxInt(u32);
     try t.expectError(error.InvalidClass, run.view(plan, cut));
     try t.expectError(error.InvalidClass, run.step(plan, cut, 0));

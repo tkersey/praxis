@@ -163,7 +163,7 @@ pub const Started = struct {
     handle: *const Handle,
 };
 
-pub fn start(alloc: Allocator, plan: *const check.CheckedPlan, entry: u32) !Started {
+pub fn start(alloc: Allocator, plan: *const check.CheckedPlan, entry: run.Entry) !Started {
     const cut = try run.enter(plan, entry);
     if ((try run.view(plan, cut)).sort != 0) return error.NotEntry;
     const state = try alloc.create(State);

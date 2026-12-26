@@ -9,19 +9,16 @@ const expectError = std.testing.expectError;
 
 const Fixture = struct {
     plan: *const check.CheckedPlan,
-    entries: [64]u32,
+    encoder: praxis.compiler.Encoder,
 
     fn load() !Fixture {
         var product = try praxis.compiler.compile(alloc, praxis.language.Term.xor(), .{ .profile = .amend }, .{});
         defer product.deinit();
-        try product.verify();
-        var entries: [64]u32 = undefined;
-        for (&entries, 0..) |*entry, i| entry.* = try product.entry(@intCast(i / 16), @intCast(i % 16));
+        const encoder = try product.encoder();
         const machine = product.quotient.machine;
-        const identity = try check.identity(machine, product.binding);
         const bytes = try check.encode(alloc, machine, product.binding);
         defer alloc.free(bytes);
-        return .{ .plan = try check.admit(alloc, bytes, identity, .{}), .entries = entries };
+        return .{ .plan = try check.admit(alloc, bytes, encoder.identity, .{}), .encoder = encoder };
     }
 };
 
@@ -57,7 +54,8 @@ test "the current owner rechecks each of 512 proposed activations and consumes o
     const fixture = try Fixture.load();
     defer fixture.plan.deinit();
     var counts = [3]usize{ 0, 0, 0 };
-    for (fixture.entries, 0..) |entry, i| {
+    for (0..64) |i| {
+        const entry = try fixture.encoder.entry(@intCast(i / 16), @intCast(i % 16));
         const x: u8 = @intCast(i / 16);
         const allowed: u8 = @intCast(i % 16);
         for ([_]u2{ 0, 1, 2, 3 }) |y| {
@@ -97,10 +95,10 @@ test "the current owner rechecks each of 512 proposed activations and consumes o
 test "same bytes do not renew a stale owner or override an exact revision" {
     const fixture = try Fixture.load();
     defer fixture.plan.deinit();
-    const first = try host.start(alloc, fixture.plan, fixture.entries[15]);
+    const first = try host.start(alloc, fixture.plan, try fixture.encoder.entry(0, 15));
     const s = first.session;
     defer s.deinit();
-    const other = try host.start(alloc, fixture.plan, fixture.entries[15]);
+    const other = try host.start(alloc, fixture.plan, try fixture.encoder.entry(0, 15));
     defer other.session.deinit();
     const old = first.handle;
     const before = try s.checkpoint(old);
@@ -126,14 +124,14 @@ test "same bytes do not renew a stale owner or override an exact revision" {
     try equal(host.Result{ .output = 3, .status = .rejected }, try s.submit(fresh, exact));
     try equal(host.Result{ .output = 1, .status = .replayed }, try s.submit(fresh, current));
     const armed = try praxis.run.restore(fixture.plan, &(try s.checkpoint(fresh)).bytes);
-    try expectError(error.NotEntry, host.start(alloc, fixture.plan, armed.class));
+    try expectError(error.NotEntry, host.start(alloc, fixture.plan, .{ .identity = armed.identity, .class = armed.class }));
 }
 
 test "a failed handoff retains the old handle and the original open cut" {
     const fixture = try Fixture.load();
     defer fixture.plan.deinit();
     var failing = std.testing.FailingAllocator.init(alloc, .{});
-    const live = try host.start(failing.allocator(), fixture.plan, fixture.entries[15]);
+    const live = try host.start(failing.allocator(), fixture.plan, try fixture.encoder.entry(0, 15));
     const s = live.session;
     defer s.deinit();
     const h = live.handle;

@@ -13,6 +13,16 @@ pub const check = @import("check");
 pub const run = @import("run");
 pub const host = @import("host");
 pub const compiler = struct {
+    pub const Encoder = struct {
+        identity: check.Identity,
+        classes: [64]u32,
+
+        pub fn entry(self: *const Encoder, x: u8, allowed: u8) !run.Entry {
+            if (x >= 4 or allowed >= 16) return error.InvalidBinding;
+            return .{ .identity = self.identity, .class = self.classes[16 * x + allowed] };
+        }
+    };
+
     pub const Product = struct {
         term: language.Term,
         promise: language.Promise,
@@ -22,9 +32,13 @@ pub const compiler = struct {
             self.quotient.deinit();
             self.* = undefined;
         }
-        pub fn entry(self: *const Product, x: u8, allowed: u8) !u32 {
-            if (x >= 4 or allowed >= 16) return error.InvalidBinding;
-            return self.quotient.classes[16 * x + allowed];
+        pub fn encoder(self: *const Product) !Encoder {
+            const id = try self.identity();
+            return .{ .identity = id, .classes = self.quotient.classes[0..64].* };
+        }
+
+        pub fn entry(self: *const Product, x: u8, allowed: u8) !run.Entry {
+            return (try self.encoder()).entry(x, allowed);
         }
         pub fn verify(self: *const Product) !void {
             try @import("simulation").verify(self.term, self.promise, self.binding, self.quotient.machine, self.quotient.classes);

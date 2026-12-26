@@ -2,6 +2,11 @@ const check = @import("check");
 const d = @import("praxis_data");
 const Plan = check.CheckedPlan;
 
+pub const Entry = struct {
+    identity: check.Identity,
+    class: u32,
+};
+
 pub const Cut = struct {
     identity: check.Identity,
     class: u32,
@@ -12,9 +17,10 @@ pub const Step = struct {
     output: u32,
 };
 
-pub fn enter(plan: *const Plan, class: u32) !Cut {
-    if (class >= plan.machine().states.len) return error.InvalidClass;
-    return .{ .identity = plan.identity(), .class = class };
+pub fn enter(plan: *const Plan, entry: Entry) !Cut {
+    const cut = Cut{ .identity = entry.identity, .class = entry.class };
+    _ = try view(plan, cut);
+    return cut;
 }
 
 pub fn view(plan: *const Plan, cut: Cut) !d.State {

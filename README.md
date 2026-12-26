@@ -28,7 +28,7 @@ For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection c
 | Also remove permissions | 37 | 69 | 3,584 | 966 | 8,242 |
 | Also add permissions | 64 | 96 | 4,608 | 1,728 | 14,500 |
 
-`bench` writes deterministic JSON Lines. `test-lineage` checks them against [the versioned inventory](test/fixtures/boolean-v1.jsonl). Each runtime is shared by its cuts. A serialized cut costs 126 bytes. The producer can materialize the entry map as 64 u32s and the simulation as one u32 per raw state. The first 64 simulation entries already supply the entry map. The counts exclude build scratch, executable code, allocator overhead and host records. They measure representation size only.
+`bench` writes deterministic JSON Lines. `test-lineage` checks them against [the versioned inventory](test/fixtures/boolean-v1.jsonl). Each runtime is shared by its cuts. A serialized cut costs 126 bytes. The simulation uses one u32 per raw state. Its first 64 entries supply the 256-byte entry map. The detached encoder costs 320 bytes including that map and one shared plan identity. The counts exclude build scratch, executable code, allocator overhead and host records. They measure representation size only.
 
 ## Write a consumer
 
@@ -58,5 +58,7 @@ The Boolean term has two fixed lexical slots and a reply. Repeated uses of a slo
 ## Trust and scope
 
 `Product.identity` checks the source simulation before issuing the expected identity. `check.admit` validates a finite PRAX runtime against a trusted identity and owns its decoded copy. The demo transports both through a trusted local fixture. For external input the expected identity must come from an independent trusted source. The [catalog](src/data/catalog.zig) and [wire fixtures](test/cases/wire.zig) describe the two finite projections. They are experimental and carry no general service or migration guarantees.
+
+To start one computation, pass the result of `Product.entry(x, allowed)` to `run.enter` or `host.start`. For repeated selections, `Product.encoder()` checks the simulation once and copies the entry map and plan identity. Call `encoder.entry(x, allowed)` even after destroying the compiler product. A fresh admission of the same runtime accepts those entries. A different plan rejects them before starting a session. Entries are trusted producer data, just like the expected identity.
 
 Keep inputs stable during each call. Keep admitted plans alive while sessions borrow them. `host.start` starts a fresh local subject with a verified entry. Only the current handle can submit or transfer it. Transfer checks the current checkpoint and invalidates prior handles. Close sessions after all callers stop. Process restart in the demo recovers an inert computation. Durable ownership, general higher-order control, interpreter replacement and the integrated application remain outside this first implementation.

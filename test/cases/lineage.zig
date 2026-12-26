@@ -129,10 +129,15 @@ fn observeOne(visible: u2) Trial {
 
 const Fixture = struct {
     plan: *const check.CheckedPlan,
-    entries: [64]u32,
+    encoder: praxis.compiler.Encoder,
+
+    fn entry(self: *const Fixture, i: usize) !run.Entry {
+        const state = open(i);
+        return self.encoder.entry(state.x, state.allowed);
+    }
 
     fn enter(self: *const Fixture, i: usize) !run.Cut {
-        return run.enter(self.plan, self.entries[i]);
+        return run.enter(self.plan, try self.entry(i));
     }
 };
 
@@ -172,7 +177,7 @@ fn histories() ![256]oracle.State {
 fn load(trial: Trial) !Fixture {
     var product = try praxis.compiler.compile(alloc, language.Term.xor(), trial.promise, .{});
     defer product.deinit();
-    const identity = try product.identity();
+    const encoder = try product.encoder();
     const quotient = product.quotient;
     try equal(trial.rounds.len, quotient.rounds.len);
     const raw = try histories();
@@ -193,19 +198,14 @@ fn load(trial: Trial) !Fixture {
         }
         try equal(expected, counts);
     }
-    var entries: [64]u32 = undefined;
-    for (&entries, 0..) |*class, i| {
-        const state = open(i);
-        class.* = try product.entry(state.x, state.allowed);
-    }
     const bytes = try check.encode(alloc, quotient.machine, product.binding);
     defer alloc.free(bytes);
-    const plan = try check.admit(alloc, bytes, identity, .{});
+    const plan = try check.admit(alloc, bytes, encoder.identity, .{});
     errdefer plan.deinit();
     try equal(trial.actions, plan.machine().action_count);
     try equal(trial.emitted_edges, plan.machine().edges.len);
     try equal(quotient.rounds[quotient.rounds.len - 1].count, plan.machine().states.len);
-    return .{ .plan = plan, .entries = entries };
+    return .{ .plan = plan, .encoder = encoder };
 }
 
 fn restored(plan: *const check.CheckedPlan, cut: run.Cut) !run.Cut {
@@ -245,7 +245,7 @@ fn observe(fixture: *const Fixture, i: usize, w: oracle.Separator) !u32 {
 fn checkSeparators(trial: Trial, fixture: *const Fixture) !void {
     for (0..64) |i| for (0..i) |j| {
         const witness = oracle.separate(@intCast(i), @intCast(j), trial.actions != 0, trial.actions == 18);
-        try equal(witness == null, fixture.entries[i] == fixture.entries[j]);
+        try equal(witness == null, fixture.encoder.classes[i] == fixture.encoder.classes[j]);
         if (witness) |w| {
             const left = try observe(fixture, i, w);
             const right = try observe(fixture, j, w);
@@ -454,11 +454,11 @@ test "§2.8 an old class loses a distinction required by a real continuation" {
     const edits = try load(amend);
     defer edits.plan.deinit();
 
-    try equal(menus.entries[5], menus.entries[16 * 3 + 10]);
+    try equal(menus.encoder.classes[5], menus.encoder.classes[16 * 3 + 10]);
     try equal(6, try activateZero(&calls, 5, 0));
     try equal(7, try activateZero(&calls, 16 * 3 + 10, 0));
 
-    try equal(calls.entries[0], calls.entries[1]);
+    try equal(calls.encoder.classes[0], calls.encoder.classes[1]);
     const a = try run.step(edits.plan, try edits.enter(0), 16);
     const b = try run.step(edits.plan, try edits.enter(1), 16);
     try equal(5, a.output);
@@ -470,12 +470,25 @@ test "§2.8 an old class loses a distinction required by a real continuation" {
 fn checkCrossing(old: *const Fixture, new: *const Fixture, r: u8) !void {
     const first = 15;
     const second = 16 * (2 - r) + 15;
-    try equal(old.entries[first], old.entries[second]);
-    try expect(new.entries[first] != new.entries[second]);
+    try equal(old.encoder.classes[first], old.encoder.classes[second]);
+    try expect(new.encoder.classes[first] != new.encoder.classes[second]);
     try equal(8 + 3 * r, try activateZero(old, first, r));
     try equal(8 + 3 * r, try activateZero(old, second, r));
     try equal(6 + 3 * r, try activateZero(new, first, r));
     try equal(7 + 3 * r, try activateZero(new, second, r));
+
+    var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    for (0..64) |i| {
+        const wrong = try old.entry(i);
+        try expectError(error.WrongPlan, run.enter(new.plan, wrong));
+        try expectError(error.WrongPlan, praxis.host.start(fail.allocator(), new.plan, wrong));
+    }
+
+    const live = try praxis.host.start(alloc, new.plan, try new.entry(second));
+    defer live.session.deinit();
+    try equal((try run.view(old.plan, try old.enter(second))).view, (try live.session.view(live.handle)).view);
+    try equal(1, (try live.session.submit(live.handle, .{ .action = .{ .activate = 0 } })).output);
+    try equal(7 + 3 * r, (try live.session.submit(live.handle, .{ .action = .{ .reply = @intCast(r) } })).output);
 
     const cut = try old.enter(first);
     try expectError(error.WrongPlan, run.step(new.plan, cut, 0));
@@ -501,5 +514,21 @@ test "P1.5 E one premise swaps which receipts survive in two incompatible 39-cla
     var substituted = product;
     substituted.quotient.machine = right.plan.machine();
     try expectError(error.InvalidCertificate, substituted.identity());
+    try expectError(error.InvalidCertificate, substituted.entry(2, 15));
     try equal(left.plan.identity(), try product.identity());
+}
+
+test "a retained entry works with another admission of identical content after product destruction" {
+    const entry = blk: {
+        var product = try praxis.compiler.compile(alloc, language.Term.xor(), observeOne(1).promise, .{});
+        defer product.deinit();
+        break :blk try product.entry(2, 15);
+    };
+    const copy = try load(observeOne(1));
+    defer copy.plan.deinit();
+    try equal(try copy.enter(47), try run.enter(copy.plan, entry));
+    const live = try praxis.host.start(alloc, copy.plan, entry);
+    defer live.session.deinit();
+    try equal(1, (try live.session.submit(live.handle, .{ .action = .{ .activate = 0 } })).output);
+    try equal(7, (try live.session.submit(live.handle, .{ .action = .{ .reply = 0 } })).output);
 }
