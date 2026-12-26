@@ -79,10 +79,10 @@ const Example = struct {
         const w = &self.window;
         var recent: u64 = 1;
         for (0..w.ring.len) |i| recent = (recent << 1) | w.buffer[(w.ring.head + i) % w.buffer.len];
-        return (@as(u64, w.ring.older) << 8) | recent;
+        return (@as(u64, w.ring.older.class) << 8) | recent;
     }
 
-    fn compare(self: *const Example, table: ?*const S.Table, class: u32) !void {
+    fn compare(self: *const Example, table: ?*const S.Table, summary: S.Summary) !void {
         for (0..handlers.len) |h| {
             for (0..handlers.len) |g| {
                 for (0..self.window.cap + 1) |after| {
@@ -94,7 +94,7 @@ const Example = struct {
                             .seed = @intCast(seed),
                         };
                         const result = self.closure.run(query);
-                        if (table) |code| try equal(result, try code.answer(class, query));
+                        if (table) |code| try equal(result, try code.answer(summary, query));
                         try equal(result, try self.window.answer(query));
                     }
                 }
@@ -110,32 +110,37 @@ test "every reachable class and edge agrees with closures and the factored windo
         var table = try S.derive(testing.allocator, &handlers, cap, .newest_first, .{});
         defer table.deinit();
         try equal(expected, table.count());
-        const examples = try testing.allocator.alloc(Example, table.count());
+        const Node = struct { example: Example, summary: S.Summary };
+        const examples = try testing.allocator.alloc(Node, table.count());
         defer testing.allocator.free(examples);
         examples[0] = .{
-            .closure = .{ .invoke = Closure.empty },
-            .window = try Buffered.init(&base, cap),
+            .summary = table.initial(),
+            .example = .{
+                .closure = .{ .invoke = Closure.empty },
+                .window = try Buffered.init(&base, cap),
+            },
         };
         var found: usize = 1;
-        for (examples, 0..) |*example, i| {
+        for (examples, 0..) |*node, i| {
             try expect(i < found);
-            for (examples[0..i]) |*prior| try expect(prior.key() != example.key());
-            const class: u32 = @intCast(i);
-            try example.compare(&table, class);
+            const example = &node.example;
+            for (examples[0..i]) |*prior| try expect(prior.example.key() != example.key());
+            try equal(i, node.summary.class);
+            try example.compare(&table, node.summary);
             for ([_]u8{ 0, 1 }) |symbol| {
-                const target = try table.push(class, symbol);
+                const target = try table.push(node.summary, symbol);
                 const candidate = try example.push(symbol);
                 try candidate.compare(&table, target);
-                if (target == found) {
-                    examples[found] = candidate;
+                if (target.class == found) {
+                    examples[found] = .{ .example = candidate, .summary = target };
                     found += 1;
                 }
-                try expect(target < found);
-                try equal(candidate.key(), examples[target].key());
+                try expect(target.class < found);
+                try equal(candidate.key(), examples[target.class].example.key());
                 if (cap < 4) {
                     var extended = Example{ .closure = candidate.closure, .window = example.window };
                     try extended.window.extend(symbol);
-                    try extended.compare(null, 0);
+                    try extended.compare(null, target);
                 }
             }
         }
@@ -143,10 +148,10 @@ test "every reachable class and edge agrees with closures and the factored windo
     }
 }
 
-fn summarize(table: *const S.Table, word: []const u8) !u32 {
-    var class: u32 = 0;
-    for (word) |bit| class = try table.push(class, bit);
-    return class;
+fn summarize(table: *const S.Table, word: []const u8) !S.Summary {
+    var summary = table.initial();
+    for (word) |bit| summary = try table.push(summary, bit);
+    return summary;
 }
 
 test "the handler family, direction and alphabet determine the residual" {
@@ -162,7 +167,7 @@ test "the handler family, direction and alphabet determine the residual" {
     var reversed = try S.derive(testing.allocator, &handlers, 0, .oldest_first, .{});
     defer reversed.deinit();
     try equal(21, reversed.count());
-    try expect(try summarize(&reversed, &left) != try summarize(&reversed, &right));
+    try expect(!std.meta.eql(try summarize(&reversed, &left), try summarize(&reversed, &right)));
     const last: S.Query = .{ .first = 0, .second = 12, .after = 0, .seed = 0 };
     try equal(1, try reversed.answer(try summarize(&reversed, &left), last));
     try equal(0, try reversed.answer(try summarize(&reversed, &right), last));
@@ -175,7 +180,10 @@ test "migration cannot relabel old summaries but real new input buys new switch 
     defer richer.deinit();
     const common = try summarize(&base, &left);
     try equal(common, try summarize(&base, &right));
+    try equal(4, common.class);
     try reject(error.InvalidQuery, base.answer(common, separator));
+    try reject(error.IncompatibleSummary, richer.answer(common, separator));
+    try reject(error.IncompatibleSummary, richer.push(common, 0));
     for ([_][4]u8{ left, right }, 0..) |word, index| {
         var window = try Buffered.init(&base, 0);
         for (word) |bit| try window.push(bit);
@@ -196,6 +204,41 @@ test "migration cannot relabel old summaries but real new input buys new switch 
             try window.push(symbol);
             class = try richer.push(class, symbol);
         }
+    }
+}
+
+test "retained summaries accept the same contract and reject equal-size changes" {
+    const saved = blk: {
+        var source = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{ .max_classes = 21 });
+        defer source.deinit();
+        break :blk try summarize(&source, &right);
+    };
+    var copy = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
+    defer copy.deinit();
+    const query = S.Query{ .first = identity, .second = parity, .after = 0, .seed = 0 };
+    try equal(1, try copy.answer(saved, query));
+    try equal(0, try copy.answer(try copy.push(saved, 1), query));
+    var reordered = handlers;
+    std.mem.swap(S.Handler, &reordered[identity], &reordered[parity]);
+    var changed = try S.derive(testing.allocator, &reordered, 0, .newest_first, .{});
+    defer changed.deinit();
+    var reversed = try S.derive(testing.allocator, &handlers, 0, .oldest_first, .{});
+    defer reversed.deinit();
+    try equal(0, try changed.answer(try summarize(&changed, &right), query));
+    for ([_]*const S.Table{ &changed, &reversed }) |other| {
+        try equal(copy.count(), other.count());
+        try reject(error.IncompatibleSummary, other.answer(saved, query));
+        try reject(error.IncompatibleSummary, other.push(saved, 0));
+        var window = try Buffered.init(&copy, 1);
+        for (right) |bit| try window.push(bit);
+        const before = window;
+        window.table = other;
+        try reject(error.IncompatibleSummary, window.answer(query));
+        try reject(error.IncompatibleSummary, window.push(0));
+        try reject(error.IncompatibleSummary, window.extend(0));
+        window.table = &copy;
+        try equal(before, window);
+        try equal(1, try window.answer(query));
     }
 }
 
@@ -358,13 +401,15 @@ test "admission, class and resource errors stay explicit" {
     try reject(error.UnsupportedOrder, S.derive(testing.allocator, &handlers, 1, .oldest_first, .{}));
     var table = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
     defer table.deinit();
-    try reject(error.InvalidSymbol, table.push(0, 2));
-    try reject(error.InvalidClass, table.push(21, 1));
-    try reject(error.InvalidClass, table.answer(21, separator));
+    try reject(error.InvalidSymbol, table.push(table.initial(), 2));
+    var bad = table.initial();
+    bad.class = 21;
+    try reject(error.InvalidClass, table.push(bad, 1));
+    try reject(error.InvalidClass, table.answer(bad, separator));
     var invalid_query = separator;
     invalid_query.after = 0;
     invalid_query.seed = 2;
-    try reject(error.InvalidQuery, table.answer(0, invalid_query));
+    try reject(error.InvalidQuery, table.answer(table.initial(), invalid_query));
     var zero = try S.Window(0).init(&table, 0);
     try zero.push(1);
     try reject(error.CapacityExceeded, zero.extend(1));
@@ -396,7 +441,7 @@ test "a three-state consumer can observe residues beyond Boolean parity" {
     var table = try Mod.derive(testing.allocator, &.{increment}, 0, .newest_first, .{});
     defer table.deinit();
     try equal(3, table.count());
-    var class: u32 = 0;
+    var class = table.initial();
     for (0..12) |n| {
         const query = Mod.Query{ .first = 0, .second = 0, .after = 0, .seed = 2 };
         try equal(@as(u8, @intCast((n + 2) % 3)), try table.answer(class, query));

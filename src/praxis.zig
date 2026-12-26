@@ -41,7 +41,11 @@ pub const compiler = struct {
             return (try self.encoder()).entry(x, allowed);
         }
         pub fn verify(self: *const Product) !void {
-            try @import("simulation").verify(self.term, self.promise, self.binding, self.quotient.machine, self.quotient.classes);
+            var budget = data.DerivationLimits{};
+            try self.verifyWithin(&budget);
+        }
+        fn verifyWithin(self: *const Product, budget: *data.DerivationLimits) !void {
+            try @import("simulation").verify(self.term, self.promise, self.binding, self.quotient.machine, self.quotient.classes, budget);
         }
         pub fn identity(self: *const Product) !check.Identity {
             try self.verify();
@@ -49,10 +53,12 @@ pub const compiler = struct {
         }
     };
     pub fn compile(alloc: @import("std").mem.Allocator, term: language.Term, promise: language.Promise, limits: derive.quotient.Limits) !Product {
+        var budget = limits;
+        try budget.charge(1 + 2 * @as(u64, term.len));
         const binding = try term.binding(promise);
-        var product = Product{ .term = term, .promise = promise, .binding = binding, .quotient = try derive.emit.lower(alloc, term, promise, limits) };
+        var product = Product{ .term = term, .promise = promise, .binding = binding, .quotient = try derive.emit.lower(alloc, term, promise, &budget) };
         errdefer product.deinit();
-        try product.verify();
+        try product.verifyWithin(&budget);
         return product;
     }
 };

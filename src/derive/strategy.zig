@@ -196,12 +196,19 @@ pub const Alternative = struct {
     fn before(_: void, a: Alternative, b: Alternative) bool {
         return a.cost < b.cost or (a.cost == b.cost and a.probes < b.probes);
     }
+
+    fn lastConsecutiveSuperset(self: Alternative, mask: u64, limit: u64) u64 {
+        if (self.probes == 0) return limit - 1;
+        const lower_bits = self.probes - 1;
+        return @min(mask | lower_bits, limit - 1);
+    }
 };
 
 pub const Plans = struct {
     alternatives: []const Alternative,
     checked: u64,
     total: u64,
+    visited: u64 = 0,
 
     pub fn status(self: Plans) Status {
         if (self.checked == 0) return .exhausted;
@@ -321,20 +328,27 @@ pub const Observation = struct {
     ) Error!Plans {
         const len = try self.validate(worlds, probes, scratch);
         const total = bit(probes.len);
+        const limit = @min(total, max_sets);
         var count: usize = 0;
+        var visited: u64 = 0;
         var selected: u64 = 0;
-        next: while (selected < @min(total, max_sets)) : (selected += 1) {
+        next: while (selected < limit) : (selected += 1) {
+            visited += 1;
             for (output[0..count]) |prior| {
-                if (selected & prior.probes == prior.probes) continue :next;
+                if (selected & prior.probes == prior.probes) {
+                    selected = prior.lastConsecutiveSuperset(selected, limit);
+                    continue :next;
+                }
             }
             const first = self.solve(probes, selected, scratch[0..len]);
             const cost = first.cost() orelse continue;
             if (cost > ceiling) continue;
             if (count == output.len) break;
             output[count] = .{ .probes = selected, .cost = cost };
+            selected = output[count].lastConsecutiveSuperset(selected, limit);
             count += 1;
         }
         std.mem.sort(Alternative, output[0..count], {}, Alternative.before);
-        return .{ .alternatives = output[0..count], .checked = selected, .total = total };
+        return .{ .alternatives = output[0..count], .checked = selected, .total = total, .visited = visited };
     }
 };

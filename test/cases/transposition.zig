@@ -71,3 +71,49 @@ test "tiny budgets yield no claimed plan and the unoptimized source still runs" 
     const waiting = try partial.bind(.second, .{ .values = .{ 0, 0 } });
     try equal(1, (try (try waiting.respond(0)).status()).returned);
 }
+
+fn inspectionFits(term: l.Term, work: u64) !bool {
+    var product = p.compiler.compile(a, term, .{ .profile = .inspect }, .{ .max_work = work }) catch |err| switch (err) {
+        error.Exhausted => return false,
+        else => return err,
+    };
+    defer product.deinit();
+    return true;
+}
+
+fn inspectionCost(term: l.Term) !u64 {
+    var lo: u64 = 0;
+    var hi: u64 = 1 << 16;
+    try std.testing.expect(try inspectionFits(term, hi));
+    while (hi - lo > 1) {
+        const mid = lo + (hi - lo) / 2;
+        if (try inspectionFits(term, mid)) hi = mid else lo = mid;
+    }
+    return hi;
+}
+
+test "one budget covers binding, lowering, refinement and independent source verification" {
+    var ops: [64]l.Op = @splat(.negate);
+    ops[0] = .zero;
+    const long = try l.Term.init(&ops);
+    const short = try l.Term.init(&.{.one});
+    try std.testing.expect(!try inspectionFits(long, 765));
+    const threshold = try inspectionCost(long);
+    const visits_per_op = 2 + 2 + 2 + 2 * 4 * 4 * 2;
+    try equal(visits_per_op * (ops.len - 1), threshold - try inspectionCost(short));
+    try std.testing.expect(!try inspectionFits(long, threshold - 1));
+    try std.testing.expect(try inspectionFits(long, threshold));
+}
+
+test "the sole refinement frontier is three u32 arrays over reachable rows" {
+    for ([_]l.Profile{ .inspect, .activate, .remove, .amend }) |profile| {
+        const n: usize = if (profile == .inspect) 64 else 256;
+        const bytes = n * 3 * @sizeOf(u32);
+        const promise = l.Promise{ .profile = profile };
+        try reject(error.Exhausted, p.compiler.compile(a, l.Term.xor(), promise, .{ .max_frontier_bytes = bytes - 1 }));
+        var product = try p.compiler.compile(a, l.Term.xor(), promise, .{ .max_frontier_bytes = bytes });
+        defer product.deinit();
+        try equal(n, product.quotient.classes.len);
+        try product.verify();
+    }
+}

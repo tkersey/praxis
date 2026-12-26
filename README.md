@@ -55,6 +55,14 @@ The Boolean term has two fixed lexical slots and a reply. Repeated uses of a slo
 - `test-lineage` compares the emitted runtime, a literal oracle and a separately written whole-history control. It changes the observation promise, exercises all 10,752 baseline edges and runs 512 proposal races against the local owner. A matching table size alone cannot identify a plan.
 - `test-stream` checks a generator with two calls, one to the consumer through a symbol map and one to the previous closure. Call order is part of the source. The late consumer may change interpretation once. Finite profiles yield 21, 43, 87, 175 and 351 classes. When optimization runs out of work, `Stream.lower` can continue with the original pending calls. The table and window attempts share a budget of transition coordinates. Unbounded switching delay and visible work retain the sequence. Session checkpoints suspend a single process-local owner.
 
+## Resource limits and reuse
+
+`compiler.compile` uses one logical work budget for source binding, port derivation, emission, refinement and the final simulation. It charges instruction visits, finite table coordinates, states, transitions and refinement work. The checker evaluates the 32 input triples directly and reuses those scalar answers across permission masks. Cancellation and exhaustion discard the candidate. The original term can still run. These counts describe logical operations, independent of elapsed time.
+
+Emission writes directly into open, armed and terminal row ranges in discovery order. The refinement frontier needs three u32 arrays over the reachable states. Separate limits cover states, edges, proof storage and separator pairs. `Plans.checked` counts the covered prefix of probe subsets, including supersets ruled out by a smaller sufficient choice. `Plans.visited` counts the subsets the loop actually visited.
+
+Start a finite stream with `Table.initial()`. Each `push` returns a summary that carries its table’s identity through the next push or answer. Independently deriving the same table preserves that identity. A different switch limit, call order or handler family requires a new summary. Do not relabel an old class when changing interpretation.
+
 ## Trust and scope
 
 `Product.identity` checks the source simulation before issuing the expected identity. `check.admit` validates a finite PRAX runtime against a trusted identity and owns its decoded copy. The demo transports both through a trusted local fixture. For external input the expected identity must come from an independent trusted source. The [catalog](src/data/catalog.zig) and [wire fixtures](test/cases/wire.zig) describe the two finite projections. They are experimental and carry no general service or migration guarantees.

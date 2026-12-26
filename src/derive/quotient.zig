@@ -5,21 +5,7 @@ const none = std.math.maxInt(u32);
 
 pub const Error = error{ InvalidMachine, InvalidCertificate, Exhausted, OutOfMemory };
 
-pub const Limits = struct {
-    max_states: usize = 1 << 20,
-    max_edges: usize = 1 << 24,
-    max_work: u64 = 1 << 32,
-    max_frontier_bytes: usize = 64 << 20,
-    max_proof_bytes: usize = 64 << 20,
-    max_pairs: usize = 1 << 20,
-    expired: ?*const std.atomic.Value(bool) = null,
-
-    pub fn charge(self: *Limits, cost: u64) Error!void {
-        if (self.expired) |signal| if (signal.load(.monotonic)) return error.Exhausted;
-        if (self.max_work < cost) return error.Exhausted;
-        self.max_work -= cost;
-    }
-};
+pub const Limits = d.DerivationLimits;
 
 pub const Round = struct {
     count: u32,
@@ -49,12 +35,10 @@ fn checkShape(m: d.Machine) Error!void {
     for (m.edges) |edge| if (edge.target >= m.states.len) return error.InvalidMachine;
 }
 
-fn start(m: d.Machine, limits: Limits) Error!Limits {
+fn start(m: d.Machine, limits: *Limits) Error!void {
     if (m.states.len > limits.max_states or m.edges.len > limits.max_edges) return error.Exhausted;
-    var work = limits;
-    try work.charge(m.edges.len);
+    try limits.charge(m.edges.len);
     try checkShape(m);
-    return work;
 }
 
 fn row(m: d.Machine, i: usize) []const d.Edge {
@@ -138,11 +122,16 @@ const Signatures = struct {
 };
 
 pub fn minimize(alloc: Allocator, raw: d.Machine, limits: Limits) Error!Result {
-    var work = try start(raw, limits);
+    var budget = limits;
+    return minimizeWithin(alloc, raw, &budget);
+}
+
+pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
+    try start(raw, work);
     const n = raw.states.len;
-    if (n > limits.max_frontier_bytes / (3 * @sizeOf(u32))) return error.Exhausted;
+    if (n > work.max_frontier_bytes / (3 * @sizeOf(u32))) return error.Exhausted;
     const round_bytes = @sizeOf(Round) + n * @sizeOf(u32);
-    const max_rounds = @min(n, limits.max_proof_bytes / round_bytes);
+    const max_rounds = @min(n, work.max_proof_bytes / round_bytes);
     if (max_rounds == 0) return error.Exhausted;
     const scratch = try alloc.alloc(u32, 3 * n);
     defer alloc.free(scratch);
@@ -153,7 +142,7 @@ pub fn minimize(alloc: Allocator, raw: d.Machine, limits: Limits) Error!Result {
 
     var signatures = Signatures{ .raw = raw, .previous = null };
     while (true) {
-        const count = try signatures.intern(scratch[0..n], scratch[n .. 2 * n], classes, &work);
+        const count = try signatures.intern(scratch[0..n], scratch[n .. 2 * n], classes, work);
         if (signatures.previous) |old| {
             try work.charge(n);
             if (std.mem.eql(u32, old, classes)) break;
@@ -275,7 +264,8 @@ const Search = struct {
 };
 
 pub fn separate(alloc: Allocator, machine: d.Machine, left: u32, right: u32, limits: Limits) Error!?Witness {
-    var work = try start(machine, limits);
+    var work = limits;
+    try start(machine, &work);
     const n = machine.states.len;
     if (left >= n or right >= n) return error.InvalidMachine;
     try work.charge(1);

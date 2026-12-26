@@ -67,9 +67,29 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
 
         const Row = struct { answers: []const u8, edges: [alphabet]u32 };
         const Index = std.StringHashMapUnmanaged(u32);
+        const Origin = [32]u8;
+
+        fn tableOrigin(handlers: []const Handler, cap: usize, order: Order) Origin {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("Praxis/Stream/1");
+            hash.update(&.{ alphabet - 1, states - 1, @intFromBool(order == .newest_first) });
+            var depth: [8]u8 = undefined;
+            std.mem.writeInt(u64, &depth, cap, .little);
+            hash.update(&depth);
+            for (handlers) |*handler| {
+                for (handler) |*outputs| hash.update(outputs);
+            }
+            return hash.finalResult();
+        }
+
+        pub const Summary = struct {
+            origin: Origin,
+            class: u32,
+        };
 
         pub const Table = struct {
             allocator: Allocator,
+            origin: Origin,
             handlers: []const Handler,
             cap: usize,
             order: Order,
@@ -86,19 +106,29 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 return self.rows.items.len;
             }
 
-            pub fn push(self: *const Table, class: u32, symbol: u8) Error!u32 {
-                if (class >= self.count()) return error.InvalidClass;
-                if (symbol >= alphabet) return error.InvalidSymbol;
-                return self.rows.items[class].edges[symbol];
+            pub fn initial(self: *const Table) Summary {
+                return .{ .origin = self.origin, .class = 0 };
             }
 
-            pub fn answer(self: *const Table, class: u32, query: Query) Error!u8 {
-                if (class >= self.count()) return error.InvalidClass;
+            fn rowFor(self: *const Table, summary: Summary) Error!*const Row {
+                if (!std.mem.eql(u8, &summary.origin, &self.origin)) return error.IncompatibleSummary;
+                if (summary.class >= self.count()) return error.InvalidClass;
+                return &self.rows.items[summary.class];
+            }
+
+            pub fn push(self: *const Table, summary: Summary, symbol: u8) Error!Summary {
+                const row = try self.rowFor(summary);
+                if (symbol >= alphabet) return error.InvalidSymbol;
+                return .{ .origin = self.origin, .class = row.edges[symbol] };
+            }
+
+            pub fn answer(self: *const Table, summary: Summary, query: Query) Error!u8 {
+                const row = try self.rowFor(summary);
                 try query.validate(self.handlers.len, self.cap);
                 const first: usize = if (self.cap == 0) 0 else query.first;
                 const pair = first * self.handlers.len + query.second;
                 const test_index = pair * (self.cap + 1) + query.after;
-                return self.rows.items[class].answers[test_index * states + query.seed];
+                return row.answers[test_index * states + query.seed];
             }
 
             fn intern(self: *Table, seen: *Index, answers: []const u8, max: u32) Error!u32 {
@@ -156,6 +186,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             if (max_rows == 0) return error.DerivationLimit;
             var table = Table{
                 .allocator = allocator,
+                .origin = tableOrigin(handlers, cap, order),
                 .handlers = try allocator.dupe(Handler, handlers),
                 .order = order,
                 .cap = cap,
@@ -181,7 +212,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         }
 
         const Ring = struct {
-            older: u32 = 0,
+            older: Summary,
             head: usize = 0,
             len: usize = 0,
 
@@ -201,7 +232,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     self.older = try table.push(self.older, storage[self.head]);
                     self.head = (self.head + 1) % storage.len;
                     self.len -= 1;
-                }
+                } else _ = try table.rowFor(self.older);
                 storage[(self.head + self.len) % storage.len] = symbol;
                 self.len += 1;
             }
@@ -222,7 +253,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 const Self = @This();
                 table: *const Table,
                 cap: usize,
-                ring: Ring = .{},
+                ring: Ring,
                 buffer: [capacity]u8 = @splat(0),
 
                 pub fn init(table: *const Table, cap: usize) Error!Self {
@@ -230,7 +261,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     if (table.cap != 0 or table.order != .newest_first) {
                         return error.IncompatibleSummary;
                     }
-                    return .{ .table = table, .cap = cap };
+                    return .{ .table = table, .cap = cap, .ring = .{ .older = table.initial() } };
                 }
 
                 pub fn push(self: *Self, symbol: u8) Error!void {
@@ -291,8 +322,8 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         };
 
         const Machine = union(Representation) {
-            table: struct { code: Table, class: u32 = 0 },
-            window: struct { code: Table, buffer: []u8, ring: Ring = .{} },
+            table: struct { code: Table, summary: Summary },
+            window: struct { code: Table, buffer: []u8, ring: Ring },
             persistent: Stack,
         };
         const Cursor = struct {
@@ -356,7 +387,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 if ((try owner.active()).* != .open) return error.WrongPhase;
                 if (symbol >= alphabet) return error.InvalidSymbol;
                 switch (owner.machine) {
-                    .table => |*t| t.class = try t.code.push(t.class, symbol),
+                    .table => |*t| t.summary = try t.code.push(t.summary, symbol),
                     .window => |*w| try w.ring.push(&w.code, w.buffer, w.buffer.len, symbol),
                     .persistent => |*s| try s.append(owner.allocator, owner.contract.order, symbol),
                 }
@@ -367,7 +398,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 if ((try owner.active()).* != .open) return error.WrongPhase;
                 var cursor = Cursor{ .query = query };
                 switch (owner.machine) {
-                    .table => |*t| cursor.query.seed = try t.code.answer(t.class, query),
+                    .table => |*t| cursor.query.seed = try t.code.answer(t.summary, query),
                     .window => |*w| try query.validate(w.code.handlers.len, w.buffer.len),
                     .persistent => |*s| {
                         try query.validate(s.handlers.len, owner.contract.latest_switch);
@@ -442,7 +473,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         ) Error!Machine {
             var budget = limits;
             if (deriveWithin(allocator, handlers, cap, order, &budget)) |table| {
-                return .{ .table = .{ .code = table } };
+                return .{ .table = .{ .code = table, .summary = table.initial() } };
             } else |err| {
                 if (err != error.DerivationLimit or cap == 0 or cap > limits.max_window_bytes) {
                     return err;
@@ -451,7 +482,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             var summary = try deriveWithin(allocator, handlers, 0, order, &budget);
             errdefer summary.deinit();
             const buffer = try allocator.alloc(u8, cap);
-            return .{ .window = .{ .code = summary, .buffer = buffer } };
+            return .{ .window = .{ .code = summary, .buffer = buffer, .ring = .{ .older = summary.initial() } } };
         }
 
         pub const Observer = struct {

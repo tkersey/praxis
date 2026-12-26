@@ -15,3 +15,20 @@ pub const Machine = struct {
         return edge;
     }
 };
+
+const std = @import("std");
+pub const DerivationLimits = struct {
+    max_states: usize = 1 << 20,
+    max_edges: usize = 1 << 24,
+    max_work: u64 = 1 << 32,
+    max_frontier_bytes: usize = 64 << 20,
+    max_proof_bytes: usize = 64 << 20,
+    max_pairs: usize = 1 << 20,
+    expired: ?*const std.atomic.Value(bool) = null,
+
+    pub fn charge(self: *DerivationLimits, cost: u64) error{Exhausted}!void {
+        if (self.expired) |signal| if (signal.load(.monotonic)) return error.Exhausted;
+        if (self.max_work < cost) return error.Exhausted;
+        self.max_work -= cost;
+    }
+};

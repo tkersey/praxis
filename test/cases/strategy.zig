@@ -373,6 +373,41 @@ test "§7.3 E3 retain all minimal permissions by price including adverse and inc
     try expectError(error.InsufficientSpace, problem.derive(7, &probes, 1, steps[0..7]));
 }
 
+test "§7.3 dominated probe sets do not require a scan of their numeric interval" {
+    var problem = s.Observation{ .allowed = &.{ 3, 5 }, .goal = .one };
+    const probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 2 }, .price = 1 });
+    var steps: [4]s.Step = undefined;
+    var output: [63]s.Alternative = undefined;
+    const total = bit(63);
+    const empty = try problem.plans(3, &probes, 1, 0, &steps, &output);
+    try equal(.exhausted, empty.status());
+    try equal(0, empty.visited);
+    const blocked = try problem.plans(3, &probes, 1, total, &steps, output[0..0]);
+    try equal(.exhausted, blocked.status());
+    try equal(0, blocked.checked);
+    try equal(1, blocked.visited);
+    for ([_]u64{ 16, total }) |limit| {
+        const uniform = try problem.plans(3, &probes, 1, limit, &steps, &output);
+        try equal(1, uniform.visited);
+        try equal(limit, uniform.checked);
+        try equal(total, uniform.total);
+        try equal(if (limit == total) s.Status.exact else s.Status.partial, uniform.status());
+        try equal(1, uniform.alternatives.len);
+        try equal(s.Alternative{ .probes = 0, .cost = 0 }, uniform.alternatives[0]);
+    }
+    problem.goal = .full_menu;
+    for ([_]u64{ 15, total }) |limit| {
+        const separate = try problem.plans(3, &probes, 1, limit, &steps, &output);
+        const singles: usize = if (limit == total) 63 else 4;
+        try equal(singles + 1, separate.visited);
+        try equal(limit, separate.checked);
+        try equal(singles, separate.alternatives.len);
+        for (separate.alternatives, 0..) |choice, i| {
+            try equal(s.Alternative{ .probes = bit(i), .cost = 1 }, choice);
+        }
+    }
+}
+
 test "§7.3 adaptive probes price the worst required path and retain the zero-probe solution" {
     var problem = s.Observation{ .allowed = &.{ 3, 5, 9, 17 }, .goal = .one };
     const probes = [_]s.Probe{
