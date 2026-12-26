@@ -75,7 +75,9 @@ Emission writes directly into open, armed and terminal row ranges in discovery o
 
 The planner finds minima in numeric order. It rules out smaller subsets before accepting a set. If even the largest set in a group cannot meet the budget, the whole group fails. Otherwise the planner computes the cheapest way to finish from each group of worlds and the least already spent to reach it. This rules out probes that no affordable policy can use.
 
-For each choice of first probe, all possible answers must be handled. The planner combines their required probes by taking the union. It drops choices that would include a minimum already found, then takes the intersection across the remaining choices. Those probes are mandatory for every new solution in the group. Different answers can still use different probes. The search can still take exponential time.
+For each possible first probe, the planner combines the requirements of all its answers. A probe required by one answer and ruled out by another makes that choice impossible. Across the remaining choices, only shared requirements and exclusions carry back to the caller. This keeps the search from repeating a known minimum even when several probes can play the same role.
+
+Two probes cannot both be necessary if one costs no more and each of its answers narrows the active worlds at least as much as some answer of the other. The planner keeps both IDs available as alternatives and rules out using them together. It still prices the complete policy before reporting a minimum. A cheaper policy that needs extra probes cannot lower the reported price of a smaller set. The search can still take exponential time.
 
 `Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
 

@@ -573,6 +573,72 @@ test "§7.3 overlapping pairs exclude expensive probes and preserve the numeric 
     };
 }
 
+test "§7.3 interchangeable probes retain distinct choices without searching redundant combinations" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4, 8 }, .goal = .full_menu };
+    const pairs = [_]u64{ 5, 6, 9, 10 };
+    var probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 14 }, .price = 1 });
+    @memset(probes[0..2], .{ .outcomes = &.{ 3, 12 }, .price = 1 });
+    @memset(probes[2..4], .{ .outcomes = &.{ 5, 10 }, .price = 1 });
+    var steps: [16]s.Step = undefined;
+    var output: [2 * (probes.len - 2)]s.Alternative = undefined;
+    var answers: [probes.len]u64 = @splat(2);
+    answers[0] = 14;
+    answers[1] = 1;
+    for ([_]bool{ false, true }) |nested| {
+        if (nested) for (probes[4..], 4..) |*probe, i| {
+            probe.outcomes = answers[0..i];
+        };
+        for ([_]usize{ 16, probes.len }) |n| for ([_]usize{ 4, 3, 0 }) |cap| {
+            const plans = try problem.plans(15, probes[0..n], 2, bit(n), &steps, output[0..cap]);
+            try equal(if (cap == pairs.len) bit(n) else pairs[cap], plans.checked);
+            try equal(cap, plans.alternatives.len);
+            for (plans.alternatives, pairs[0..cap]) |choice, pair| {
+                try equal(s.Alternative{ .probes = pair, .cost = 2 }, choice);
+            }
+            try expect(plans.visited <= n * n);
+        };
+    }
+
+    probes[1] = .{ .outcomes = &.{ 12, 1, 3, 12 }, .price = 0 };
+    @memset(probes[4..], .{ .outcomes = &.{ 10, 5, 4, 5 }, .price = 1 });
+    for ([_]usize{ 1, 3, output.len - 1, output.len }) |cap| {
+        const plans = try problem.plans(15, &probes, 2, bit(probes.len), &steps, output[0..cap]);
+        const omitted = if (cap == output.len) bit(probes.len) else bit(2 + cap / 2) | bit(cap % 2);
+        try equal(omitted, plans.checked);
+        try equal(cap, plans.alternatives.len);
+        var index: usize = 0;
+        for ([_]usize{ 1, 0 }) |i| {
+            var k = i;
+            while (k < cap) : (k += 2) {
+                try equal(s.Alternative{ .probes = bit(2 + k / 2) | bit(i), .cost = 2 - i }, plans.alternatives[index]);
+                index += 1;
+            }
+        }
+    }
+}
+
+test "§7.3 cheaper policies that use extra probes do not replace minimal triples" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .goal = .full_menu };
+    var probes: [63]s.Probe = @splat(.{ .price = 1, .outcomes = &.{ 3, 5, 17, 1, 2, 4, 8, 16, 32, 64, 128 } });
+    var output: [8]s.Alternative = undefined;
+    var steps: [256]s.Step = undefined;
+    for ([_][]const u64{ &.{ 85, 170 }, &.{ 51, 204 }, &.{ 15, 240 } }, 0..) |pair, i| {
+        @memset(probes[2 * i ..][0..2], .{ .price = 1, .outcomes = pair });
+    }
+    for ([_]usize{ 16, probes.len }) |n| {
+        const plans = try problem.plans(255, probes[0..n], 3, bit(n), &steps, &output);
+        try equal(bit(n), plans.checked);
+        try equal(output.len, plans.alternatives.len);
+        for (plans.alternatives, 0..) |choice, i| {
+            const triple = bit(i & 1) | bit(2 + (i >> 1 & 1)) | bit(4 + (i >> 2));
+            try equal(s.Alternative{ .probes = triple, .cost = 3 }, choice);
+        }
+        try expect(plans.visited <= n * n);
+        const best = try problem.policy(255, probes[0..n], bit(n) - 1, &steps);
+        try equal(2, (try best.lookup(255)).probe.cost);
+    }
+}
+
 test "§7.3 disjoint pair search preserves solutions across redundant and mixed outcomes" {
     const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .goal = .full_menu };
     var probes: [62]s.Probe = undefined;
