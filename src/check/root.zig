@@ -185,9 +185,10 @@ pub const CheckedPlan = opaque {
     pub fn deinit(self: *const CheckedPlan) void {
         const owner = self.storage();
         const alloc = owner.allocator;
-        alloc.free(owner.table.edges);
-        alloc.free(owner.table.states);
+        const table = owner.table;
         alloc.destroy(owner);
+        alloc.free(table.edges);
+        alloc.free(table.states);
     }
 };
 

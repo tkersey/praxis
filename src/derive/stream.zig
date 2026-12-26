@@ -409,12 +409,20 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 }
             }
 
-            fn deinit(self: *Stack, allocator: Allocator) void {
+            fn freeNodes(self: *Stack, allocator: Allocator, order: Order) void {
+                if (order == .oldest_first) {
+                    var remaining = self.first;
+                    self.first = null;
+                    while (remaining) |node| {
+                        remaining = node.next;
+                        node.next = self.first;
+                        self.first = node;
+                    }
+                }
                 while (self.first) |node| {
                     self.first = node.next;
                     allocator.destroy(node);
                 }
-                allocator.free(self.handlers);
             }
         };
 
@@ -455,15 +463,24 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
 
             pub fn deinit(self: *Session) void {
                 const owner = self.state();
-                switch (owner.machine) {
-                    .table => |*t| t.code.deinit(),
-                    .window => |*w| {
-                        owner.allocator.free(w.buffer);
-                        w.code.deinit();
+                const alloc = owner.allocator;
+                const handlers = switch (owner.machine) {
+                    .table => |*t| blk: {
+                        t.code.freeRows();
+                        break :blk t.code.handlers;
                     },
-                    .persistent => |*stack| stack.deinit(owner.allocator),
-                }
-                owner.allocator.destroy(owner);
+                    .window => |*w| blk: {
+                        alloc.free(w.buffer);
+                        w.code.freeRows();
+                        break :blk w.code.handlers;
+                    },
+                    .persistent => |*stack| blk: {
+                        stack.freeNodes(alloc, owner.contract.order);
+                        break :blk stack.handlers;
+                    },
+                };
+                alloc.destroy(owner);
+                alloc.free(handlers);
             }
 
             pub fn representation(self: *Session) Representation {

@@ -273,3 +273,20 @@ test "reject over-budget runtimes before allocation and clean up partial allocat
     try t.expectError(cause, check.admit(t.failing_allocator, &oversized, id, .{}));
     try t.checkAllAllocationFailures(t.allocator, roundTrip, .{});
 }
+
+test "fixed buffer reuse after releasing a checked plan" {
+    var storage: [200]u8 align(16) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&storage);
+    for ([_]u16{ 2, 2, 0, 1, 2 }) |actions| {
+        var table = model;
+        table.action_count = actions;
+        table.edges = table.edges[0 .. table.states.len * actions];
+        const bytes = try check.encode(t.allocator, table, binding);
+        defer t.allocator.free(bytes);
+        const id = try check.identity(table, binding);
+        const plan = try check.admit(region.allocator(), bytes, id, .{});
+        try t.expectEqualDeep(table, plan.machine());
+        plan.deinit();
+        try t.expectEqual(0, region.end_index);
+    }
+}

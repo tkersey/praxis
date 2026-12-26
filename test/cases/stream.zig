@@ -780,3 +780,30 @@ test "oldest-first finite sessions keep the calls before the switch in order" {
         }
     }
 }
+
+test "fixed buffer reuse after persistent sessions in either call order" {
+    const query = S.Query{ .first = 0, .second = 1, .after = 1, .seed = 0 };
+    var bytes: [1024]u8 align(16) = undefined;
+    for ([_]stream.Order{ .oldest_first, .newest_first }) |order| {
+        var region = std.heap.FixedBufferAllocator.init(&bytes);
+        for ([_]usize{ 40, 40, 0, 1, 39, 40 }, 0..) |length, i| {
+            const session = try S.compile(region.allocator(), &pair, .{ .latest_switch = null, .order = order }, .{});
+            for (0..length) |j| try session.push(@intFromBool(j == 0));
+            switch (i % 3) {
+                0 => {},
+                1 => {
+                    try session.seal(query);
+                    try equal(.pending, try session.reply(1));
+                    _ = try session.checkpoint();
+                },
+                else => {
+                    try session.seal(query);
+                    const expected: u8 = @intFromBool(order == .newest_first and length > 1);
+                    try equal(expected, (try session.reply(length)).terminal);
+                },
+            }
+            session.deinit();
+            try equal(0, region.end_index);
+        }
+    }
+}
