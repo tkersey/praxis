@@ -441,12 +441,14 @@ pub const Observation = struct {
         count: usize = 0,
         visited: u64 = 0,
 
-        const unreachable_cost = std.math.maxInt(u64);
+        const visited_child = bit(63);
+        const unreachable_cost = visited_child - 1;
         const Bounds = extern struct {
             required: u64,
             forbidden: u64,
         };
         const Cell = extern union {
+            first_word: u64,
             price: extern struct { best: u64, spent: u64 },
             uses: extern struct { choices: u64 = 0, covering: u64 = 0 },
             bounds: Bounds,
@@ -458,6 +460,34 @@ pub const Observation = struct {
 
         fn entry(self: *Planner, worlds: u64) *Cell {
             return &self.cells[Policy.index(self.active, worlds)];
+        }
+
+        fn propagate(self: *Planner, worlds: u64, probe: Probe, action: union(enum) {
+            arrival: u64,
+            requirements: *Bounds,
+        }) void {
+            scan: for (probe.outcomes) |answer| {
+                const child = answer & worlds;
+                if (child == 0 or self.problem.menu(child) != 0) continue;
+                const state = self.entry(child);
+                if (state.first_word & visited_child != 0) continue;
+                defer state.first_word |= visited_child;
+                for (probe.outcomes) |alternative| {
+                    const other = alternative & worlds;
+                    if (other != child and child & other == child) continue :scan;
+                }
+                switch (action) {
+                    .arrival => |cost| state.price.spent = @min(state.price.spent, cost),
+                    .requirements => |bounds| {
+                        bounds.required |= state.bounds.required;
+                        bounds.forbidden |= state.bounds.forbidden;
+                    },
+                }
+            }
+            for (probe.outcomes) |answer| {
+                const child = answer & worlds;
+                if (child != 0) self.entry(child).first_word &= ~visited_child;
+            }
         }
 
         const Candidate = struct {
@@ -562,19 +592,12 @@ pub const Observation = struct {
             var remaining = choices;
             while (remaining != 0) : (remaining &= remaining - 1) {
                 const i = @ctz(remaining);
-                var need = required | bit(i);
-                var excluded: u64 = 0;
-                for (self.probes[i].outcomes) |answer| {
-                    const child = worlds & answer;
-                    if (child == 0) continue;
-                    const bounds = self.entry(child).bounds;
-                    need |= bounds.required;
-                    excluded |= bounds.forbidden;
-                }
-                excluded |= self.forbidden(need, available);
-                if (need & excluded != 0) continue;
-                common.required &= need;
-                common.forbidden &= excluded;
+                var branch = Bounds{ .required = required | bit(i), .forbidden = 0 };
+                self.propagate(worlds, self.probes[i], .{ .requirements = &branch });
+                branch.forbidden |= self.forbidden(branch.required, available);
+                if (branch.required & branch.forbidden != 0) continue;
+                common.required &= branch.required;
+                common.forbidden &= branch.forbidden;
                 if (common.required == required and common.forbidden == 0) break;
             }
             return common;
@@ -606,13 +629,7 @@ pub const Observation = struct {
                     const price = probeCost(probe, worlds, self) orelse continue;
                     if (price > self.ceiling - spent) continue;
                     state.uses.choices |= bit(i);
-                    const next = spent + probe.price;
-                    for (probe.outcomes) |answer| {
-                        const child = worlds & answer;
-                        if (child == 0) continue;
-                        const previous = &self.entry(child).price.spent;
-                        previous.* = @min(previous.*, next);
-                    }
+                    self.propagate(worlds, probe, .{ .arrival = spent + probe.price });
                 }
                 live |= state.uses.choices;
             }

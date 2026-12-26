@@ -110,6 +110,10 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         pub const Summary = struct {
             origin: Origin,
             class: u32,
+
+            fn initial(origin: Origin) Summary {
+                return .{ .origin = origin, .class = 0 };
+            }
         };
 
         pub const Table = struct {
@@ -137,7 +141,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             }
 
             pub fn initial(self: *const Table) Summary {
-                return .{ .origin = self.origin, .class = 0 };
+                return .initial(self.origin);
             }
 
             fn rowFor(self: *const Table, summary: Summary) Error!*const Row {
@@ -212,12 +216,16 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             limits: Limits,
         ) Error!Table {
             try validate(handlers);
-            if (cap > 0 and order == .oldest_first) return error.UnsupportedOrder;
+            if (!supportsTable(cap, order)) return error.UnsupportedOrder;
             const shape = dimensions(handlers.len, cap, limits) orelse return error.DerivationLimit;
             var budget = limits;
             const owned = try allocator.dupe(Handler, handlers);
             errdefer allocator.free(owned);
             return deriveWithin(allocator, owned, shape, order, &budget);
+        }
+
+        fn supportsTable(cap: usize, order: Order) bool {
+            return cap == 0 or order == .newest_first;
         }
 
         const Dimensions = struct { cap: usize, width: usize, max_rows: u32 };
@@ -277,14 +285,24 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         }
 
         const Ring = struct {
-            older: Summary,
-            folded: bool = false,
+            tail: union(enum) { whole: Origin, folded: Summary },
             head: usize = 0,
             len: usize = 0,
 
+            fn init(table: *const Table) Ring {
+                return .{ .tail = .{ .whole = table.origin } };
+            }
+
+            fn summary(self: Ring) Summary {
+                return switch (self.tail) {
+                    .whole => |origin| .initial(origin),
+                    .folded => |saved| saved,
+                };
+            }
+
             fn absorb(self: *Ring, table: *const Table, symbol: u8) Error!void {
-                self.older = try table.push(self.older, symbol);
-                self.folded = true;
+                const next = try table.push(self.summary(), symbol);
+                self.tail = .{ .folded = next };
             }
 
             fn push(
@@ -295,12 +313,12 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                 symbol: u8,
             ) Error!void {
                 if (symbol >= alphabet) return error.InvalidSymbol;
-                if (cap == 0) return self.absorb(table, symbol);
                 if (self.len == cap) {
+                    if (cap == 0 or table.order == .oldest_first) return self.absorb(table, symbol);
                     try self.absorb(table, storage[self.head]);
                     self.head = (self.head + 1) % storage.len;
                     self.len -= 1;
-                } else _ = try table.rowFor(self.older);
+                } else _ = try table.rowFor(self.summary());
                 storage[wrap(self.head, self.len, storage.len)] = symbol;
                 self.len += 1;
             }
@@ -310,9 +328,9 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             }
 
             fn finish(self: Ring, table: *const Table, query: Query) Error!u8 {
-                var tail = query;
-                tail.after = 0;
-                return table.answer(self.older, tail);
+                if (self.tail == .folded) return table.answer(self.tail.folded, query);
+                _ = try table.rowFor(self.summary());
+                return query.seed;
             }
         };
 
@@ -326,15 +344,18 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
 
                 pub fn init(table: *const Table, cap: usize) Error!Self {
                     if (cap > capacity) return error.CapacityExceeded;
-                    if (table.cap != 0 or table.order != .newest_first) {
-                        return error.IncompatibleSummary;
-                    }
-                    return .{ .table = table, .cap = cap, .ring = .{ .older = table.initial() } };
+                    try checkTable(table);
+                    return .{ .table = table, .cap = cap, .ring = .init(table) };
+                }
+
+                fn checkTable(table: *const Table) Error!void {
+                    if (table.cap != 0 or table.order != .newest_first) return error.IncompatibleSummary;
                 }
 
                 fn checkLimit(self: *const Self) Error!void {
+                    try checkTable(self.table);
                     if (self.cap > capacity or self.cap < self.ring.len) return error.IncompatibleSummary;
-                    if (self.ring.folded and self.cap != self.ring.len) return error.IncompatibleSummary;
+                    if (self.ring.tail == .folded and self.cap != self.ring.len) return error.IncompatibleSummary;
                 }
 
                 pub fn push(self: *Self, symbol: u8) Error!void {
@@ -490,7 +511,10 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
                     .window => |*w| {
                         while (cursor.calls < w.ring.len) {
                             if (remaining == 0) return .pending;
-                            const offset = w.ring.len - 1 - cursor.calls;
+                            const offset = switch (w.code.order) {
+                                .newest_first => w.ring.len - 1 - cursor.calls,
+                                .oldest_first => cursor.calls,
+                            };
                             cursor.query.apply(w.code.handlers, w.ring.symbolAt(w.buffer, offset));
                             cursor.calls += 1;
                             remaining -= 1;
@@ -556,7 +580,7 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
             const summary = try deriveWithin(allocator, handlers, shape, order, &budget);
             errdefer summary.freeRows();
             const buffer = try allocator.alloc(u8, cap);
-            return .{ .window = .{ .code = summary, .buffer = buffer, .ring = .{ .older = summary.initial() } } };
+            return .{ .window = .{ .code = summary, .buffer = buffer, .ring = .init(&summary) } };
         }
 
         pub const Observer = struct {
@@ -602,8 +626,9 @@ pub fn Stream(comptime alphabet: usize, comptime states: usize) type {
         ) Error!*Session {
             var first: ?Dimensions = null;
             if (contract.latest_switch) |cap| {
-                if (contract.visibility == .terminal and (contract.order == .newest_first or cap == 0)) {
-                    first = dimensions(handlers.len, cap, limits) orelse windowDimensions(handlers.len, cap, limits);
+                if (contract.visibility == .terminal) {
+                    if (supportsTable(cap, contract.order)) first = dimensions(handlers.len, cap, limits);
+                    if (first == null) first = windowDimensions(handlers.len, cap, limits);
                     if (first == null and source == .direct) return error.DerivationLimit;
                 }
             }

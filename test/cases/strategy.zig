@@ -1013,6 +1013,7 @@ test "§7.3 disjoint pair search preserves solutions across redundant and mixed 
         try equal(bit(n + 1), priced.checked);
         try expect(priced.visited <= (n + 1) * (n + 1));
         try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, priced.alternatives);
+        try compareFreeAnswers(probes[0..n]);
         extended[0].outcomes = &nested;
         for (0..2) |_| {
             const redundant = try problem.plans(511, extended[0..n], 2, bit(n), &steps, &other);
@@ -1033,6 +1034,36 @@ test "§7.3 disjoint pair search preserves solutions across redundant and mixed 
     try equal(.exact, possible.status());
     try equal(1, possible.alternatives.len);
     try equal(s.Alternative{ .probes = 511, .cost = 3 }, possible.alternatives[0]);
+}
+
+fn compareFreeAnswers(pairs: []const s.Probe) !void {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, .goal = .full_menu };
+    var probes: [63]s.Probe = undefined;
+    var rows: [62][5]u64 = undefined;
+    var free: [64]u64 = undefined;
+    free[0..2].* = .{ 512, 511 };
+    for (pairs, 0..) |probe, i| {
+        rows[i] = probe.outcomes[0..5].*;
+        free[i + 2] = rows[i][4];
+        rows[i][4] |= 512;
+        probes[i] = .{ .price = probe.price, .outcomes = &rows[i] };
+    }
+    const n = pairs.len;
+    var steps: [1024]s.Step = undefined;
+    var output: [31]s.Alternative = undefined;
+    var baseline: u64 = 0;
+    for ([_]usize{ 2, n + 2, n + 2 }, 0..) |size, pass| {
+        if (pass == 2) std.mem.reverse(u64, free[0..size]);
+        probes[n] = .{ .price = 0, .outcomes = free[0..size] };
+        const plans = try problem.plans(1023, probes[0 .. n + 1], 2, bit(n + 1), &steps, &output);
+        try equal(bit(n + 1), plans.checked);
+        try equal(n / 2, plans.alternatives.len);
+        for (plans.alternatives, 0..) |choice, i| {
+            try equal(s.Alternative{ .probes = bit(n) | (3 * bit(2 * i)), .cost = 2 }, choice);
+        }
+        if (pass == 0) baseline = plans.visited else try equal(baseline, plans.visited);
+        try expect(plans.visited <= n * n);
+    }
 }
 
 test "§7.3 every prefix, output limit and price agrees with the direct three-world alternatives" {

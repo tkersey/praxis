@@ -79,7 +79,11 @@ const Example = struct {
         const w = &self.window;
         var recent: u64 = 1;
         for (0..w.ring.len) |i| recent = (recent << 1) | w.buffer[(w.ring.head + i) % w.buffer.len];
-        return (@as(u64, w.ring.older.class) << 8) | recent;
+        const class: u64 = switch (w.ring.tail) {
+            .whole => 0,
+            .folded => |summary| summary.class,
+        };
+        return (class << 8) | recent;
     }
 
     fn compare(self: *const Example, table: ?*const S.Table, summary: S.Summary) !void {
@@ -245,7 +249,7 @@ test "a folded prefix cannot acquire switch positions by relabeling a window" {
     var folded = try Buffered.init(&parity_table, 0);
     try folded.push(1);
     try folded.push(1);
-    try equal(parity_table.initial(), folded.ring.older);
+    try equal(parity_table.initial(), folded.ring.tail.folded);
     folded.cap = 1;
     try reject(error.IncompatibleSummary, folded.push(0));
 }
@@ -272,6 +276,13 @@ test "retained summaries accept the same contract and reject equal-size changes"
         try equal(copy.count(), other.count());
         try reject(error.IncompatibleSummary, other.answer(saved, query));
         try reject(error.IncompatibleSummary, other.push(saved, 0));
+        var empty = try Buffered.init(&copy, 0);
+        empty.table = other;
+        const unchanged = empty;
+        try reject(error.IncompatibleSummary, empty.push(1));
+        try reject(error.IncompatibleSummary, empty.extend(1));
+        try reject(error.IncompatibleSummary, empty.answer(query));
+        try equal(unchanged, empty);
         var window = try Buffered.init(&copy, 1);
         for (right) |bit| try window.push(bit);
         const before = window;
@@ -658,7 +669,8 @@ test "source call order and projection survive an exhausted specialization" {
         for ([_]u32{ 0, 8192 }) |limit| {
             const session = try S.lower(alloc, g, &handlers, .{ .latest_switch = 1 }, .{ .max_classes = limit });
             defer session.deinit();
-            if (limit == 0) try equal(.persistent, session.representation());
+            if (limit == 0) try equal(.persistent, session.representation()) else if (index == 1)
+                try equal(.window, session.representation());
             for (word) |symbol| try session.push(symbol);
             var outside = separator;
             outside.after = 2;
@@ -681,5 +693,90 @@ test "a failed table and its window fallback share a transition budget" {
         defer s.deinit();
         const first_cost: usize = if (work < 2048) 0 else 1024;
         try equal(if (work - first_cost < 1344) S.Representation.persistent else S.Representation.window, s.representation());
+    }
+}
+
+test "retained input binds the window even when its transformation is the identity" {
+    var base = try S.derive(testing.allocator, &pair, 0, .newest_first, .{});
+    defer base.deinit();
+    const word = [_]u8{ 1, 1 };
+    const query = S.Query{ .first = 0, .second = 1, .after = 1, .seed = 0 };
+    for (1..word.len + 1) |len| {
+        const saved = try summarize(&base, word[0..len]);
+        if (len == 2) try equal(base.initial(), saved);
+        var window = try Buffered.init(&base, 0);
+        window.ring.tail = .{ .folded = saved };
+        window.cap = 1;
+        const invalid = window;
+        try reject(error.IncompatibleSummary, window.answer(query));
+        try reject(error.IncompatibleSummary, window.push(0));
+        try reject(error.IncompatibleSummary, window.extend(1));
+        try equal(invalid, window);
+        window.cap = 0;
+        try window.extend(1);
+        try equal(@as(u8, @intCast(len % 2)), try window.answer(query));
+    }
+}
+
+test "a matching summary cannot rebind a window to an unsupported table" {
+    var base = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
+    defer base.deinit();
+    var reversed = try S.derive(testing.allocator, &handlers, 0, .oldest_first, .{});
+    defer reversed.deinit();
+    var richer = try S.derive(testing.allocator, &handlers, 1, .newest_first, .{});
+    defer richer.deinit();
+    for ([_]*const S.Table{ &reversed, &richer }) |other| {
+        var w = try Buffered.init(&base, 1);
+        w.table = other;
+        w.ring.tail = .{ .whole = other.origin };
+        const invalid = w;
+        try reject(error.IncompatibleSummary, w.push(0));
+        try reject(error.IncompatibleSummary, w.extend(1));
+        try reject(error.IncompatibleSummary, w.answer(separator));
+        try equal(invalid, w);
+    }
+}
+
+test "oldest-first finite sessions check limits before allocation" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const contract = stream.Contract{ .latest_switch = 1, .order = .oldest_first };
+    for (no_row ++ [_]stream.Limits{.{ .max_window_bytes = 0 }}) |limits| {
+        try reject(error.DerivationLimit, S.compile(failing.allocator(), &pair, contract, limits));
+    }
+    try expect(!failing.has_induced_failure);
+    try reject(error.OutOfMemory, S.compile(failing.allocator(), &pair, contract, fits_pair));
+}
+
+test "oldest-first finite sessions keep the calls before the switch in order" {
+    const word = [_]u8{ 0, 1, 0, 0, 1, 1, 0 };
+    for (1..4) |cap| {
+        for (0..word.len + 1) |len| {
+            for (0..cap + 1) |after| {
+                for ([_]u32{ identity, 12, parity }, [_]u32{ 12, identity, 9 }) |first, second| {
+                    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+                    const session = try S.compile(failing.allocator(), &handlers, .{
+                        .latest_switch = cap,
+                        .order = .oldest_first,
+                    }, .{ .max_window_bytes = cap, .max_classes = 21, .max_work = 1344 });
+                    defer session.deinit();
+                    try equal(.window, session.representation());
+                    failing.fail_index = failing.alloc_index;
+                    const query = S.Query{ .first = first, .second = second, .after = after, .seed = 1 };
+                    var direct = Consumer{ .query = query, .result = query.seed };
+                    for (word[0..len]) |bit| {
+                        direct.call(bit);
+                        try session.push(bit);
+                    }
+                    try session.seal(query);
+                    const calls = @min(cap, len);
+                    if (calls > 0) try equal(.pending, try session.reply(calls - 1));
+                    const ticket = try session.checkpoint();
+                    try session.restore(ticket);
+                    try equal(direct.result, (try session.reply(@min(calls, 1))).terminal);
+                    try reject(error.WrongPhase, session.reply(1));
+                    try expect(!failing.has_induced_failure);
+                }
+            }
+        }
     }
 }
