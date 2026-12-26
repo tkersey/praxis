@@ -79,6 +79,8 @@ test "§2.6 invalid graphs, duplicated private views, overflow and empty coverag
     try expectError(error.InvalidBranch, game.domain());
     game.nodes = &.{.{ .all = &.{} }};
     try expectError(error.EmptyDomain, game.domain());
+    game.nodes = &.{};
+    try expectError(error.EmptyDomain, game.inspect(0, .{ .bindings = &.{}, .nodes = &.{} }));
     game.nodes = &.{.success};
     try expectError(error.InsufficientSpace, game.inspect(0, .{ .bindings = &.{}, .nodes = &.{} }));
     var many: [64]s.Move = undefined;
@@ -107,6 +109,14 @@ test "§2.6 checking large private views keeps declaration order and sees change
     }
     const last = &moves[moves.len - 1];
     last.* = moves[0];
+    for ([_]s.Workspace{
+        .{ .bindings = work.bindings[0 .. moves.len - 1], .nodes = &evidence },
+        .{ .bindings = work.bindings, .nodes = &.{} },
+    }) |short| {
+        try expectError(error.InsufficientSpace, game.inspect(0, short));
+        try expectError(error.InsufficientSpace, game.enumerate(short, &.{}));
+        try expectError(error.InsufficientSpace, game.project(0, alice, short, &.{}));
+    }
     try expectError(error.DuplicateView, game.domain());
     try expectError(error.DuplicateView, game.inspect(0, work));
     last.actor = bob;
@@ -597,6 +607,14 @@ test "§7.3 the only sufficient pair can lie anywhere among 63 probes" {
         probes[pair[0]] = .{ .outcomes = &.{ 1, 6 }, .price = 2 };
         probes[pair[1]] = .{ .outcomes = &.{ 2, 5 }, .price = 3 };
         const mask = bit(pair[0]) | bit(pair[1]);
+        for ([_]u64{ mask, bit(n) }, [_]u64{ 5, 4 }) |limit, ceiling| {
+            @memset(&steps, .{ .menu = 42 });
+            const none = try problem.plans(7, probes[0..n], ceiling, limit, &steps, &output);
+            try equal(limit, none.checked);
+            try equal(0, none.alternatives.len);
+            try equal(1, none.visited);
+            for (steps) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+        }
         const sole = try problem.plans(7, probes[0..n], 5, bit(n), &steps, &output);
         try equal(.exact, sole.status());
         try expect(sole.visited <= 4 * n);

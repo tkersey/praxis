@@ -122,14 +122,17 @@ pub const Game = struct {
     }
 
     pub fn domain(self: Game) Error!u64 {
-        return self.validate(&.{});
+        return self.prepare(null);
     }
 
-    fn validate(self: Game, scratch: []Binding) Error!u64 {
+    fn prepare(self: Game, work: ?Workspace) Error!u64 {
         if (self.nodes.len == 0) return error.EmptyDomain;
+        if (work) |w| {
+            if (w.bindings.len < self.moves.len or w.nodes.len < self.nodes.len) return error.InsufficientSpace;
+        }
         var through: usize = 0;
         const total = self.programs(&through);
-        try validateViews(self.moves[0..through], scratch);
+        try validateViews(self.moves[0..through], if (work) |w| w.bindings else &.{});
         const count = try total;
         for (self.nodes, 0..) |node, i| {
             const children = switch (node) {
@@ -146,14 +149,6 @@ pub const Game = struct {
             for (children) |child| if (@backingInt(child) >= i) return error.InvalidBranch;
         }
         return count;
-    }
-
-    fn prepare(self: Game, work: Workspace) Error!u64 {
-        const total = try self.validate(work.bindings);
-        if (work.bindings.len < self.moves.len or work.nodes.len < self.nodes.len) {
-            return error.InsufficientSpace;
-        }
-        return total;
     }
 
     fn evaluate(self: Game, index: u64, work: Workspace) Verdict {
@@ -728,6 +723,7 @@ pub const Observation = struct {
             .visited = 1,
         };
         var singles: u64 = 0;
+        var unresolved: u64 = 0;
         var available: u64 = 0;
         scan: for (probes, 0..) |probe, i| {
             if (bit(i) >= limit) break;
@@ -746,10 +742,17 @@ pub const Observation = struct {
                 }
                 singles |= bit(i);
             } else {
-                available |= bit(i);
+                var earlier = unresolved;
+                while (earlier != 0) : (earlier &= earlier - 1) {
+                    const j = @ctz(earlier);
+                    const pair = bit(i) | bit(j);
+                    if (pair >= limit) break;
+                    if (probes[j].price <= ceiling - probe.price) available |= pair;
+                }
+                unresolved |= bit(i);
             }
         }
-        if (@popCount(available) >= 2) {
+        if (available != 0) {
             defer @memset(table.steps, .impossible);
             planner.indexRefinements(available);
             var representatives = available;
