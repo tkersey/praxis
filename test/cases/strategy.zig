@@ -1379,17 +1379,58 @@ test "§7.3 reduced worlds clear only the steps used for search" {
         allowed[0] = 2;
         allowed[1] = 4;
         const problem = s.Observation{ .allowed = allowed[0..n], .goal = .full_menu };
-        const probes = [_]s.Probe{
-            .{ .outcomes = &.{ 1, worlds ^ 1 }, .price = 1 },
-            .{ .outcomes = &.{ 2, worlds ^ 2 }, .price = 1 },
-        };
-        @memset(&steps, .{ .menu = 42 });
-        const result = try problem.plans(worlds, &probes, 2, 4, &steps, &output);
-        try equal(1, result.alternatives.len);
-        try equal(3, result.alternatives[0].probes);
-        try equal(2, result.alternatives[0].cost);
-        try equal(.impossible, steps[0]);
-        for (steps[8..]) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+        var answers: [10]u64 = undefined;
+        answers[0..2].* = .{ 1, worlds ^ 1 };
+        for (answers[2..n], 2..) |*answer, i| answer.* = 2 | bit(i);
+        for ([_]usize{ 2, n }) |len| {
+            const probes = [_]s.Probe{
+                .{ .outcomes = answers[0..len], .price = 1 },
+                .{ .outcomes = &.{ 2, worlds ^ 2 }, .price = 1 },
+            };
+            @memset(&steps, .{ .menu = 42 });
+            const result = try problem.plans(worlds, &probes, 2, 4, &steps, &output);
+            try equal(1, result.alternatives.len);
+            try equal(3, result.alternatives[0].probes);
+            try equal(2, result.alternatives[0].cost);
+            try equal(.impossible, steps[0]);
+            for (steps[8..]) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
+        }
+    }
+}
+
+test "§7.3 renumbering worlds preserves exclusions between sibling choices" {
+    var allowed = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const problem = s.Observation{ .allowed = &allowed, .goal = .full_menu };
+    var split = [_]u64{ 15, 240 };
+    var rows = [_][5]u64{
+        .{ 19, 12, 32, 64, 128 },
+        .{ 17, 14, 32, 64, 128 },
+        .{ 4, 27, 32, 64, 128 },
+        .{ 21, 10, 32, 64, 128 },
+        .{ 2, 29, 32, 64, 128 },
+    };
+    var probes: [6]s.Probe = undefined;
+    probes[0] = .{ .price = 0, .outcomes = &split };
+    for (probes[1..], &rows, [_]u32{ 7, 5, 5, 7, 5 }) |*probe, *row, price| {
+        probe.* = .{ .price = price, .outcomes = row };
+    }
+    var steps: [256]s.Step = undefined;
+    var output: [4]s.Alternative = undefined;
+    var baseline: ?u64 = null;
+    for (0..8) |_| {
+        const plans = try problem.plans(255, &probes, 13, 64, &steps, &output);
+        try equal(64, plans.checked);
+        try equal(4, plans.alternatives.len);
+        for (plans.alternatives, [_]u64{ 15, 43, 53, 57 }) |plan, mask| {
+            try equal(s.Alternative{ .probes = mask, .cost = 12 }, plan);
+        }
+        if (baseline) |calls| try equal(calls, plans.visited);
+        baseline = plans.visited;
+        std.mem.rotate(u64, &allowed, 1);
+        for (&split) |*x| x.* = (x.* >> 1) | ((x.* & 1) << 7);
+        for (&rows) |*row| {
+            for (row) |*x| x.* = (x.* >> 1) | ((x.* & 1) << 7);
+        }
     }
 }
 

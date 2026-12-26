@@ -443,6 +443,7 @@ pub const Observation = struct {
         visited: u64 = 0,
 
         const visited_child = bit(63);
+        const needs_more = bit(63);
         const unreachable_cost = visited_child - 1;
         const Bounds = extern struct {
             required: u64,
@@ -473,10 +474,19 @@ pub const Observation = struct {
                 }
                 var probes = selected;
                 while (witnesses != 0 and probes != 0) : (probes &= probes - 1) {
-                    for (self.probes[@ctz(probes)].outcomes) |answer| {
-                        if (answer & bit(i) == 0 or answer & witnesses == witnesses) continue;
-                        if (self.problem.menu(answer & worlds) == 0) witnesses &= answer;
-                        if (witnesses == 0) break;
+                    const probe = self.probes[@ctz(probes)];
+                    var cursor: u64 = 0;
+                    while (witnesses != 0) {
+                        var child: u64 = 0;
+                        for (probe.outcomes) |answer| {
+                            const next = answer & worlds;
+                            if (next <= cursor or next & bit(i) == 0 or next & witnesses == witnesses) continue;
+                            if (child != 0 and next >= child) continue;
+                            if (self.problem.menu(next) == 0) child = next;
+                        }
+                        if (child == 0) break;
+                        cursor = child;
+                        if (!hasLargerAnswer(probe, worlds, child)) witnesses &= child;
                     }
                 }
                 if (witnesses != 0) self.active &= ~bit(i);
@@ -501,27 +511,45 @@ pub const Observation = struct {
             }
         };
 
-        fn largestUnresolved(self: *Planner, worlds: u64, probe: Probe) u64 {
-            var largest: u64 = 0;
+        fn hasLargerAnswer(probe: Probe, worlds: u64, child: u64) bool {
             for (probe.outcomes) |answer| {
-                const child = answer & worlds;
-                if (@popCount(child) < @popCount(largest)) continue;
-                if (@popCount(child) == @popCount(largest) and child >= largest) continue;
-                if (self.entry(child).paths.choices != 0) largest = child;
+                const other = worlds & answer;
+                if (child != other and child & other == child) return true;
             }
-            return largest;
+            return false;
         }
 
-        fn resolvesWithFirstChoice(self: *Planner, sibling: u64, child: u64) bool {
-            var choices = self.entry(sibling).paths.choices & ~visited_child;
-            if (choices == 0 or choices & ~self.entry(child).paths.choices != 0) return false;
-            while (choices != 0) : (choices &= choices - 1) {
-                for (self.probes[@ctz(choices)].outcomes) |answer| {
+        fn finishers(self: *Planner, child: u64, choices: u64) u64 {
+            if (self.entry(child).paths.possible & needs_more == 0) return choices;
+            var result = choices;
+            var remaining = choices;
+            while (remaining != 0) : (remaining &= remaining - 1) {
+                const i = @ctz(remaining);
+                for (self.probes[i].outcomes) |answer| {
                     const next = child & answer;
-                    if (next != 0 and self.problem.menu(next) == 0) return false;
+                    if (next != 0 and self.problem.menu(next) == 0) {
+                        result &= ~bit(i);
+                        break;
+                    }
                 }
             }
-            return true;
+            return result;
+        }
+
+        fn covered(self: *Planner, worlds: u64, probe: Probe, child: u64, tag: u64) bool {
+            const choices = self.entry(child).paths.choices & ~visited_child;
+            const direct = self.finishers(child, choices);
+            if (direct == 0) return false;
+            for (probe.outcomes) |answer| {
+                const other = worlds & answer;
+                if (other == 0 or other == child) continue;
+                const sibling = self.entry(other).paths;
+                if (sibling.possible & tag == 0) continue;
+                const first = sibling.choices & ~visited_child;
+                if (first == 0 or first & ~direct != 0) continue;
+                if (first != choices or sibling.possible & needs_more != 0 or other < child) return true;
+            }
+            return false;
         }
 
         fn propagate(self: *Planner, worlds: u64, probe: Probe, action: union(enum) {
@@ -529,21 +557,19 @@ pub const Observation = struct {
             arrival: u64,
             requirements: *Bounds,
         }) void {
-            const largest = if (action == .branch) self.largestUnresolved(worlds, probe) else 0;
-            scan: for (probe.outcomes) |answer| {
+            const tag = if (action == .branch) action.branch.possible else 0;
+            var count: usize = 0;
+            for (probe.outcomes) |answer| {
                 const child = answer & worlds;
                 if (child == 0 or self.problem.menu(child) != 0) continue;
                 const state = self.entry(child);
                 if (state.first_word & visited_child != 0) continue;
                 defer state.first_word |= visited_child;
-                for (probe.outcomes) |alternative| {
-                    const other = alternative & worlds;
-                    if (other != child and child & other == child) continue :scan;
-                }
+                if (hasLargerAnswer(probe, worlds, child)) continue;
                 switch (action) {
-                    .branch => |branch| {
-                        if (largest != child and self.resolvesWithFirstChoice(largest, child)) continue;
-                        branch.combine(state.paths.possible);
+                    .branch => {
+                        state.paths.possible |= tag;
+                        count += 1;
                     },
                     .arrival => |cost| state.price.spent = @min(state.price.spent, cost),
                     .requirements => |bounds| {
@@ -554,7 +580,20 @@ pub const Observation = struct {
             }
             for (probe.outcomes) |answer| {
                 const child = answer & worlds;
-                if (child != 0) self.entry(child).first_word &= ~visited_child;
+                if (child == 0) continue;
+                const state = self.entry(child);
+                if (state.first_word & visited_child == 0) continue;
+                state.first_word &= ~visited_child;
+                if (action == .branch and state.paths.possible & tag != 0) {
+                    if (count > 1 and self.covered(worlds, probe, child, tag)) continue;
+                    action.branch.combine(state.paths.possible & ~(tag | needs_more));
+                }
+            }
+            if (count != 0) {
+                for (probe.outcomes) |answer| {
+                    const child = answer & worlds;
+                    if (child != 0) self.entry(child).paths.possible &= ~tag;
+                }
             }
         }
 
@@ -631,12 +670,14 @@ pub const Observation = struct {
             while (worlds != self.active) {
                 worlds = (worlds -% self.active) & self.active;
                 const state = self.entry(worlds);
-                var choices = state.uses.choices & representatives;
+                state.uses.choices &= representatives;
+                var choices = state.uses.choices;
                 state.paths.possible = 0;
                 while (choices != 0) : (choices &= choices - 1) {
                     const i = @ctz(choices);
                     var branch = Branch{ .possible = bit(i), .companions = &companions };
                     self.propagate(worlds, self.probes[i], .{ .branch = &branch });
+                    if (branch.possible != bit(i)) state.paths.possible |= needs_more;
                     state.paths.possible |= branch.possible;
                 }
             }
