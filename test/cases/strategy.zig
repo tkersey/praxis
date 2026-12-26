@@ -1553,3 +1553,60 @@ test "§7.3 repeated projections preserve both continuations of a free split" {
         }
     }
 }
+
+test "§7.3 companion probes must fit their own split including later decisions" {
+    const nested = s.Observation{ .allowed = &.{ 1, 2, 4, 8, 16, 32 }, .goal = .full_menu };
+    var steps: [4096]s.Step = undefined;
+    var output: [19]s.Alternative = undefined;
+    const later = try nested.plans(63, &.{
+        .{ .price = 0, .outcomes = &.{ 15, 16, 32 } },
+        .{ .price = 1, .outcomes = &.{ 3, 12, 48 } },
+        .{ .price = 2, .outcomes = &.{ 1, 2, 12, 48 } },
+        .{ .price = 2, .outcomes = &.{ 3, 4, 8, 48 } },
+    }, 3, 16, &steps, &output);
+    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 15, .cost = 3 }}, later.alternatives);
+
+    const forced = try nested.plans(63, &.{
+        .{ .price = 0, .outcomes = &.{ 15, 48 } },
+        .{ .price = 1, .outcomes = &.{ 3, 12, 48 } },
+        .{ .price = 2, .outcomes = &.{ 1, 2, 12, 48 } },
+        .{ .price = 2, .outcomes = &.{ 3, 4, 8, 48 } },
+        .{ .price = 3, .outcomes = &.{ 15, 16, 32 } },
+    }, 3, 32, &steps, &output);
+    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 31, .cost = 3 }}, forced.alternatives);
+
+    const problem = s.Observation{ .allowed = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16 }, .goal = .one };
+    var probes: [21]s.Probe = undefined;
+    probes[0..4].* = .{
+        .{ .price = 17, .outcomes = &.{ 511, 512, 1024, 2048 } },
+        .{ .price = 17, .outcomes = &.{ 767, 256, 1024, 2048 } },
+        .{ .price = 9, .outcomes = &.{ 3583, 512 } },
+        .{ .price = 9, .outcomes = &.{ 3839, 256 } },
+    };
+    var rows: [probes.len][2]u64 = undefined;
+    var n: usize = 4;
+    for (1..128) |half| {
+        if (@popCount(half) != 4) continue;
+        for ([_]u64{ half, 255 ^ half }) |part| {
+            rows[n] = .{ 3840 | part, 255 ^ part };
+            probes[n] = .{ .price = 6, .outcomes = &rows[n] };
+            n += 1;
+        }
+        if (n != 12 and n != 20) continue;
+        probes[n] = .{ .price = 21, .outcomes = &.{ 511, 767, 1024, 2048 } };
+        for ([_]u64{ bit(n) + 8, bit(n + 1) }) |limit| {
+            const plans = try problem.plans(4095, probes[0 .. n + 1], 30, limit, &steps, &output);
+            try equal(limit, plans.checked);
+            try equal(n - 2 + @as(usize, @intFromBool(limit == bit(n + 1))), plans.alternatives.len);
+            try equal(s.Alternative{ .probes = 6, .cost = 26 }, output[0]);
+            try equal(s.Alternative{ .probes = 9, .cost = 26 }, output[1]);
+            for (output[2 .. n - 2], 0..) |plan, i| {
+                const pair = 3 * bit(4 + 2 * (i / 2));
+                try equal(s.Alternative{ .probes = pair | bit(i % 2), .cost = 29 }, plan);
+            }
+            if (limit == bit(n + 1)) try equal(s.Alternative{ .probes = bit(n) | 12, .cost = 30 }, output[n - 2]);
+            try expect(plans.visited <= 2 * n);
+        }
+        if (n == 20) break;
+    }
+}
