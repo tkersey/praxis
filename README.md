@@ -87,7 +87,7 @@ The planner tracks which probes can occur together in a policy. A chosen probe c
 
 A feasibility check may use all the probes that occur in a prefix, even when their union lies outside it. The planner splits such a group on its highest undecided bit, so only one branch can still cross the limit. It reports only masks inside the prefix and makes at most `max_sets` solver calls.
 
-Inside the prefix the planner first considers undecided probes that could never occur with some other candidate. Otherwise, if the group still contains a known minimum, it chooses an undecided probe from that minimum. It first explores sets without the probe and then sets with it. This separates choices that could repeat an old answer before branching on unrelated probes. It may find a larger mask first, so it keeps the smallest masks seen and tracks the smallest one displaced when the output fills.
+Inside the prefix the planner chooses among the undecided probes of a known minimum if the group still contains one. Otherwise it considers all undecided probes. It prefers the probe that rules out the most other undecided probes in this branch. It first explores sets without the probe and then sets with it. This separates choices that could repeat an old answer before branching on unrelated probes. It may find a larger mask first, so it keeps the smallest masks seen and tracks the smallest one displaced when the output fills.
 
 The planner skips ranges of earlier results whose shared bits rule out a match. When exclusions shrink the available set, it recalculates the price. A cheaper policy that needs extra probes cannot lower the reported price of a smaller set. The search can still take exponential time.
 
@@ -107,7 +107,7 @@ Use each stream session from one caller at a time. All stream types in the modul
 
 ## Trust and scope
 
-`Product.identity` checks the source simulation before issuing the expected identity. `check.admit` validates a finite PRAX runtime against a trusted identity and owns its decoded copy. The demo transports both through a trusted local fixture. For external input the expected identity must come from an independent trusted source. The [catalog](src/data/catalog.zig) and [wire fixtures](test/cases/wire.zig) describe the two finite projections. They are experimental and carry no general service or migration guarantees.
+`Product.identity` checks the source simulation before issuing the expected identity. `check.admit` validates a finite PRAX runtime against a trusted identity and owns its decoded copy. The header, states, edges and alignment padding share one contiguous allocation. The demo transports both through a trusted local fixture. For external input the expected identity must come from an independent trusted source. The [catalog](src/data/catalog.zig) and [wire fixtures](test/cases/wire.zig) describe the two finite projections. They are experimental and carry no general service or migration guarantees.
 
 To start one computation, pass the result of `Product.entry(x, allowed)` to `run.enter` or `host.start`. For repeated selections, `Product.encoder()` checks the simulation once and copies the entry map and plan identity. Call `encoder.entry(x, allowed)` even after destroying the compiler product. A fresh admission of the same runtime accepts those entries. A different plan rejects them before starting a session. Entries are trusted producer data, just like the expected identity.
 

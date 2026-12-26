@@ -835,6 +835,24 @@ test "§7.3 cheaper policies that use extra probes do not replace minimal triple
     for (expanded[1 + answers.len ..], [_]u64{ 22, 25, 37, 26, 38, 41 }, 0..) |choice, triple, i| {
         try equal(s.Alternative{ .probes = triple, .cost = 4 + i / 3 }, choice);
     }
+
+    const shared = common ++ [_]u64{ 160, 192 };
+    var rows: [probes.len - 7][shared.len + 2]u64 = undefined;
+    for (&rows, 0..) |*row, i| row.* = shared ++ [_]u64{ left[i % 8], right[i / 8] };
+    for ([_]usize{ 15, 21, probes.len }) |n| {
+        for (probes[6 .. n - 1], rows[0 .. n - 7]) |*probe, *row| probe.* = .{ .price = 2, .outcomes = row };
+        probes[n - 1] = .{ .price = 5, .outcomes = &shared };
+        for ([_]usize{ n - 1, 6 }) |position| {
+            std.mem.swap(s.Probe, &probes[n - 1], &probes[position]);
+            const plans = try problem.plans(255, probes[0..n], 6, bit(n), &steps, &output);
+            try equal(bit(n), plans.checked);
+            try equal(output.len, plans.alternatives.len);
+            for (plans.alternatives, [_]u64{ 21, 22, 25, 37, 26, 38, 41, 42 }) |choice, triple| {
+                try equal(s.Alternative{ .probes = triple, .cost = 3 + @popCount(triple & 42) }, choice);
+            }
+            try expect(plans.visited <= n * n);
+        }
+    }
 }
 
 test "§7.3 each answer must fit the remaining price even when several probes serve each role" {

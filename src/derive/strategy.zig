@@ -434,7 +434,6 @@ pub const Observation = struct {
         cells: []Cell,
         incompatible: [63]u64 = @splat(0),
         substitutes: [63]u64 = @splat(0),
-        exclusive: u64 = 0,
         ceiling: u64,
         output: []Alternative,
         cutoff: u64,
@@ -590,9 +589,7 @@ pub const Observation = struct {
             }
             for (0..self.probes.len) |i| {
                 if (representatives & bit(i) == 0) continue;
-                const absent = representatives & ~(companions[i] | bit(i));
-                if (absent != 0) self.exclusive |= bit(i);
-                self.incompatible[i] |= absent;
+                self.incompatible[i] |= representatives & ~(companions[i] | bit(i));
             }
         }
 
@@ -735,6 +732,24 @@ pub const Observation = struct {
             }
         }
 
+        fn choose(self: *Planner, live: u64, extra: u64) u64 {
+            if (live >= self.cutoff) return std.math.floorPowerOfTwo(u64, extra);
+            var prior = live;
+            _ = priorExclusions(self.output[0..self.count], live, live, 0, &prior);
+            var choices = prior & extra;
+            var best: u64 = 0;
+            var most: u7 = 0;
+            while (choices != 0) : (choices &= choices - 1) {
+                const i = @ctz(choices);
+                const conflicts = @popCount(self.incompatible[i] & extra);
+                if (conflicts >= most) {
+                    most = conflicts;
+                    best = bit(i);
+                }
+            }
+            return best;
+        }
+
         fn block(self: *Planner, fixed: u64, optional: u64, known: ?Candidate) void {
             var required = fixed;
             if (required >= self.cutoff) return;
@@ -754,13 +769,7 @@ pub const Observation = struct {
             if (required >= self.cutoff or self.forbidden(required, live.probes) == impossible) return;
             const extra = live.probes & ~required;
             if (extra == 0) return self.emit(required, live.cost);
-            var prior = live.probes;
-            if (live.probes < self.cutoff) {
-                if (self.exclusive & extra != 0) {
-                    prior = self.exclusive;
-                } else _ = priorExclusions(self.output[0..self.count], live.probes, live.probes, 0, &prior);
-            }
-            const split = std.math.floorPowerOfTwo(u64, prior & extra);
+            const split = self.choose(live.probes, extra);
             const rest = extra ^ split;
             self.block(required, rest, null);
             self.block(required | split, rest, live);

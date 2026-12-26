@@ -89,6 +89,7 @@ const Layout = struct {
     edges: usize,
     edge_offset: usize,
     size: usize,
+    storage_size: usize,
 
     fn init(states: u64, actions: u16) !Layout {
         if (states == 0) return error.EmptyMachine;
@@ -97,13 +98,15 @@ const Layout = struct {
         if (edges > std.math.maxInt(u32)) return error.TooLarge;
         const edge_offset = state_offset + states * state_size + 8;
         const size = edge_offset + edges * edge_size;
-        const storage = @sizeOf(Storage) + states * @sizeOf(d.State) + edges * @sizeOf(d.Edge);
+        const storage = @alignOf(Storage) - 1 + @sizeOf(Storage) +
+            states * @sizeOf(d.State) + edges * @sizeOf(d.Edge);
         if (@max(size, storage) > std.math.maxInt(usize)) return error.TooLarge;
         return .{
             .states = @intCast(states),
             .edges = @intCast(edges),
             .edge_offset = @intCast(edge_offset),
             .size = @intCast(size),
+            .storage_size = @intCast(storage),
         };
     }
 };
@@ -166,7 +169,19 @@ pub fn encode(alloc: Allocator, machine: d.Machine, binding: Digest) ![]u8 {
 const Storage = struct {
     allocator: Allocator,
     id: Identity,
-    table: d.Machine,
+    allocation: []u8,
+    state_count: u32,
+    action_count: u16,
+
+    fn rows(self: *const Storage) struct { states: []d.State, edges: []d.Edge } {
+        const bytes = std.mem.alignInSlice(self.allocation, @alignOf(Storage)).?;
+        const states: [*]d.State = @ptrCast(bytes[@sizeOf(Storage)..].ptr);
+        const edges: [*]d.Edge = @ptrCast(states + self.state_count);
+        return .{
+            .states = states[0..self.state_count],
+            .edges = edges[0 .. self.state_count * self.action_count],
+        };
+    }
 };
 
 pub const CheckedPlan = opaque {
@@ -175,7 +190,9 @@ pub const CheckedPlan = opaque {
     }
 
     pub fn machine(self: *const CheckedPlan) d.Machine {
-        return self.storage().table;
+        const owner = self.storage();
+        const rows = owner.rows();
+        return .{ .action_count = owner.action_count, .states = rows.states, .edges = rows.edges };
     }
 
     pub fn identity(self: *const CheckedPlan) Identity {
@@ -184,11 +201,7 @@ pub const CheckedPlan = opaque {
 
     pub fn deinit(self: *const CheckedPlan) void {
         const owner = self.storage();
-        const alloc = owner.allocator;
-        const table = owner.table;
-        alloc.destroy(owner);
-        alloc.free(table.edges);
-        alloc.free(table.states);
+        owner.allocator.free(owner.allocation);
     }
 };
 
@@ -209,24 +222,24 @@ pub fn admit(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Li
     const actual = Identity{ .binding = bytes[binding_offset..payload_offset].*, .digest = digest };
     if (!actual.eql(expected)) return error.WrongPlan;
 
-    const states = try alloc.alloc(d.State, layout.states);
-    errdefer alloc.free(states);
-    const edges = try alloc.alloc(d.Edge, layout.edges);
-    errdefer alloc.free(edges);
-    const owner = try alloc.create(Storage);
-    for (states, 0..) |*state, i| {
-        const at = state_offset + state_size * i;
-        state.* = .{ .sort = read(u16, bytes, at), .view = read(u32, bytes, at + 2) };
-    }
-    for (edges, 0..) |*edge, i| {
-        const at = layout.edge_offset + edge_size * i;
-        edge.* = .{ .output = read(u32, bytes, at), .target = read(u32, bytes, at + 4) };
-    }
+    const allocation = try alloc.alloc(u8, layout.storage_size);
+    const owner: *Storage = @ptrCast(std.mem.alignInSlice(allocation, @alignOf(Storage)).?.ptr);
     owner.* = .{
         .allocator = alloc,
         .id = actual,
-        .table = .{ .action_count = actions, .states = states, .edges = edges },
+        .allocation = allocation,
+        .state_count = @intCast(layout.states),
+        .action_count = actions,
     };
+    const rows = owner.rows();
+    for (rows.states, 0..) |*state, i| {
+        const at = state_offset + state_size * i;
+        state.* = .{ .sort = read(u16, bytes, at), .view = read(u32, bytes, at + 2) };
+    }
+    for (rows.edges, 0..) |*edge, i| {
+        const at = layout.edge_offset + edge_size * i;
+        edge.* = .{ .output = read(u32, bytes, at), .target = read(u32, bytes, at + 4) };
+    }
     return @ptrCast(owner);
 }
 
