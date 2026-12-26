@@ -32,7 +32,7 @@ For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection c
 
 ## What changes when two choices can run in sequence?
 
-`zig build test-context` runs packet 0 of *Least adequate context for an adaptive computation* (2.0, 26 December 2026). Across 4,096 pending-return histories, each alternative needs 12 classes. A single deferred choice needs 16. Running both in sequence needs 19. The test derives a one-bit supplement for the three ambiguous classes and checks what happens if its source disappears.
+`zig build test-context` runs packet 0 of *Least adequate context for an adaptive computation* (2.0, 26 December 2026). A caller can decrement a counter once after the first four returns (A) or twice after all twelve (B). Across 4,096 histories, each alternative alone needs 12 classes. A one-time choice between them needs 16. Keeping both options and adding the right to try A and then B needs 19. The test derives a one-bit supplement for the three ambiguous classes and checks what happens if its source disappears.
 
 Two more examples show why a correct simulation can keep redundant state and why a chooser with one private bit cannot always implement a centralized decision. These are finite tests of the existing public API. They supply the experiments and visible histories explicitly. General program synthesis remains future work.
 

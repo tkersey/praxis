@@ -7,7 +7,7 @@ const Domain = factor.Restricted(19);
 const a = [_]u64{ 1, 2, 4, 8 };
 const b = [_]u64{ 1, 2, 4, 16, 32 };
 const either = [_]u64{ 1, 2, 4, 8, 16, 32 };
-const sequence = either ++ [_]u64{64};
+const extended = either ++ [_]u64{64};
 const saved = either ++ [_]u64{128};
 
 const Fiber = struct {
@@ -66,23 +66,30 @@ test "§9.7 the choice of A or B cannot answer A followed by B" {
     try checkImage(&rows, &a, 12);
     try checkImage(&rows, &b, 12);
     try checkImage(&rows, &either, 16);
-    try checkImage(&rows, &sequence, 19);
+    try checkImage(&rows, &extended, 19);
+
+    const after_a_only = a ++ [_]u64{64};
+    const skip_a = try Domain.derive(&after_a_only, &extended, .{ .complete = &.{ rows[0x100], rows[0x700] } });
+    try equal(.impossible, std.meta.activeTag(skip_a));
+    try equal(5, skip_a.impossible.question);
 
     const inventory = factor.Inventory{ .complete = &rows };
-    const lost = try Domain.derive(&either, &sequence, inventory);
+    const lost = try Domain.derive(&either, &extended, inventory);
     try equal(.impossible, std.meta.activeTag(lost));
     const witness = lost.impossible;
     try equal(6, witness.question);
     for ([_]u64{ witness.left, witness.right }) |row| {
-        try equal(row, rows[row >> 8]);
-        try equal(row & 127, signature(@intCast(row >> 8)));
+        try expect(row >> 8 < rows.len);
+        const flags: u12 = @intCast(row >> 8);
+        try equal(row, rows[flags]);
+        try equal(row & 127, signature(flags));
     }
     try equal(64, (witness.left ^ witness.right) & 127);
 
-    const repaired = try Domain.derive(&saved, &sequence, inventory);
+    const repaired = try Domain.derive(&saved, &extended, inventory);
     try equal(.exact, std.meta.activeTag(repaired));
     try equal(19, repaired.exact.count);
-    const forget = try Domain.derive(&sequence, &either, inventory);
+    const forget = try Domain.derive(&extended, &either, inventory);
     try equal(.exact, std.meta.activeTag(forget));
     var split: usize = 0;
     var single: usize = 0;
@@ -118,7 +125,7 @@ test "§9.7 losing the source before save blocks C in each split class" {
         _ = try fiber.record(right);
         try equal(null, fiber.resolve(null));
         try equal(left, fiber.resolve(retained).?);
-        const unsupported = try Domain.derive(&either, &sequence, .{ .complete = &.{ left, right } });
+        const unsupported = try Domain.derive(&either, &extended, .{ .complete = &.{ left, right } });
         try equal(.impossible, std.meta.activeTag(unsupported));
     }
 }
