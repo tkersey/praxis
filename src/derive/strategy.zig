@@ -443,15 +443,20 @@ pub const Observation = struct {
         visited: u64 = 0,
 
         const visited_child = bit(63);
+        const may_follow = bit(63);
         const maximal_child = bit(62);
         const tested = bit(61);
-        const unreachable_cost = tested - 1;
+        const all_immediate = bit(60);
+        const retained = bit(59);
+        const discarded = bit(58);
+        const unreachable_cost = discarded - 1;
         const Bounds = extern struct {
             required: u64,
             forbidden: u64,
         };
         const Cell = extern union {
             first_word: u64,
+            fork: extern struct { choices: u64, flags: u64 },
             price: extern struct { best: u64, spent: u64 },
             uses: extern struct { choices: u64 = 0, covering: u64 = 0 },
             bounds: Bounds,
@@ -559,54 +564,56 @@ pub const Observation = struct {
             return false;
         }
 
-        fn covers(self: *Planner, sibling: u64, child: u64, branch: *const Branch) bool {
-            var remaining = branch.live;
+        fn immediate(self: *Planner, child: u64, choices: u64) u64 {
+            var direct: u64 = 0;
+            var remaining = choices;
             while (remaining != 0) : (remaining &= remaining - 1) {
-                const probe = self.probes[@ctz(remaining)];
-                if (probe.price > branch.budget) continue;
-                for (probe.outcomes) |answer| {
+                const i = @ctz(remaining);
+                for (self.probes[i].outcomes) |answer| {
                     const next = child & answer;
-                    if (next == 0 or self.problem.menu(next) != 0) continue;
-                    const price = probeCost(probe, sibling, self) orelse break;
-                    if (price <= branch.budget) return false;
-                    break;
-                }
+                    if (next != 0 and self.problem.menu(next) == 0) break;
+                } else direct |= bit(i);
             }
-            return true;
+            return direct;
         }
 
-        fn covered(self: *Planner, worlds: u64, probe: Probe, child: u64, branch: *const Branch) bool {
-            var scanned: usize = 0;
-            defer {
-                for (probe.outcomes[0..scanned]) |answer| {
-                    const other = worlds & answer;
-                    if (other != 0) self.entry(other).first_word &= ~tested;
-                }
-            }
-            for (probe.outcomes, 1..) |answer, end| {
-                const other = worlds & answer;
-                if (other == 0 or other == child) continue;
-                const sibling = self.entry(other);
-                if (sibling.first_word & (maximal_child | tested) != maximal_child) continue;
-                if (self.covers(other, child, branch) and (other < child or !self.covers(child, other, branch))) return true;
-                sibling.first_word |= tested;
-                scanned = end;
-            }
-            return false;
-        }
+        const Choices = struct { first: u64 = 0, later: bool = false };
 
-        fn continuations(self: *Planner, child: u64, branch: *const Branch, wanted: u64) u64 {
-            var choices: u64 = 0;
+        fn choicesAt(self: *Planner, child: u64, branch: *const Branch, wanted: u64) Choices {
+            var choices: Choices = .{};
             var remaining = wanted;
             while (remaining != 0) : (remaining &= remaining - 1) {
                 const i = @ctz(remaining);
                 const probe = self.probes[i];
                 if (probe.price > branch.budget) continue;
                 const price = probeCost(probe, child, self) orelse continue;
-                if (price > branch.budget) return self.arrivals(child, branch.live, branch.budget, .collect);
-                choices |= bit(i);
+                if (price <= branch.budget) choices.first |= bit(i) else choices.later = true;
             }
             return choices;
+        }
+
+        fn covered(self: *Planner, worlds: u64, probe: Probe, child: u64) bool {
+            const choices = self.entry(child).fork.choices;
+            const direct = if (self.entry(child).fork.flags & all_immediate != 0) choices else self.immediate(child, choices);
+            if (direct == 0) return false;
+            var scanned: usize = 0;
+            defer {
+                for (probe.outcomes[0..scanned]) |answer| {
+                    const other = worlds & answer;
+                    if (other != 0) self.entry(other).fork.flags &= ~tested;
+                }
+            }
+            for (probe.outcomes, 1..) |answer, end| {
+                const other = worlds & answer;
+                if (other == 0 or other == child) continue;
+                const sibling = &self.entry(other).fork;
+                if (sibling.flags & (maximal_child | tested) != maximal_child) continue;
+                if (sibling.choices & ~direct == 0 and
+                    (other < child or sibling.choices != choices or sibling.flags & all_immediate == 0)) return true;
+                sibling.flags |= tested;
+                scanned = end;
+            }
+            return false;
         }
 
         fn propagate(self: *Planner, worlds: u64, probe: Probe, action: union(enum) {
@@ -624,7 +631,7 @@ pub const Observation = struct {
                 if (hasLargerAnswer(probe, worlds, child)) continue;
                 switch (action) {
                     .branch => {
-                        state.first_word |= maximal_child;
+                        state.fork.flags |= maximal_child;
                         count += 1;
                     },
                     .arrival => |arrival| arrival.reach(state),
@@ -640,29 +647,45 @@ pub const Observation = struct {
                 const state = self.entry(child);
                 if (state.first_word & visited_child == 0) continue;
                 state.first_word &= ~visited_child;
-                if (action == .branch and state.first_word & maximal_child != 0) {
-                    const branch = action.branch;
-                    if (count > 1 and self.covered(worlds, probe, child, branch)) continue;
-                    switch (branch.next) {
-                        .forward => |arrival| arrival.reach(state),
-                        .join => state.price.spent = 0,
-                    }
-                }
+                if (count <= 1 or state.fork.flags & maximal_child == 0) continue;
+                const choices = self.choicesAt(child, action.branch, action.branch.live);
+                state.fork.choices = choices.first;
+                if (choices.later) state.fork.flags |= may_follow;
+                if (self.immediate(child, choices.first) == choices.first) state.fork.flags |= all_immediate;
             }
-            if (count != 0) {
+            if (count == 0) return;
+            if (count > 1) {
                 for (probe.outcomes) |answer| {
                     const child = answer & worlds;
                     if (child == 0) continue;
                     const state = self.entry(child);
-                    if (state.first_word & maximal_child == 0) continue;
-                    state.first_word &= ~maximal_child;
-                    const branch = action.branch;
-                    if (branch.next == .forward or state.price.spent == unreachable_cost) continue;
-                    state.price.spent = unreachable_cost;
-                    const join = &branch.next.join;
-                    var wanted = branch.live;
-                    if (count == 1) wanted &= ~(join.possible | join.companions[@ctz(join.possible)]);
-                    join.combine(self.continuations(child, branch, wanted));
+                    if (state.fork.flags & (maximal_child | retained | discarded) != maximal_child) continue;
+                    state.fork.flags |= if (self.covered(worlds, probe, child)) discarded else retained;
+                }
+            }
+            const branch = action.branch;
+            for (probe.outcomes) |answer| {
+                const child = answer & worlds;
+                if (child == 0) continue;
+                const state = self.entry(child);
+                const flags = state.fork.flags;
+                if (flags & maximal_child == 0) continue;
+                var choices = Choices{ .first = state.fork.choices, .later = flags & may_follow != 0 };
+                if (count > 1) {
+                    const cheapest = self.problem.bestStep(child, self.probes, choices.first, self);
+                    state.price.best = cheapest.cost().?;
+                }
+                state.price.spent = flags & unreachable_cost;
+                if (flags & discarded != 0) continue;
+                switch (branch.next) {
+                    .forward => |arrival| arrival.reach(state),
+                    .join => |*join| {
+                        if (count == 1) {
+                            const paired = join.possible | join.companions[@ctz(join.possible)];
+                            choices = self.choicesAt(child, branch, branch.live & ~paired);
+                        }
+                        join.combine(if (choices.later) self.arrivals(child, branch.live, branch.budget, .collect) else choices.first);
+                    },
                 }
             }
         }

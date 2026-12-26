@@ -1610,3 +1610,54 @@ test "§7.3 companion probes must fit their own split including later decisions"
         if (n == 20) break;
     }
 }
+
+test "§7.3 wide splits keep the same plan in either answer order" {
+    var allowed: [10]u64 = undefined;
+    var pair: [9]u64 = undefined;
+    var answers: [256]u64 = undefined;
+    var steps: [1024]s.Step = undefined;
+    var output: [1]s.Alternative = undefined;
+    for (8..11) |n| {
+        const worlds = bit(n) - 1;
+        for (0..n) |i| allowed[i] = bit(i);
+        const problem = s.Observation{ .allowed = allowed[0..n], .goal = .full_menu };
+        pair[0] = 3;
+        for (2..n) |i| pair[i - 1] = bit(i);
+        var count: usize = 0;
+        for (1..@as(usize, @intCast(worlds))) |answer| {
+            if (answer & 3 == 3 or @popCount(answer) != n / 2) continue;
+            answers[count] = answer;
+            count += 1;
+        }
+        var probes: [63]s.Probe = @splat(.{ .price = 3, .outcomes = &.{worlds} });
+        probes[0] = .{ .price = 1, .outcomes = answers[0..count] };
+        probes[62] = .{ .price = 1, .outcomes = pair[0 .. n - 1] };
+        for (0..2) |_| {
+            const result = try problem.plans(worlds, &probes, 2, bit(63), &steps, &output);
+            try equal(bit(63), result.checked);
+            try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 1 | bit(62), .cost = 2 }}, result.alternatives);
+            std.mem.reverse(u64, answers[0..count]);
+        }
+    }
+}
+
+test "§7.3 a free follow-up still determines the first omitted minimum" {
+    const problem = s.Observation{ .allowed = &.{ 7, 8, 11, 13, 11, 7 }, .goal = .one };
+    const probes = [_]s.Probe{
+        .{ .price = 0, .outcomes = &.{ 61, 7, 12, 19, 62 } },
+        .{ .price = 1, .outcomes = &.{ 35, 29, 4, 56, 57 } },
+        .{ .price = 0, .outcomes = &.{ 54, 29 } },
+        .{ .price = 0, .outcomes = &.{ 15, 52, 61, 30, 27 } },
+        .{ .price = 2, .outcomes = &.{ 50, 61, 26, 60 } },
+        .{ .price = 2, .outcomes = &.{ 11, 53, 12, 60 } },
+    };
+    var steps: [64]s.Step = undefined;
+    var output: [3]s.Alternative = undefined;
+    const result = try problem.plans(63, &probes, 2, 64, &steps, &output);
+    try equal(49, result.checked);
+    try std.testing.expectEqualSlices(s.Alternative, &.{
+        .{ .probes = 12, .cost = 0 },
+        .{ .probes = 24, .cost = 2 },
+        .{ .probes = 36, .cost = 2 },
+    }, result.alternatives);
+}
