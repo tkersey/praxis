@@ -260,7 +260,8 @@ const Pair = struct {
 
 const Search = struct {
     workspace: *Workspace,
-    buckets: []u32,
+    by_state: bool,
+    index: []u32,
     blocks: [32][]Pair = @splat(&.{}),
     len: u32 = 0,
     capacity: usize,
@@ -289,17 +290,40 @@ const Search = struct {
         return self.blocks[slot.block][slot.offset];
     }
 
+    fn representative(self: *Search, state: u32) Error!u32 {
+        var i = state;
+        while (i != 0) {
+            const parent = self.index[i - 1];
+            if (parent == none) break;
+            try self.work.charge(1);
+            if (parent != 0 and self.index[parent - 1] != none) self.index[i - 1] = self.index[parent - 1];
+            i = parent;
+        }
+        return i;
+    }
+
     fn enqueue(self: *Search, left: u32, right: u32, parent: u32, action: u16) Error!void {
         if (left == right) return;
         const lo = @min(left, right);
         const hi = @max(left, right);
-        const head = &self.buckets[@intCast(std.hash.int((@as(u64, lo) << 32) | hi) % self.buckets.len)];
-        var j = head.*;
-        while (j != none) {
-            try self.work.charge(1);
-            const pair = self.get(j);
-            if (pair.lo == lo and pair.hi == hi) return;
-            j = pair.next;
+        var next: u32 = none;
+        if (self.by_state) {
+            const a = try self.representative(lo);
+            const b = try self.representative(hi);
+            if (a == b) return;
+            self.index[@max(a, b) - 1] = @min(a, b);
+        } else {
+            const key = (@as(u64, lo) << 32) | hi;
+            const head = &self.index[@intCast(std.hash.int(key) % self.index.len)];
+            next = head.*;
+            var j = next;
+            while (j != none) {
+                try self.work.charge(1);
+                const pair = self.get(j);
+                if (pair.lo == lo and pair.hi == hi) return;
+                j = pair.next;
+            }
+            head.* = self.len;
         }
         if (self.len >= self.capacity) return error.Exhausted;
         const slot = Slot.at(self.len);
@@ -307,8 +331,7 @@ const Search = struct {
             const count = @min(self.len + 1, self.capacity - self.len);
             self.blocks[slot.block] = try self.workspace.temporary(Pair, count);
         }
-        self.blocks[slot.block][slot.offset] = .{ .lo = lo, .hi = hi, .action = action, .parent = parent, .next = head.* };
-        head.* = self.len;
+        self.blocks[slot.block][slot.offset] = .{ .lo = lo, .hi = hi, .action = action, .parent = parent, .next = next };
         self.len += 1;
     }
 
@@ -323,8 +346,8 @@ const Search = struct {
         try self.work.charge(2 * @as(u64, len));
         const alloc = self.workspace.allocator();
         if (self.workspace.fixed != null) {
-            alloc.free(self.buckets);
-            self.buckets = &.{};
+            alloc.free(self.index);
+            self.index = &.{};
         }
         const actions = try alloc.alloc(u16, len);
         actions[len - 1] = last;
@@ -358,19 +381,20 @@ fn findSeparator(workspace: *Workspace, machine: d.Machine, left: u32, right: u3
         return .{ .allocator = alloc, .actions = &.{} };
     }
     if (machine.action_count == 0) return null;
-    const count = @min(n, limits.max_pairs, limits.max_frontier_bytes / (@sizeOf(Pair) + @sizeOf(u32)));
+    const count = @min(n - 1, limits.max_pairs, limits.max_frontier_bytes / (@sizeOf(Pair) + @sizeOf(u32)));
     if (count == 0) return error.Exhausted;
     const bytes = limits.max_frontier_bytes - count * @sizeOf(u32);
     try work.charge(count);
-    const buckets = try alloc.alloc(u32, count);
-    @memset(buckets, none);
+    const index = try alloc.alloc(u32, count);
+    @memset(index, none);
     var search = Search{
         .workspace = workspace,
-        .buckets = buckets,
-        .capacity = @min(limits.max_pairs, none, bytes / @sizeOf(Pair)),
+        .by_state = count == n - 1,
+        .index = index,
+        .capacity = @min(limits.max_pairs, n - 1, bytes / @sizeOf(Pair)),
         .work = work,
     };
-    defer alloc.free(search.buckets);
+    defer alloc.free(search.index);
     defer search.deinit();
     try search.enqueue(left, right, none, 0);
     var i: u32 = 0;

@@ -489,3 +489,27 @@ test "all 1728 binary labelled unary transducers on three states" {
         }
     }
 }
+
+test "equivalent cycles need at most one link per joined state" {
+    for ([_]usize{ 3, 7, 15, 31, 63, 127, 255, 511 }) |k| {
+        const n = 2 * k + 1;
+        const labels: [1023]d.State = @splat(.{ .sort = 0, .view = 0 });
+        var moves: [1023]d.Edge = undefined;
+        for (moves[0..n], 0..) |*edge, i| {
+            const next = if (i < k) (i + 1) % k else k + (i + 1 - k) % (k + 1);
+            edge.* = .{ .output = 0, .target = @intCast(next) };
+        }
+        const machine = d.Machine{ .action_count = 1, .states = labels[0..n], .edges = moves[0..n] };
+        const limits = q.Limits{ .max_work = 32 * n, .max_pairs = n - 1, .max_proof_bytes = 4 * k };
+        try expect(try q.separate(alloc, machine, 0, @intCast(k), limits) == null);
+        moves[k - 1].output = 1;
+        moves[2 * k - 1].output = 1;
+        var w = (try q.separate(alloc, machine, 0, @intCast(k), limits)) orelse return error.MissingWitness;
+        defer w.deinit();
+        try equal(2 * k, w.actions.len);
+        for (w.actions) |action| try equal(0, action);
+        var short = limits;
+        short.max_proof_bytes -= 1;
+        try expectError(error.Exhausted, q.separate(alloc, machine, 0, @intCast(k), short));
+    }
+}

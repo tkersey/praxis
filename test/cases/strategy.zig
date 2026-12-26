@@ -1379,10 +1379,15 @@ test "§7.3 reduced worlds clear only the steps used for search" {
         allowed[0] = 2;
         allowed[1] = 4;
         const problem = s.Observation{ .allowed = allowed[0..n], .goal = .full_menu };
-        var answers: [10]u64 = undefined;
+        var answers: [257]u64 = undefined;
         answers[0..2].* = .{ 1, worlds ^ 1 };
         for (answers[2..n], 2..) |*answer, i| answer.* = 2 | bit(i);
-        for ([_]usize{ 2, n }) |len| {
+        const all = 1 + (@as(usize, 1) << @intCast(n - 2));
+        for ([_]usize{ 2, n, all }) |len| {
+            if (len == all) {
+                for (answers[2..len], 1..) |*answer, i| answer.* = 2 | (i << 2);
+                std.mem.reverse(u64, answers[0..len]);
+            }
             const probes = [_]s.Probe{
                 .{ .outcomes = answers[0..len], .price = 1 },
                 .{ .outcomes = &.{ 2, worlds ^ 2 }, .price = 1 },
@@ -1446,7 +1451,7 @@ test "§7.3 only a complete answer can discharge another branch" {
     try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 7, .cost = 2 }}, required.alternatives);
 
     const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, .goal = .full_menu };
-    var probes: [29]s.Probe = undefined;
+    var probes: [31]s.Probe = undefined;
     var rows: [probes.len][5]u64 = undefined;
     for (1..8) |parity| {
         var half: u64 = 0;
@@ -1481,6 +1486,18 @@ test "§7.3 only a complete answer can discharge another branch" {
                 try equal(12 + i / parity, plan.cost);
             }
             try expect(plans.visited <= 2 * n);
+        }
+        probes[0] = .{ .price = 0, .outcomes = &.{ 255, 256, 512 } };
+        probes[n] = .{ .price = 1, .outcomes = &.{ 255, 768 } };
+        var extended: [30]s.Alternative = undefined;
+        for ([_]u32{ 13, 14 }) |price| {
+            probes[n + 1] = .{ .price = price, .outcomes = &.{ 257, 2, 4, 8, 16, 32, 64, 128, 512 } };
+            const result = try problem.plans(1023, probes[0 .. n + 2], 14, bit(n + 2), &steps, &extended);
+            try equal(bit(n + 2), result.checked);
+            try equal(4 * parity + (15 - price), result.alternatives.len);
+            try equal(s.Alternative{ .probes = 1 | bit(n + 1), .cost = price }, extended[4 * parity]);
+            if (price == 13) try equal(s.Alternative{ .probes = bit(n) | bit(n + 1), .cost = 14 }, extended[4 * parity + 1]);
+            try expect(result.visited <= 3 * n);
         }
     }
 }
