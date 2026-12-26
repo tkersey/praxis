@@ -22,7 +22,7 @@ const Fixture = struct {
     }
 };
 
-fn exercise(session: *host.Session, initial: *const host.Handle, activation: host.Request, receipt: u32) !void {
+fn exercise(session: *host.Session, initial: host.Handle, activation: host.Request, receipt: u32) !void {
     var handle = initial;
     const reply = host.Request{ .action = .{ .reply = 1 }, .if_revision = 2 };
     const armed = try session.checkpoint(handle);
@@ -127,7 +127,7 @@ test "same bytes do not renew a stale owner or override an exact revision" {
     try expectError(error.NotEntry, host.start(alloc, fixture.plan, .{ .identity = armed.identity, .class = armed.class }));
 }
 
-test "a failed handoff retains the old handle and the original open cut" {
+test "handoff needs no allocation and a failed handoff leaves the current owner in place" {
     const fixture = try Fixture.load();
     defer fixture.plan.deinit();
     var failing = std.testing.FailingAllocator.init(alloc, .{});
@@ -137,7 +137,45 @@ test "a failed handoff retains the old handle and the original open cut" {
     const h = live.handle;
     const old = try s.checkpoint(h);
     failing.fail_index = failing.alloc_index;
-    try expectError(error.OutOfMemory, s.transfer(h, old));
+    var future = old;
+    future.generation += 1;
+    try expectError(error.StaleCheckpoint, s.transfer(h, future));
+    try expectError(error.NotOwner, s.checkpoint(@fromBackingInt(old.generation)));
     try equal(old, try s.checkpoint(h));
-    try equal(host.Result{ .output = 1, .status = .committed }, try s.submit(h, .{ .action = .{ .activate = 1 } }));
+    const fresh = try s.transfer(h, old);
+    try std.testing.expect(!failing.has_induced_failure);
+    try expectError(error.NotOwner, s.checkpoint(h));
+    try expectError(error.NotOwner, s.checkpoint(@fromBackingInt(future.generation)));
+    try equal(host.Result{ .output = 1, .status = .committed }, try s.submit(fresh, .{ .action = .{ .activate = 1 } }));
+}
+
+test "one KiB supports repeated handoffs and storage reuse never revives an old owner" {
+    const fixture = try Fixture.load();
+    defer fixture.plan.deinit();
+    const entry = try fixture.encoder.entry(0, 15);
+    var buffer: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const first = try host.start(fixed.allocator(), fixture.plan, entry);
+    const address = @intFromPtr(first.session);
+    const retired = blk: {
+        const s = first.session;
+        defer s.deinit();
+        const used = fixed.end_index;
+        var current = first.handle;
+        for (0..4096) |_| {
+            const old = current;
+            current = try s.transfer(old, try s.checkpoint(old));
+            try expectError(error.NotOwner, s.view(old));
+            try expectError(error.NotOwner, s.checkpoint(first.handle));
+        }
+        try equal(used, fixed.end_index);
+        break :blk current;
+    };
+    fixed.reset();
+    const next = try host.start(fixed.allocator(), fixture.plan, entry);
+    defer next.session.deinit();
+    try equal(address, @intFromPtr(next.session));
+    try expectError(error.NotOwner, next.session.view(first.handle));
+    try expectError(error.NotOwner, next.session.view(retired));
+    _ = try next.session.view(next.handle);
 }

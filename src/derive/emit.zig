@@ -93,3 +93,20 @@ pub fn lower(alloc: std.mem.Allocator, term: law.Term, promise: law.Promise, bud
     if (armed != terminal_base or terminal != count) return error.InvalidMachine;
     return q.minimizeWithin(alloc, .{ .states = states, .edges = edges, .action_count = actions }, budget);
 }
+
+pub fn scoped(alloc: std.mem.Allocator, source: law.Scope, budget: *q.Limits) !q.Result {
+    const states = std.enums.values(law.Scope.State);
+    const actions = std.enums.values(law.Scope.Action);
+    var rows: [states.len]d.State = undefined;
+    var edges: [states.len * actions.len]d.Edge = undefined;
+    if (rows.len > budget.max_states or edges.len > budget.max_edges) return error.Exhausted;
+    try budget.charge(rows.len + edges.len);
+    for (states, 0..) |state, i| {
+        rows[i] = .{ .sort = state.phase(), .view = 0 };
+        for (actions, 0..) |action, j| {
+            const step = source.advance(state, action);
+            edges[i * actions.len + j] = .{ .target = @backingInt(step.state), .output = step.output };
+        }
+    }
+    return q.minimizeWithin(alloc, .{ .states = &rows, .action_count = actions.len, .edges = &edges }, budget);
+}

@@ -58,6 +58,7 @@ pub fn build(b: *Build) void {
     consumer.addImport("praxis_data", data);
     runTests(b, audit_step, consumer);
     const all = b.step("test", "Run deterministic offline tests");
+    all.dependOn(&audit.step);
     const kernel = b.step("test-kernel", "Check finite completion");
     const boundary = b.step("test-boundary", "Check open terms and decoders");
     const lineage = b.step("test-lineage", "Check replay and state histories");
@@ -74,8 +75,10 @@ pub fn build(b: *Build) void {
     all.dependOn(strategy);
     all.dependOn(stream);
     const Suite = struct { *Build.Step, []const u8 };
-    for ([_]Suite{ .{ kernel, "finite" }, .{ kernel, "transposition" }, .{ boundary, "boundary" }, .{ boundary, "amendments" }, .{ strategy, "strategy" }, .{ stream, "stream" }, .{ protocol, "lineage" }, .{ lineage, "owner" }, .{ lineage, "wire" } }) |suite| {
-        const root = b.createModule(.{ .root_source_file = b.path(b.fmt("test/cases/{s}.zig", .{suite[1]})), .target = target, .optimize = optimize });
+    for ([_]Suite{ .{ kernel, "finite" }, .{ kernel, "transposition" }, .{ boundary, "boundary" }, .{ boundary, "amendments" }, .{ strategy, "strategy" }, .{ stream, "stream" }, .{ protocol, "lineage" }, .{ lineage, "scoped" }, .{ lineage, "owner" }, .{ lineage, "wire" } }) |suite| {
+        const path = b.fmt("test/cases/{s}.zig", .{suite[1]});
+        audit.addArg(path);
+        const root = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
         root.addImport("praxis", lib);
         root.addImport("oracle", oracle);
         root.addImport("conventional", conventional);

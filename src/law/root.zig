@@ -181,3 +181,54 @@ pub fn Generator(comptime alphabet: usize) type {
         }
     };
 }
+
+pub const Scope = struct {
+    handlers: [3]u2,
+    target: enum { scoped, outer },
+    show_receiver: bool,
+
+    pub const Action = enum(u16) { keep, replace, perform_zero, perform_one };
+    pub const State = enum(u2) {
+        paused,
+        kept,
+        replaced,
+        done,
+
+        pub fn phase(self: State) u16 {
+            return switch (self) {
+                .paused => 3,
+                .kept, .replaced => 4,
+                .done => 5,
+            };
+        }
+    };
+
+    pub const Step = struct { state: State, output: u32 };
+
+    pub fn advance(self: Scope, state: State, action: Action) Step {
+        const refused = Step{ .state = state, .output = 0 };
+        switch (action) {
+            .keep, .replace => {
+                if (state != .paused) return refused;
+                return .{ .state = if (action == .keep) .kept else .replaced, .output = 1 };
+            },
+            .perform_zero, .perform_one => {
+                if (state != .kept and state != .replaced) return refused;
+                const receiver: u32 = switch (self.target) {
+                    .scoped => @intFromBool(state == .replaced),
+                    .outer => 2,
+                };
+                const bit = apply(self.handlers[receiver], @intFromBool(action == .perform_one));
+                const tag = if (self.show_receiver) receiver * 2 else 0;
+                return .{ .state = .done, .output = 2 + tag + bit };
+            },
+        }
+    }
+
+    pub fn binding(self: Scope) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("Praxis/Scope/1");
+        hash.update(&.{ self.handlers[0], self.handlers[1], self.handlers[2], @intFromBool(self.target == .outer), @intFromBool(self.show_receiver) });
+        return hash.finalResult();
+    }
+};

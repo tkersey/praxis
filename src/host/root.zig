@@ -46,10 +46,7 @@ pub const Checkpoint = struct {
     bytes: [run.cut_size]u8,
 };
 
-pub const Handle = opaque {};
-const Token = struct {
-    previous: ?*Token,
-};
+pub const Handle = enum(u128) { _ };
 
 var generations: u64 = 0;
 
@@ -65,17 +62,17 @@ const State = struct {
     alloc: Allocator,
     plan: *const check.CheckedPlan,
     current: Checkpoint,
-    token: *Token,
     preconditions: [2]?u64 = .{ null, null },
     mutex: std.atomic.Mutex = .unlocked,
 
-    fn handle(self: *const State) *const Handle {
-        return @ptrCast(self.token);
+    fn handle(self: *const State) Handle {
+        const subject: u128 = @intFromPtr(self);
+        return @fromBackingInt((subject << 64) | self.current.generation);
     }
 };
 
 pub const Session = opaque {
-    fn acquire(self: *Session, handle: *const Handle) !*State {
+    fn acquire(self: *Session, handle: Handle) !*State {
         const state: *State = @ptrCast(@alignCast(self));
         if (!state.mutex.tryLock()) return error.Busy;
         errdefer state.mutex.unlock();
@@ -83,32 +80,27 @@ pub const Session = opaque {
         return state;
     }
 
-    pub fn view(self: *Session, handle: *const Handle) !d.State {
+    pub fn view(self: *Session, handle: Handle) !d.State {
         const state = try self.acquire(handle);
         defer state.mutex.unlock();
         return run.view(state.plan, try run.restore(state.plan, &state.current.bytes));
     }
 
-    pub fn checkpoint(self: *Session, handle: *const Handle) !Checkpoint {
+    pub fn checkpoint(self: *Session, handle: Handle) !Checkpoint {
         const state = try self.acquire(handle);
         defer state.mutex.unlock();
         return state.current;
     }
 
-    pub fn transfer(self: *Session, handle: *const Handle, saved: Checkpoint) !*const Handle {
+    pub fn transfer(self: *Session, handle: Handle, saved: Checkpoint) !Handle {
         const state = try self.acquire(handle);
         defer state.mutex.unlock();
         if (!std.meta.eql(saved, state.current)) return error.StaleCheckpoint;
-        const token = try state.alloc.create(Token);
-        errdefer state.alloc.destroy(token);
-        const generation = try issue();
-        token.* = .{ .previous = state.token };
-        state.token = token;
-        state.current.generation = generation;
+        state.current.generation = try issue();
         return state.handle();
     }
 
-    pub fn submit(self: *Session, handle: *const Handle, request: Request) !Result {
+    pub fn submit(self: *Session, handle: Handle, request: Request) !Result {
         const state = try self.acquire(handle);
         defer state.mutex.unlock();
         const plan = state.plan;
@@ -149,18 +141,13 @@ pub const Session = opaque {
 
     pub fn deinit(self: *Session) void {
         const state: *State = @ptrCast(@alignCast(self));
-        var cursor: ?*Token = state.token;
-        while (cursor) |token| {
-            cursor = token.previous;
-            state.alloc.destroy(token);
-        }
         state.alloc.destroy(state);
     }
 };
 
 pub const Started = struct {
     session: *Session,
-    handle: *const Handle,
+    handle: Handle,
 };
 
 pub fn start(alloc: Allocator, plan: *const check.CheckedPlan, entry: run.Entry) !Started {
@@ -168,14 +155,10 @@ pub fn start(alloc: Allocator, plan: *const check.CheckedPlan, entry: run.Entry)
     if ((try run.view(plan, cut)).sort != 0) return error.NotEntry;
     const state = try alloc.create(State);
     errdefer alloc.destroy(state);
-    const token = try alloc.create(Token);
-    errdefer alloc.destroy(token);
-    token.* = .{ .previous = null };
     state.* = .{
         .alloc = alloc,
         .plan = plan,
         .current = .{ .generation = try issue(), .revision = 0, .bytes = undefined },
-        .token = token,
     };
     _ = try run.freeze(plan, cut, &state.current.bytes);
     return .{ .session = @ptrCast(state), .handle = state.handle() };

@@ -95,3 +95,4 @@ pub const Residual = struct {
     }
 };
 pub const Generator = law.Generator;
+pub const Scope = law.Scope;

@@ -13,6 +13,26 @@ pub const check = @import("check");
 pub const run = @import("run");
 pub const host = @import("host");
 pub const compiler = struct {
+    pub const ScopedImage = struct {
+        bytes: []const u8,
+        entry: run.Entry,
+    };
+
+    pub fn compileScope(alloc: @import("std").mem.Allocator, source: language.Scope, limits: data.DerivationLimits, out: []u8) !ScopedImage {
+        var budget = limits;
+        var result = try derive.emit.scoped(alloc, source, &budget);
+        defer result.deinit();
+        const machine = result.machine;
+        try budget.charge(1 + 2 * (machine.states.len + machine.edges.len));
+        const binding = source.binding();
+        const id = try check.identity(machine, binding);
+        try budget.charge(0);
+        return .{
+            .bytes = try check.encodeInto(machine, binding, out),
+            .entry = .{ .identity = id, .class = result.classes[@backingInt(language.Scope.State.paused)] },
+        };
+    }
+
     pub const Encoder = struct {
         identity: check.Identity,
         classes: [64]u32,

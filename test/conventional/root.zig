@@ -74,6 +74,57 @@ pub const History = struct {
     }
 };
 
+pub const Scoped = struct {
+    handlers: [3]u2,
+    outer: bool,
+    show_receiver: bool,
+    state: union(enum) { suspended, ready: u2, done } = .suspended,
+
+    pub fn phase(self: *const Scoped) u16 {
+        return switch (self.state) {
+            .suspended => 3,
+            .ready => 4,
+            .done => 5,
+        };
+    }
+
+    pub fn step(self: *Scoped, action: u16) u32 {
+        switch (self.state) {
+            .suspended => {
+                if (action > 1) return 0;
+                self.state = .{ .ready = if (self.outer) 2 else @intCast(action) };
+                return 1;
+            },
+            .ready => |receiver| {
+                const mask: u2 = switch (action) {
+                    2 => 2,
+                    3 => 1,
+                    else => return 0,
+                };
+                const value: u32 = @intFromBool(self.handlers[receiver] & mask != 0);
+                const visible: u32 = if (self.show_receiver) receiver else 0;
+                self.state = .done;
+                return 2 + value + 2 * visible;
+            },
+            .done => return 0,
+        }
+    }
+};
+
+test "P1.5 C keeps the selected receiver through refusal and consumes it once" {
+    const equal = std.testing.expectEqual;
+    var run = Scoped{ .handlers = .{ 1, 0, 3 }, .outer = false, .show_receiver = true };
+    try equal(3, run.phase());
+    try equal(0, run.step(2));
+    try equal(1, run.step(0));
+    const ready = run;
+    try equal(0, run.step(1));
+    try equal(ready, run);
+    try equal(3, run.step(3));
+    try equal(5, run.phase());
+    try equal(0, run.step(3));
+}
+
 test "P1.5 C manual checker and dispatch on the §3.7 trace" {
     const equal = std.testing.expectEqual;
     var history = History{ .x = 1, .allowed = 7 };

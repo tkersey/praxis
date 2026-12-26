@@ -330,3 +330,33 @@ test "proposal races preserve the prospective argument and recompute eligibility
     try equal(256, same);
     try equal(128, newly_eligible);
 }
+
+pub fn scoped(handlers: [3]u2, outer: bool, show_receiver: bool, history: []const u16) struct { phase: u16, output: u32 } {
+    for (history, 0..) |choice, i| {
+        if (choice > 1) continue;
+        for (history[i + 1 ..], i + 1..) |perform, j| {
+            if (perform != 2 and perform != 3) continue;
+            if (j + 1 < history.len) return .{ .phase = 5, .output = 0 };
+            const receiver = if (outer) 2 else choice;
+            const value = vectors[handlers[receiver]][perform - 2];
+            const base = if (show_receiver) 2 + 2 * receiver else 2;
+            return .{ .phase = 5, .output = base + value };
+        }
+        return .{ .phase = 4, .output = @intFromBool(i + 1 == history.len) };
+    }
+    return .{ .phase = 3, .output = 0 };
+}
+
+test "scoped histories use the first choice and the first subsequent perform" {
+    const handlers = [3]u2{ 1, 2, 0 };
+    const history = [_]u16{ 3, 1, 0, 2, 3 };
+    const phases = [_]u16{ 3, 4, 4, 5, 5 };
+    const outputs = [_]u32{ 0, 1, 0, 5, 0 };
+    for (phases, outputs, 1..) |phase, output, n| {
+        const observed = scoped(handlers, false, true, history[0..n]);
+        try equal(phase, observed.phase);
+        try equal(output, observed.output);
+    }
+    try equal(6, scoped(handlers, true, true, history[0..4]).output);
+    try equal(3, scoped(handlers, false, false, history[0..4]).output);
+}

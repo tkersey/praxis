@@ -55,11 +55,21 @@ The Boolean term has two fixed lexical slots and a reply. Repeated uses of a slo
 - `test-lineage` compares the emitted runtime, a literal oracle and a separately written whole-history control. It changes the observation promise, exercises all 10,752 baseline edges and runs 512 proposal races against the local owner. A matching table size alone cannot identify a plan.
 - `test-stream` checks a generator with two calls, one to the consumer through a symbol map and one to the previous closure. Call order is part of the source. The late consumer may change interpretation once. Finite profiles yield 21, 43, 87, 175 and 351 classes. When optimization runs out of work, `Stream.lower` can continue with the original pending calls. The table and window attempts share a budget of transition coordinates. Unbounded switching delay and visible work retain the sequence. Session checkpoints suspend a single process-local owner.
 
+## A scoped call after suspension
+
+`language.Scope` describes one suspended operation. Its three bit functions belong to the saved installation, its replacement and an outer installation, in that order. The body calls either the scoped binding or the explicit outer binding. `compiler.compileScope` returns a runtime image in the supplied buffer and a matching entry. Admit it with `check.admit` and pass the entry to `run.enter`.
+
+The first action keeps or replaces the scoped installation. The next action performs the call on zero or one. `Scope.Action` gives the action codes. A refusal returns 0 without changing the cut. Acceptance returns 1, then the operation returns `2 + bit` plus twice the receiver index when the contract exposes the receiver. The operation can run once per history. These are inert cuts.
+
+For two identical inner functions, observing only the answer permits three states. Observing the recipient forces four. Explicit outer calls still need only three. The [scope test](test/cases/scoped.zig) exercises all 256 source and observation combinations against independent histories and the handwritten control.
+
 ## Resource limits and reuse
 
 `compiler.compile` uses one logical work budget for source binding, port derivation, emission, refinement and the final simulation. It charges instruction visits, finite table coordinates, states, transitions and refinement work. The checker evaluates the 32 input triples directly and reuses those scalar answers across permission masks. Cancellation and exhaustion discard the candidate. The original term can still run. These counts describe logical operations, independent of elapsed time.
 
 Emission writes directly into open, armed and terminal row ranges in discovery order. The refinement frontier needs three u32 arrays over the reachable states. Separate limits cover states, edges, proof storage and separator pairs. `Plans.checked` counts the covered prefix of probe subsets, including supersets ruled out by a smaller sufficient choice. `Plans.visited` counts the subsets the loop actually visited.
+
+`Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
 
 Start a finite stream with `Table.initial()`. Each `push` returns a summary that carries its table’s identity through the next push or answer. Independently deriving the same table preserves that identity. A different switch limit, call order or handler family requires a new summary. Do not relabel an old class when changing interpretation.
 
@@ -69,4 +79,4 @@ Start a finite stream with `Table.initial()`. Each `push` returns a summary that
 
 To start one computation, pass the result of `Product.entry(x, allowed)` to `run.enter` or `host.start`. For repeated selections, `Product.encoder()` checks the simulation once and copies the entry map and plan identity. Call `encoder.entry(x, allowed)` even after destroying the compiler product. A fresh admission of the same runtime accepts those entries. A different plan rejects them before starting a session. Entries are trusted producer data, just like the expected identity.
 
-Keep inputs stable during each call. Keep admitted plans alive while sessions borrow them. `host.start` starts a fresh local subject with a verified entry. Only the current handle can submit or transfer it. Transfer checks the current checkpoint and invalidates prior handles. Close sessions after all callers stop. Process restart in the demo recovers an inert computation. Durable ownership, general higher-order control, interpreter replacement and the integrated application remain outside this first implementation.
+Keep inputs stable during each call. Keep admitted plans alive while sessions borrow them. `host.start` starts a fresh local subject with a verified entry. Only the current handle can submit or transfer it. Pass the handle by value. Transfer checks the current checkpoint, advances the generation and invalidates prior handles without allocating. Handles assume cooperative in-process callers and must never be reconstructed from integers. Close sessions after all callers stop. Process restart in the demo recovers an inert computation. Durable ownership, general higher-order control, interpreter replacement and the integrated application remain outside this first implementation.

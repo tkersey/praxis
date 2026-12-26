@@ -234,6 +234,35 @@ fn bit(i: usize) u64 {
     return @as(u64, 1) << @intCast(i);
 }
 
+pub const Policy = struct {
+    active: u64,
+    steps: []const Step,
+
+    pub fn requiredSteps(active: u64) Error!usize {
+        if (active == 0) return error.InvalidObservation;
+        const count = @popCount(active);
+        if (count >= @bitSizeOf(usize)) return error.DomainOverflow;
+        return @as(usize, 1) << @intCast(count);
+    }
+
+    fn index(active: u64, worlds: u64) usize {
+        if (active & (active +% 1) == 0) return @intCast(worlds);
+        var slot: usize = 0;
+        var rest = worlds;
+        while (rest != 0) : (rest &= rest - 1) {
+            const lower = bit(@ctz(rest)) - 1;
+            slot |= @as(usize, 1) << @intCast(@popCount(active & lower));
+        }
+        return slot;
+    }
+
+    pub fn lookup(self: Policy, worlds: u64) Error!Step {
+        if (worlds == 0 or worlds & ~self.active != 0) return error.InvalidObservation;
+        if (self.steps.len < try requiredSteps(self.active)) return error.InsufficientSpace;
+        return self.steps[index(self.active, worlds)];
+    }
+};
+
 pub const Observation = struct {
     allowed: []const u64,
     goal: Goal,
@@ -268,11 +297,39 @@ pub const Observation = struct {
         return .{ .conflict = conflict };
     }
 
-    fn validate(self: Observation, worlds: u64, probes: []const Probe, steps: []Step) Error!usize {
+    const Layout = enum { by_mask, compact };
+    const Table = struct {
+        active: u64,
+        steps: []Step,
+        layout: Layout,
+
+        fn entry(self: Table, worlds: u64) *Step {
+            const slot: usize = switch (self.layout) {
+                .by_mask => @intCast(worlds),
+                .compact => Policy.index(self.active, worlds),
+            };
+            return &self.steps[slot];
+        }
+    };
+
+    fn prepare(
+        self: Observation,
+        worlds: u64,
+        probes: []const Probe,
+        steps: []Step,
+        layout: Layout,
+    ) Error!Table {
         const all = try self.mask();
         if (worlds == 0 or worlds & ~all != 0) return error.InvalidObservation;
-        if (probes.len >= 64 or worlds >= std.math.maxInt(usize)) return error.DomainOverflow;
-        if (steps.len <= worlds) return error.InsufficientSpace;
+        if (probes.len >= 64) return error.DomainOverflow;
+        const len: usize = switch (layout) {
+            .by_mask => if (worlds >= std.math.maxInt(usize))
+                return error.DomainOverflow
+            else
+                @intCast(worlds + 1),
+            .compact => try Policy.requiredSteps(worlds),
+        };
+        if (steps.len < len) return error.InsufficientSpace;
         for (probes) |probe| {
             var seen: u64 = 0;
             for (probe.outcomes) |outcome| {
@@ -281,14 +338,15 @@ pub const Observation = struct {
             }
             if (seen & ~all != 0 or seen & worlds != worlds) return error.InvalidProbe;
         }
-        return @intCast(worlds + 1);
+        return .{ .active = worlds, .steps = steps[0..len], .layout = layout };
     }
 
-    fn solve(self: Observation, probes: []const Probe, selected: u64, table: []Step) Step {
-        table[0] = .impossible;
-        for (table[1..], 1..) |*entry, worlds| {
-            entry.* = .impossible;
-            if (worlds & ~(table.len - 1) != 0) continue;
+    fn solve(self: Observation, probes: []const Probe, selected: u64, table: Table) Step {
+        @memset(table.steps, .impossible);
+        var worlds: u64 = 0;
+        while (worlds != table.active) {
+            worlds = (worlds -% table.active) & table.active;
+            const entry = table.entry(worlds);
             const actions = self.menu(worlds);
             if (actions != 0) {
                 entry.* = .{ .menu = actions };
@@ -298,23 +356,30 @@ pub const Observation = struct {
                 if (selected & bit(index) == 0) continue;
                 var worst: u64 = 0;
                 for (probe.outcomes) |answer| {
-                    const child: usize = @intCast(answer & worlds);
+                    const child = answer & worlds;
                     if (child == 0) continue;
                     if (child == worlds) continue :candidate;
-                    worst = @max(worst, table[child].cost() orelse continue :candidate);
+                    worst = @max(worst, table.entry(child).cost() orelse continue :candidate);
                 }
                 const price = worst + probe.price;
                 if (entry.cost()) |best| if (best <= price) continue;
                 entry.* = .{ .probe = .{ .index = @intCast(index), .cost = price } };
             }
         }
-        return table[table.len - 1];
+        return table.steps[table.steps.len - 1];
     }
 
     pub fn derive(self: Observation, worlds: u64, probes: []const Probe, selected: u64, steps: []Step) Error!Step {
-        const len = try self.validate(worlds, probes, steps);
+        const table = try self.prepare(worlds, probes, steps, .by_mask);
         if (selected >= bit(probes.len)) return error.InvalidProbe;
-        return self.solve(probes, selected, steps[0..len]);
+        return self.solve(probes, selected, table);
+    }
+
+    pub fn policy(self: Observation, worlds: u64, probes: []const Probe, selected: u64, scratch: []Step) Error!Policy {
+        const table = try self.prepare(worlds, probes, scratch, .compact);
+        if (selected >= bit(probes.len)) return error.InvalidProbe;
+        _ = self.solve(probes, selected, table);
+        return .{ .active = worlds, .steps = table.steps };
     }
 
     pub fn plans(
@@ -326,7 +391,7 @@ pub const Observation = struct {
         scratch: []Step,
         output: []Alternative,
     ) Error!Plans {
-        const len = try self.validate(worlds, probes, scratch);
+        const table = try self.prepare(worlds, probes, scratch, .compact);
         const total = bit(probes.len);
         const limit = @min(total, max_sets);
         var count: usize = 0;
@@ -340,7 +405,7 @@ pub const Observation = struct {
                     continue :next;
                 }
             }
-            const first = self.solve(probes, selected, scratch[0..len]);
+            const first = self.solve(probes, selected, table);
             const cost = first.cost() orelse continue;
             if (cost > ceiling) continue;
             if (count == output.len) break;

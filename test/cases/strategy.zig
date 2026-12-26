@@ -373,6 +373,90 @@ test "§7.3 E3 retain all minimal permissions by price including adverse and inc
     try expectError(error.InsufficientSpace, problem.derive(7, &probes, 1, steps[0..7]));
 }
 
+test "§7.3 two active worlds always take four scratch entries" {
+    var allowed: [64]u64 = @splat(0);
+    allowed[0] = 1;
+    const problem = s.Observation{ .allowed = &allowed, .goal = .one };
+    var steps: [4]s.Step = undefined;
+    var output: [1]s.Alternative = undefined;
+    for ([_]usize{ 1, 63 }) |other| {
+        allowed[other] = bit(63);
+        const active = 1 | bit(other);
+        const probes = [_]s.Probe{.{ .outcomes = &.{ 5, bit(other), 4 }, .price = 7 }};
+        const plans = try problem.plans(active, &probes, 7, 2, &steps, &output);
+        try equal(.exact, plans.status());
+        try equal(1, plans.alternatives.len);
+        try equal(s.Alternative{ .probes = 1, .cost = 7 }, plans.alternatives[0]);
+        const short = steps[0..3];
+        try expectError(error.InsufficientSpace, problem.plans(active, &probes, 7, 2, short, &output));
+        const cheap = try problem.plans(active, &probes, 6, 2, &steps, &output);
+        try equal(.exact, cheap.status());
+        try equal(0, cheap.alternatives.len);
+        const limited = try problem.plans(active, &probes, 7, 1, &steps, &output);
+        try equal(.partial, limited.status());
+        try equal(1, limited.checked);
+        try equal(0, limited.alternatives.len);
+    }
+    try expectError(error.DomainOverflow, problem.plans(~@as(u64, 0), &.{}, 0, 1, &steps, &output));
+    try expectError(error.InsufficientSpace, problem.derive(9, &.{}, 0, &steps));
+}
+
+test "§7.3 every renaming preserves the cheapest two singleton questions and their follow-ups" {
+    const names = [_]u64{ bit(2), bit(27), bit(63) };
+    const active = names[0] | names[1] | names[2];
+    const pairs = [_]s.Alternative{
+        .{ .probes = 6, .cost = 3 },
+        .{ .probes = 3, .cost = 6 },
+        .{ .probes = 5, .cost = 7 },
+    };
+    var steps: [8]s.Step = undefined;
+    var output: [3]s.Alternative = undefined;
+    try equal(steps.len, try s.Policy.requiredSteps(active));
+    try expectError(error.InvalidObservation, s.Policy.requiredSteps(0));
+    const invalid = s.Policy{ .active = active, .steps = steps[0..7] };
+    try expectError(error.InsufficientSpace, invalid.lookup(bit(63)));
+    for (names) |a| for (names) |b| {
+        if (a == b) continue;
+        const ids = [_]u64{ a, b, active ^ a ^ b };
+        var allowed: [64]u64 = @splat(0);
+        const problem = s.Observation{ .allowed = &allowed, .goal = .full_menu };
+        var outcomes: [3][2]u64 = undefined;
+        var probes: [3]s.Probe = undefined;
+        for (ids, [_]u32{ 5, 1, 2 }, 0..) |id, price, i| {
+            allowed[@ctz(id)] = bit(i);
+            outcomes[i] = .{ id, ~id };
+            probes[i] = .{ .outcomes = &outcomes[i], .price = price };
+        }
+        const plans = try problem.plans(active, &probes, 7, 8, &steps, &output);
+        try equal(.exact, plans.status());
+        try std.testing.expectEqualSlices(s.Alternative, &pairs, plans.alternatives);
+        for (0..8) |selected| {
+            const policy = try problem.policy(active, &probes, selected, &steps);
+            try expectError(error.InvalidObservation, policy.lookup(0));
+            try expectError(error.InvalidObservation, policy.lookup(active | 1));
+            const first = try policy.lookup(active);
+            for (pairs) |pair| {
+                if (selected & pair.probes != pair.probes) continue;
+                try equal(@ctz(pair.probes), first.probe.index);
+                try equal(pair.cost, first.probe.cost);
+                break;
+            } else try equal(.impossible, first);
+            for (ids, 0..) |id, i| {
+                try equal(bit(i), (try policy.lookup(id)).menu);
+                const next = try policy.lookup(active ^ id);
+                for ([_]usize{ 1, 2, 0 }) |j| {
+                    if (i == j or selected & bit(j) == 0) continue;
+                    try equal(j, next.probe.index);
+                    try equal(probes[j].price, next.probe.cost);
+                    break;
+                } else try equal(.impossible, next);
+            }
+        }
+        try expectError(error.InvalidProbe, problem.policy(active, &probes, 8, &steps));
+        try expectError(error.InsufficientSpace, problem.policy(active, &probes, 7, steps[0..7]));
+    };
+}
+
 test "§7.3 dominated probe sets do not require a scan of their numeric interval" {
     var problem = s.Observation{ .allowed = &.{ 3, 5 }, .goal = .one };
     const probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 2 }, .price = 1 });
