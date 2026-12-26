@@ -501,6 +501,17 @@ pub const Observation = struct {
             }
         };
 
+        fn largestUnresolved(self: *Planner, worlds: u64, probe: Probe) u64 {
+            var largest: u64 = 0;
+            for (probe.outcomes) |answer| {
+                const child = answer & worlds;
+                if (@popCount(child) < @popCount(largest)) continue;
+                if (@popCount(child) == @popCount(largest) and child >= largest) continue;
+                if (self.entry(child).paths.choices != 0) largest = child;
+            }
+            return largest;
+        }
+
         fn resolvesWithFirstChoice(self: *Planner, sibling: u64, child: u64) bool {
             var choices = self.entry(sibling).paths.choices & ~visited_child;
             if (choices == 0 or choices & ~self.entry(child).paths.choices != 0) return false;
@@ -518,17 +529,16 @@ pub const Observation = struct {
             arrival: u64,
             requirements: *Bounds,
         }) void {
+            const largest = if (action == .branch) self.largestUnresolved(worlds, probe) else 0;
             scan: for (probe.outcomes) |answer| {
                 const child = answer & worlds;
                 if (child == 0 or self.problem.menu(child) != 0) continue;
                 const state = self.entry(child);
                 if (state.first_word & visited_child != 0) continue;
                 defer state.first_word |= visited_child;
-                var largest = child;
                 for (probe.outcomes) |alternative| {
                     const other = alternative & worlds;
                     if (other != child and child & other == child) continue :scan;
-                    if (action == .branch and @popCount(other) > @popCount(largest)) largest = other;
                 }
                 switch (action) {
                     .branch => |branch| {

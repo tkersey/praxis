@@ -1443,3 +1443,27 @@ test "§7.3 only a complete answer can discharge another branch" {
         }
     }
 }
+
+test "§7.3 permuting a resolved answer cannot displace an unresolved sibling" {
+    const problem = s.Observation{ .allowed = &.{ 1, 2, 4, 8, 16, 33, 65, 129 }, .goal = .one };
+    var probes = [_]s.Probe{
+        undefined,
+        .{ .price = 2, .outcomes = &.{ 23, 56, 192 } },
+        .{ .price = 3, .outcomes = &.{ 18, 45, 208 } },
+        .{ .price = 3, .outcomes = &.{ 17, 46, 192 } },
+        .{ .price = 2, .outcomes = &.{ 25, 38, 192 } },
+        .{ .price = 4, .outcomes = &.{ 30, 33, 192 } },
+        .{ .price = 1, .outcomes = &.{ 31, 32, 208 } },
+    };
+    var steps: [256]s.Step = undefined;
+    var output: [2]s.Alternative = undefined;
+    var baseline: ?u64 = null;
+    for ([_][3]u64{ .{ 15, 48, 225 }, .{ 15, 225, 48 }, .{ 48, 15, 225 }, .{ 48, 225, 15 }, .{ 225, 15, 48 }, .{ 225, 48, 15 } }) |answers| {
+        probes[0] = .{ .price = 0, .outcomes = &answers };
+        const plans = try problem.plans(255, &probes, 5, 128, &steps, &output);
+        try equal(128, plans.checked);
+        try std.testing.expectEqualSlices(s.Alternative, &.{ .{ .probes = 23, .cost = 5 }, .{ .probes = 29, .cost = 5 } }, plans.alternatives);
+        if (baseline) |calls| try equal(calls, plans.visited);
+        baseline = plans.visited;
+    }
+}
