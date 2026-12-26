@@ -573,7 +573,7 @@ test "§7.3 overlapping pairs exclude expensive probes and preserve the numeric 
     };
 }
 
-test "§7.3 a single unresolved branch and two paid steps bound disjoint pair search" {
+test "§7.3 disjoint pair search preserves solutions across redundant and mixed outcomes" {
     const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .goal = .full_menu };
     var probes: [62]s.Probe = undefined;
     var outcomes: [probes.len][6]u64 = undefined;
@@ -587,12 +587,30 @@ test "§7.3 a single unresolved branch and two paid steps bound disjoint pair se
                 remaining &= remaining - 1;
             }
             outcomes[count][4] = 511 ^ singles;
-            outcomes[count][5] = outcomes[count][4];
             probes[count] = .{ .outcomes = outcomes[count][0..5], .price = 1 };
             count += 1;
         }
         if (count == probes.len) break;
     }
+    var pairs: [36]u64 = undefined;
+    var nested: [30]u64 = undefined;
+    @memcpy(nested[0..5], probes[0].outcomes);
+    const unresolved = nested[4];
+    var pair_count: usize = 0;
+    var next: usize = 5;
+    for (1..511) |mask| {
+        if (@popCount(mask) == 2) {
+            pairs[pair_count] = mask;
+            pair_count += 1;
+        }
+        if (@popCount(mask) > 1 and mask & unresolved == mask and mask != unresolved) {
+            nested[next] = mask;
+            next += 1;
+        }
+    }
+    try equal(pairs.len, pair_count);
+    try equal(nested.len, next);
+    const expensive = s.Probe{ .outcomes = &pairs, .price = 2 };
     var steps: [512]s.Step = undefined;
     var output: [probes.len / 2]s.Alternative = undefined;
     for ([_]usize{ 16, probes.len }) |n| {
@@ -604,11 +622,45 @@ test "§7.3 a single unresolved branch and two paid steps bound disjoint pair se
         }
         try expect(plans.visited <= n * n);
         var repeated = probes;
-        for (repeated[0..n], 0..) |*probe, i| probe.outcomes = &outcomes[i];
+        for (repeated[0..n], outcomes[0..n]) |*probe, *row| {
+            row[5] = row[4];
+            probe.outcomes = row;
+        }
         var other: [output.len]s.Alternative = undefined;
         const duplicate = try problem.plans(511, repeated[0..n], 2, bit(n), &steps, &other);
         try std.testing.expectEqualDeep(plans, duplicate);
+        for (outcomes[0..n], 0..) |*row, i| row[5] = row[0] | outcomes[i ^ 1][i % 2];
+        const mixed = try problem.plans(511, repeated[0..n], 2, bit(n), &steps, &other);
+        try equal(bit(n), mixed.checked);
+        try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, mixed.alternatives);
+        try expect(mixed.visited <= n * n);
+        var extended: [probes.len + 1]s.Probe = undefined;
+        @memcpy(extended[0..n], probes[0..n]);
+        extended[n] = expensive;
+        const priced = try problem.plans(511, extended[0 .. n + 1], 2, bit(n + 1), &steps, &other);
+        try equal(bit(n + 1), priced.checked);
+        try expect(priced.visited <= (n + 1) * (n + 1));
+        try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, priced.alternatives);
+        extended[0].outcomes = &nested;
+        for (0..2) |_| {
+            const redundant = try problem.plans(511, extended[0..n], 2, bit(n), &steps, &other);
+            try equal(bit(n), redundant.checked);
+            try expect(redundant.visited <= n * n);
+            try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, redundant.alternatives);
+            std.mem.swap(u64, &nested[4], &nested[nested.len - 1]);
+        }
     }
+    var singleton: [8][2]u64 = undefined;
+    var adaptive: [9]s.Probe = undefined;
+    for (&singleton, 0..) |*answers, i| {
+        answers.* = .{ bit(i), 511 ^ bit(i) };
+        adaptive[i] = .{ .outcomes = answers, .price = 1 };
+    }
+    adaptive[8] = expensive;
+    const possible = try problem.plans(511, &adaptive, 3, bit(adaptive.len), &steps, &output);
+    try equal(.exact, possible.status());
+    try equal(1, possible.alternatives.len);
+    try equal(s.Alternative{ .probes = 511, .cost = 3 }, possible.alternatives[0]);
 }
 
 test "§7.3 every prefix, output limit and price agrees with the direct three-world alternatives" {

@@ -73,7 +73,9 @@ Emission writes directly into open, armed and terminal row ranges in discovery o
 
 `Observation.plans` keeps the smallest numeric masks of all minimal affordable probe sets within `max_sets`, then sorts them by cost and mask. `Plans.checked` counts the covered prefix, stopping before the first omitted minimum. `Plans.visited` counts solver calls.
 
-The planner considers subsets before supersets. It splits a group of candidates whenever the group contains a known minimum, so that choice alone cannot keep the search going. Adding probes cannot increase the best achievable cost, so an unaffordable set rules out every subset. Each probe on a path must remove a possible world and cannot be repeated on that path. The cheapest distinct probes that fit the budget bound the depth. The number of distinct outcomes still needing a decision bounds the branching at each step. The planner uses both bounds because different branches can require different probes. The search can still take exponential time.
+The planner finds minima in numeric order. It rules out smaller subsets before accepting a set. If even the largest set in a group cannot meet the budget, the whole group fails. Otherwise the planner computes the cheapest way to finish from each group of worlds and the least already spent to reach it. This rules out probes that no affordable policy can use.
+
+For each choice of first probe, all possible answers must be handled. The planner combines their required probes by taking the union. It drops choices that would include a minimum already found, then takes the intersection across the remaining choices. Those probes are mandatory for every new solution in the group. Different answers can still use different probes. The search can still take exponential time.
 
 `Observation.plans` and `Observation.policy` need one scratch entry per subset of active worlds. Two active worlds need four entries even if their IDs are 0 and 63. Use `policy.lookup(mask)` with the original world IDs while its scratch space remains live and unchanged. `Observation.derive` retains its direct mask-indexed output for callers supplying space through the largest mask.
 
