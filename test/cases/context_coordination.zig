@@ -7,6 +7,10 @@ fn node(i: usize) s.NodeId {
     return @fromBackingInt(@intCast(i));
 }
 
+const equal_bits = [_]s.NodeId{ node(0), node(1) };
+const different_bits = [_]s.NodeId{ node(1), node(0) };
+const worlds = [_]s.NodeId{ node(2), node(3), node(4), node(5) };
+
 fn uniform(chooser: oracle.Chooser, disclosed: bool) !bool {
     const actor: s.Actor = @fromBackingInt(@intCast(@backingInt(chooser)));
     const count: usize = if (disclosed) 4 else 2;
@@ -25,10 +29,10 @@ fn uniform(chooser: oracle.Chooser, disclosed: bool) !bool {
         const view = if (disclosed) 2 * own + other else own;
         nodes[2 + world] = .{ .choose = .{
             .move = @fromBackingInt(@intCast(view)),
-            .children = if (f == d) &.{ node(0), node(1) } else &.{ node(1), node(0) },
+            .children = if (f == d) &equal_bits else &different_bits,
         } };
     }
-    nodes[6] = .{ .all = &.{ node(2), node(3), node(4), node(5) } };
+    nodes[6] = .{ .all = &worlds };
     const game = s.Game{ .moves = moves[0..count], .nodes = &nodes };
     var bindings: [4]s.Binding = undefined;
     var evidence: [7]s.Evidence = undefined;
