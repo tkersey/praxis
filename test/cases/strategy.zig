@@ -1525,3 +1525,31 @@ test "§7.3 permuting a resolved answer cannot displace an unresolved sibling" {
         baseline = plans.visited;
     }
 }
+
+test "§7.3 repeated projections preserve both continuations of a free split" {
+    const allowed = [_]u64{ 1, 2, 4, 8 } ++ @as([8]u64, @splat(1));
+    const problem = s.Observation{ .allowed = &allowed, .goal = .full_menu };
+    var split: [257]u64 = undefined;
+    var right: [258]u64 = undefined;
+    split[0] = 3;
+    right[0..2].* = .{ 4, 8 };
+    for (0..256) |i| {
+        split[i + 1] = 12 | (i << 4);
+        right[i + 2] = 3 | (i << 4);
+    }
+    var steps: [16]s.Step = undefined;
+    var output: [1]s.Alternative = undefined;
+    for ([_]usize{ 1, 17, 256 }) |n| {
+        var probes = [_]s.Probe{
+            .{ .price = 0, .outcomes = split[0 .. n + 1] },
+            .{ .price = 1, .outcomes = &.{ 1, 2, 12 } },
+            .{ .price = 1, .outcomes = right[0 .. n + 2] },
+        };
+        for (0..probes.len) |_| {
+            const plans = try problem.plans(15, &probes, 1, 8, &steps, &output);
+            try equal(8, plans.checked);
+            try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 7, .cost = 1 }}, plans.alternatives);
+            std.mem.rotate(s.Probe, &probes, 1);
+        }
+    }
+}

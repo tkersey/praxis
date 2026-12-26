@@ -560,13 +560,22 @@ pub const Observation = struct {
             return true;
         }
 
-        fn covered(self: *Planner, worlds: u64, probe: Probe, child: u64, budget: u64) bool {
-            for (probe.outcomes) |answer| {
+        fn covered(self: *Planner, worlds: u64, probe: Probe, child: u64, budget: u64, tested: u64) bool {
+            var scanned: usize = 0;
+            defer {
+                for (probe.outcomes[0..scanned]) |answer| {
+                    const other = worlds & answer;
+                    if (other != 0) self.entry(other).paths.possible &= ~tested;
+                }
+            }
+            for (probe.outcomes, 1..) |answer, end| {
                 const other = worlds & answer;
                 if (other == 0 or other == child) continue;
-                if (self.entry(other).paths.possible & maximal_child == 0) continue;
-                if (!self.covers(other, child, budget)) continue;
-                if (other < child or !self.covers(child, other, budget)) return true;
+                const sibling = self.entry(other);
+                if (sibling.paths.possible & (maximal_child | tested) != maximal_child) continue;
+                if (self.covers(other, child, budget) and (other < child or !self.covers(child, other, budget))) return true;
+                sibling.paths.possible |= tested;
+                scanned = end;
             }
             return false;
         }
@@ -576,6 +585,7 @@ pub const Observation = struct {
             arrival: u64,
             requirements: *Bounds,
         }) void {
+            const tested = if (action == .branch) action.branch.possible else 0;
             var count: usize = 0;
             for (probe.outcomes) |answer| {
                 const child = answer & worlds;
@@ -603,7 +613,7 @@ pub const Observation = struct {
                 if (state.first_word & visited_child == 0) continue;
                 state.first_word &= ~visited_child;
                 if (action == .branch and state.paths.possible & maximal_child != 0) {
-                    if (count > 1 and self.covered(worlds, probe, child, action.branch.budget)) continue;
+                    if (count > 1 and self.covered(worlds, probe, child, action.branch.budget, tested)) continue;
                     action.branch.combine(state.paths.possible & ~maximal_child);
                 }
             }
