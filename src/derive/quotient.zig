@@ -9,8 +9,24 @@ pub const Limits = d.DerivationLimits;
 
 pub const Round = struct {
     count: u32,
-    classes: []const u32,
+    classes: []const u32 align(@alignOf(u32)),
 };
+
+const Staged = [8]Round;
+
+fn releaseMaps(alloc: Allocator, rounds: []const Round) void {
+    var it = std.mem.reverseIterator(rounds);
+    while (it.next()) |round| alloc.free(round.classes);
+}
+
+fn releaseProof(alloc: Allocator, rounds: []const Round, capacity: usize) void {
+    var staging: Staged = undefined;
+    const prefix = staging[0..@min(rounds.len, staging.len)];
+    @memcpy(prefix, rounds[0..prefix.len]);
+    releaseMaps(alloc, rounds[prefix.len..]);
+    alloc.free(rounds.ptr[0..capacity]);
+    releaseMaps(alloc, prefix);
+}
 
 pub const Result = struct {
     allocator: Allocator,
@@ -21,10 +37,9 @@ pub const Result = struct {
 
     pub fn deinit(self: *Result) void {
         const alloc = self.allocator;
-        alloc.free(self.machine.states);
         alloc.free(self.machine.edges);
-        for (self.rounds) |round| alloc.free(round.classes);
-        alloc.free(self.rounds.ptr[0..self.round_capacity]);
+        alloc.free(self.machine.states);
+        releaseProof(alloc, self.rounds, self.round_capacity);
         self.* = undefined;
     }
 };
@@ -88,7 +103,11 @@ const Signatures = struct {
         return true;
     }
 
-    fn intern(self: Signatures, buckets: []u32, next: []u32, classes: []u32, work: *Limits) Error!u32 {
+    fn intern(self: Signatures, alloc: Allocator, classes: []u32, work: *Limits) Error!u32 {
+        const scratch = try alloc.alloc(u32, 2 * classes.len);
+        defer alloc.free(scratch);
+        const buckets = scratch[0..classes.len];
+        const next = scratch[classes.len..];
         const cost: u64 = if (self.previous == null) 1 else 1 + @as(u64, self.raw.action_count);
         try work.charge(buckets.len);
         @memset(buckets, none);
@@ -126,34 +145,39 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
     const round_bytes = @sizeOf(Round) + n * @sizeOf(u32);
     const max_rounds = @min(n, work.max_proof_bytes / round_bytes);
     if (max_rounds == 0) return error.Exhausted;
-    const scratch = try alloc.alloc(u32, 3 * n);
-    defer alloc.free(scratch);
-    const classes = scratch[2 * n ..];
-    const replacement_bytes = max_rounds * @sizeOf(Round);
-    const last_growable = (work.max_proof_bytes - replacement_bytes) / round_bytes;
-    var rounds: std.ArrayList(Round) = .empty;
-    errdefer rounds.deinit(alloc);
-    errdefer for (rounds.items) |round| alloc.free(round.classes);
+    var staging: Staged = undefined;
+    var rounds: []Round = &staging;
+    var len: usize = 0;
+    errdefer if (rounds.ptr == &staging)
+        releaseMaps(alloc, rounds[0..len])
+    else
+        releaseProof(alloc, rounds[0..len], rounds.len);
 
     var signatures = Signatures{ .raw = raw, .previous = null };
     while (true) {
-        const count = try signatures.intern(scratch[0..n], scratch[n .. 2 * n], classes, work);
+        if (len == staging.len) {
+            const capacity = @min(max_rounds, len + (n - staging[len - 1].count));
+            rounds = try alloc.alloc(Round, capacity);
+            @memcpy(rounds[0..len], &staging);
+        }
+        const classes = try alloc.alloc(u32, n);
+        errdefer alloc.free(classes);
+        const count = try signatures.intern(alloc, classes, work);
         if (signatures.previous) |old| {
             try work.charge(n);
-            if (std.mem.eql(u32, old, classes)) break;
+            if (std.mem.eql(u32, old, classes)) {
+                alloc.free(classes);
+                break;
+            }
         }
-        if (rounds.items.len == max_rounds) return error.Exhausted;
-        if (rounds.items.len == rounds.capacity) {
-            const next = @min(max_rounds, 2 * rounds.capacity + 1);
-            try rounds.ensureTotalCapacityPrecise(alloc, if (next > last_growable) max_rounds else next);
-        }
+        if (len == max_rounds) return error.Exhausted;
         try work.charge(n);
-        const saved = try alloc.dupe(u32, classes);
-        rounds.appendAssumeCapacity(.{ .count = count, .classes = saved });
-        signatures.previous = saved;
+        rounds[len] = .{ .count = count, .classes = classes };
+        len += 1;
+        signatures.previous = classes;
     }
-
-    const final = rounds.items[rounds.items.len - 1];
+    if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
+    const final = rounds[len - 1];
     const edge_count = @as(usize, final.count) * raw.action_count;
     try work.charge(2 * @as(u64, n) + raw.edges.len);
     try work.charge(2 * @as(u64, edge_count) + raw.edges.len);
@@ -162,12 +186,12 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
     const edges = try alloc.alloc(d.Edge, edge_count);
     errdefer alloc.free(edges);
     var seen: usize = 0;
-    for (classes, 0..) |q, i| {
+    for (final.classes, 0..) |q, i| {
         if (q != seen) continue;
         states[q] = raw.states[i];
         const base = seen * raw.action_count;
         for (row(raw, i), 0..) |edge, a| {
-            edges[base + a] = .{ .output = edge.output, .target = classes[edge.target] };
+            edges[base + a] = .{ .output = edge.output, .target = final.classes[edge.target] };
         }
         seen += 1;
     }
@@ -178,8 +202,8 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
         .allocator = alloc,
         .machine = machine,
         .classes = final.classes,
-        .rounds = rounds.items,
-        .round_capacity = rounds.capacity,
+        .rounds = rounds[0..len],
+        .round_capacity = rounds.len,
     };
 }
 

@@ -173,10 +173,15 @@ const Storage = struct {
     state_count: u32,
     action_count: u16,
 
+    fn aligned(allocation: []u8) []align(@alignOf(Storage)) u8 {
+        const offset = std.mem.alignPointerOffset(allocation.ptr, @alignOf(Storage)).?;
+        return @alignCast(allocation[offset..]);
+    }
+
     fn rows(self: *const Storage) struct { states: []d.State, edges: []d.Edge } {
-        const bytes = std.mem.alignInSlice(self.allocation, @alignOf(Storage)).?;
+        const bytes = aligned(self.allocation);
         const states: [*]d.State = @ptrCast(bytes[@sizeOf(Storage)..].ptr);
-        const edges: [*]d.Edge = @ptrCast(states + self.state_count);
+        const edges: [*]d.Edge = if (self.action_count == 0) &.{} else @ptrCast(states + self.state_count);
         return .{
             .states = states[0..self.state_count],
             .edges = edges[0 .. self.state_count * self.action_count],
@@ -223,7 +228,7 @@ pub fn admit(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Li
     if (!actual.eql(expected)) return error.WrongPlan;
 
     const allocation = try alloc.alloc(u8, layout.storage_size);
-    const owner: *Storage = @ptrCast(std.mem.alignInSlice(allocation, @alignOf(Storage)).?.ptr);
+    const owner: *Storage = @ptrCast(Storage.aligned(allocation).ptr);
     owner.* = .{
         .allocator = alloc,
         .id = actual,

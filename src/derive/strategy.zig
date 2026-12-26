@@ -102,7 +102,9 @@ pub const Game = struct {
         var local: [256]u64 = undefined;
         if (moves.len <= local.len or scratch.len < moves.len) return distinct(moves, &local);
         const bindings = scratch[0..moves.len];
-        const bytes = std.mem.alignInSlice(std.mem.sliceAsBytes(bindings), @alignOf(u64)).?;
+        const raw = std.mem.sliceAsBytes(bindings);
+        const offset = std.mem.alignPointerOffset(raw.ptr, @alignOf(u64)).?;
+        const bytes: []align(@alignOf(u64)) u8 = @alignCast(raw[offset..]);
         defer @memset(bindings, .{ .action = 0 });
         return distinct(moves, std.mem.bytesAsSlice(u64, bytes[0 .. bytes.len / 8 * 8]));
     }

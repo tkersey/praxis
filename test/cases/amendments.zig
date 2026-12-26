@@ -357,6 +357,55 @@ test "returning a partially filled proof table fits the budget without remap" {
     for (3..34) |n| try proofPeak(n, 2);
 }
 
+test "refinement can retry after any work cutoff and release a completed proof" {
+    const labels: [12]d.State = @splat(.{ .sort = 0, .view = 0 });
+    var moves: [labels.len]d.Edge = undefined;
+    var storage: [2048]u8 align(8) = undefined;
+    for (1..labels.len + 1) |n| {
+        for (moves[0..n], 0..) |*edge, i| {
+            edge.* = .{ .output = @intFromBool(i == n - 1), .target = @intCast(@min(i + 1, n - 1)) };
+        }
+        const raw = d.Machine{ .action_count = 1, .states = labels[0..n], .edges = moves[0..n] };
+        const proof_bytes = n * (@sizeOf(q.Round) + n * @sizeOf(u32));
+        var region = std.heap.FixedBufferAllocator.init(if (n == 2) storage[0..120] else &storage);
+        var work: u64 = 0;
+        while (true) : (work += 1) {
+            var result = q.minimize(region.allocator(), raw, .{
+                .max_work = work,
+                .max_proof_bytes = proof_bytes,
+                .max_frontier_bytes = n * 3 * @sizeOf(u32),
+            }) catch |err| switch (err) {
+                error.Exhausted => {
+                    try equal(0, region.end_index);
+                    continue;
+                },
+                else => return err,
+            };
+            try equal(n, result.rounds.len);
+            try q.verify(raw, result.machine, result.classes);
+            result.deinit();
+            try equal(0, region.end_index);
+            var again = try q.minimize(region.allocator(), raw, .{});
+            again.deinit();
+            try equal(0, region.end_index);
+            break;
+        }
+        for (0..storage.len) |bytes| {
+            var limited = std.heap.FixedBufferAllocator.init(storage[0..bytes]);
+            var result = q.minimize(limited.allocator(), raw, .{}) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    try equal(0, limited.end_index);
+                    continue;
+                },
+                else => return err,
+            };
+            result.deinit();
+            try equal(0, limited.end_index);
+            break;
+        } else return error.OutOfMemory;
+    }
+}
+
 fn allocationCheck(allocator: std.mem.Allocator) !void {
     var result = try amendments.compile(allocator, 3, .edit, .{});
     defer result.deinit();
