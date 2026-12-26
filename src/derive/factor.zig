@@ -153,17 +153,26 @@ pub fn Restricted(comptime capacity: u32) type {
         unknown,
         exhausted,
 
-        const Row = struct { input: u64, output: u64 };
+        const Row = struct {
+            input: u64,
+            output: u64,
+
+            fn before(_: void, a: Row, b: Row) bool {
+                return a.input < b.input;
+            }
+
+            fn compare(input: u64, row: Row) std.math.Order {
+                return std.math.order(input, row.input);
+            }
+        };
         pub const Table = struct {
             entries: [capacity]Row = undefined,
             count: u32 = 0,
 
             pub fn decode(self: *const Table, observed: u64) Error!u64 {
-                for (self.entries[0..self.count]) |entry| {
-                    if (entry.input == observed) return entry.output;
-                    if (entry.input > observed) break;
-                }
-                return error.UnreachableInput;
+                const i = std.sort.binarySearch(Row, self.entries[0..self.count], observed, Row.compare) orelse
+                    return error.UnreachableInput;
+                return self.entries[i].output;
             }
         };
 
@@ -179,32 +188,36 @@ pub fn Restricted(comptime capacity: u32) type {
             };
             if (histories.len == 0) return error.EmptyDomain;
             if (capacity == 0) return .exhausted;
-            var representatives: [capacity]u64 = undefined;
+            var children: [capacity][2]u32 = undefined;
+            var root: u32 = capacity;
             var table: Table = .{};
-            for (histories) |history| {
+            scan: for (histories) |history| {
                 const input = try answers(history, source);
-                const output = try answers(history, target);
-                var i: u32 = 0;
-                while (i < table.count and table.entries[i].input < input) i += 1;
-                if (i < table.count and table.entries[i].input == input) {
-                    const difference = table.entries[i].output ^ output;
-                    if (difference != 0) return .{ .impossible = .{
-                        .left = representatives[i],
-                        .right = history,
-                        .question = @intCast(@ctz(difference)),
-                    } };
-                    continue;
+                var link = &root;
+                var bits = input;
+                while (link.* != capacity) : (bits >>= 1) {
+                    const entry = table.entries[link.*];
+                    if (entry.input == input) {
+                        const first = entry.output;
+                        const difference = try answers(first, target) ^ try answers(history, target);
+                        if (difference == 0) continue :scan;
+                        return .{ .impossible = .{
+                            .left = first,
+                            .right = history,
+                            .question = @intCast(@ctz(difference)),
+                        } };
+                    }
+                    link = &children[link.*][@as(u1, @truncate(bits))];
                 }
                 if (table.count == capacity) return .exhausted;
-                var j = table.count;
-                while (j > i) : (j -= 1) {
-                    table.entries[j] = table.entries[j - 1];
-                    representatives[j] = representatives[j - 1];
-                }
-                table.entries[i] = .{ .input = input, .output = output };
-                representatives[i] = history;
+                link.* = table.count;
+                children[table.count] = @splat(capacity);
+                table.entries[table.count] = .{ .input = input, .output = history };
                 table.count += 1;
             }
+            const entries = table.entries[0..table.count];
+            for (entries) |*entry| entry.output = try answers(entry.output, target);
+            std.mem.sortUnstable(Row, entries, {}, Row.before);
             return .{ .exact = table };
         }
     };

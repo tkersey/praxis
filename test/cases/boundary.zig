@@ -449,3 +449,32 @@ test "all 64 atoms and questions are usable and compiled routes own their demand
     try expectError(error.TooManyQuestions, factor.Menus(1).compile(.{0}, &too_many));
     try expectError(error.EmptyDomain, factor.Menus(0).compile(.{}, &.{}));
 }
+
+test "A2 restricted tables retain the first witness and respect inventory order at capacity" {
+    const R = factor.Restricted(4);
+    const source = [_]u64{ 1, 2 };
+    const target = [_]u64{ 4, 8 };
+    const inputs = [_]u64{ 3, 1, 2, 0, 19, 15 };
+    const conflict = (try R.derive(&source, &target, .{ .complete = &inputs })).impossible;
+    try equal(3, conflict.left);
+    try equal(15, conflict.right);
+    try equal(0, conflict.question);
+    const table = (try R.derive(&source, &target, .{ .complete = inputs[0..5] })).exact;
+    for (0..4) |i| {
+        try equal(i, table.entries[i].input);
+        try equal(0, try table.decode(i));
+    }
+    const overflow = try factor.Restricted(3).derive(&source, &target, .{ .complete = &inputs });
+    try expect(overflow == .exhausted);
+}
+
+test "A2 restricted inputs sharing 63 low bits stay distinct" {
+    var singletons: [64]u64 = undefined;
+    for (&singletons, 0..) |*q, i| q.* = bit(i);
+    var uses: [65]u64 = undefined;
+    for (0..64) |i| uses[i] = bit(i);
+    uses[64] = 0;
+    const table = (try factor.Restricted(65).derive(&singletons, &.{bit(63)}, .{ .complete = &uses })).exact;
+    for (uses) |history| try equal(history >> 63, try table.decode(history));
+    try expectError(error.UnreachableInput, table.decode(3));
+}

@@ -512,3 +512,54 @@ test "two wide evidence rows keep each label attached to its use" {
     }
     try fails(error.DuplicateUse, T.abstract(.{ uses[0], uses[0] }, whole));
 }
+
+test "restoring wide evidence checks the bijection without expanding the assignment" {
+    const T = e.Transport(16, 65536);
+    const Storage = struct {
+        var snapshot: T.Snapshot = undefined;
+        var restored: T = undefined;
+    };
+    var uses: [16]e.Use = undefined;
+    for (&Storage.snapshot, 0..) |*entry, i| {
+        entry.use = use(0, @intCast(i));
+        @memset(&entry.outputs, @intCast(i % 2));
+        uses[15 - i] = entry.use;
+    }
+    Storage.restored = try T.restore(uses, Storage.snapshot);
+    for (&Storage.restored.rows, 0..) |*row, i| {
+        try deep(uses[15 - i], row.use);
+        try equal(i % 2, row.outputs[65535]);
+    }
+}
+
+test "restore and evaluation check duplicate keys before changed support on a repeated use" {
+    const T = e.Transport(2, 0);
+    const a = use(0, 5);
+    const b = use(0, 9);
+    const local = try T.abstract(.{ a, b }, .{});
+    var stale = a;
+    stale.support += 1;
+    const saved = try local.freeze();
+    try fails(error.DuplicateUse, T.restore(.{ a, stale }, saved));
+    try fails(error.DuplicateUse, local.evaluate(.{ a, stale }));
+    try fails(error.IncompatibleUse, T.restore(.{ stale, a }, saved));
+    try fails(error.IncompatibleUse, local.evaluate(.{ stale, a }));
+}
+
+test "substitutions preserve noncontiguous targets, empty fibers and duplicate detection" {
+    const low = use(0, 0);
+    const high = use(std.math.maxInt(u32), 7);
+    const original = try e.Transport(2, 1).abstract(.{ high, low }, .{ 1, 0 });
+    const map = [_]e.Substitution{
+        .{ .target = 10, .source = high.candidate },
+        .{ .target = 1, .source = 3 },
+        .{ .target = 4, .source = low.candidate },
+        .{ .target = 1, .source = 6 },
+    };
+    const pulled = try original.pullback(2, map[0..3]);
+    try deep([2]u1{ 0, 1 }, try pulled.evaluate(.{ use(4, 0), use(10, 7) }));
+    try fails(error.AmbiguousSubstitution, original.pullback(2, &map));
+    const empty = try original.restrict(0, .{});
+    try fails(error.AmbiguousSubstitution, empty.pullback(0, &map));
+    try fails(error.MissingUse, empty.restrict(1, .{low}));
+}

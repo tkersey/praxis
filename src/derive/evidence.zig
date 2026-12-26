@@ -23,8 +23,12 @@ pub const Use = struct {
     }
 
     fn before(a: Use, b: Use) bool {
-        if (a.candidate != b.candidate) return a.candidate < b.candidate;
-        return a.occurrence < b.occurrence;
+        return a.beforeKey(b.candidate, b.occurrence);
+    }
+
+    fn beforeKey(self: Use, candidate: u32, occurrence: u32) bool {
+        if (self.candidate != candidate) return self.candidate < candidate;
+        return self.occurrence < occurrence;
     }
 };
 
@@ -50,9 +54,9 @@ pub fn Transport(comptime n: usize, comptime middle: usize) type {
 
         rows: [n]Local,
 
-        fn validate(self: Self) Error!void {
+        fn validate(self: *const Self) Error!void {
             var previous: ?Use = null;
-            for (self.rows) |row| {
+            for (&self.rows) |*row| {
                 if (previous) |last| {
                     if (last.sameKey(row.use)) return error.DuplicateUse;
                     if (!last.before(row.use)) return error.NoncanonicalOrder;
@@ -61,53 +65,70 @@ pub fn Transport(comptime n: usize, comptime middle: usize) type {
             }
         }
 
-        fn canonical(rows: [n]Local) Error!Self {
-            var local: Self = .{ .rows = rows };
-            std.mem.sortUnstable(Local, &local.rows, {}, Local.lessThan);
-            try local.validate();
-            return local;
+        fn canonical(self: *Self) Error!void {
+            std.mem.sortUnstable(Local, &self.rows, {}, Local.lessThan);
+            try self.validate();
         }
 
-        fn find(self: Self, use: Use) Error!Local {
-            for (self.rows) |row| {
-                if (!use.sameKey(row.use)) continue;
-                if (!std.meta.eql(row.use, use)) return error.IncompatibleUse;
-                return row;
+        fn lowerBound(self: *const Self, candidate: u32, occurrence: u32) usize {
+            if (n == 0) return 0;
+            var lo: usize = 0;
+            var hi: usize = n;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (self.rows[mid].use.beforeKey(candidate, occurrence)) lo = mid + 1 else hi = mid;
             }
-            return error.MissingUse;
+            return lo;
+        }
+
+        fn find(self: *const Self, use: Use, seen: ?*[n]bool) Error!*const Local {
+            const i = self.lowerBound(use.candidate, use.occurrence);
+            if (n == 0 or i == n or !self.rows[i].use.sameKey(use)) return error.MissingUse;
+            if (seen) |marked| {
+                if (marked[i]) return error.DuplicateUse;
+                marked[i] = true;
+            }
+            if (!std.meta.eql(self.rows[i].use, use)) return error.IncompatibleUse;
+            return &self.rows[i];
+        }
+
+        fn match(self: *const Self, uses: *const [n]Use, output: ?*Whole) Error!void {
+            try self.validate();
+            var seen: [n]bool = @splat(false);
+            for (uses, 0..) |use, i| {
+                const row = try self.find(use, &seen);
+                if (n * middle > 0) {
+                    if (output) |whole| {
+                        for (&row.outputs, 0..) |label, j| whole[j * n + i] = label;
+                    }
+                }
+            }
         }
 
         pub fn abstract(uses: [n]Use, whole: Whole) Error!Self {
-            var rows: [n]Local = undefined;
-            for (&rows, uses, 0..) |*row, use, i| {
+            var local: Self = undefined;
+            for (&local.rows, uses, 0..) |*row, use, i| {
                 row.use = use;
                 if (n * middle > 0) {
                     for (&row.outputs, 0..) |*label, j| label.* = whole[j * n + i];
                 }
             }
-            return canonical(rows);
+            try local.canonical();
+            return local;
         }
 
         pub fn evaluate(self: Self, uses: [n]Use) Error!Whole {
-            try self.validate();
             var whole: Whole = undefined;
-            for (uses, 0..) |use, i| {
-                for (uses[0..i]) |earlier| {
-                    if (use.sameKey(earlier)) return error.DuplicateUse;
-                }
-                const row = try self.find(use);
-                if (n * middle > 0) {
-                    for (row.outputs, 0..) |label, j| whole[j * n + i] = label;
-                }
-            }
+            try self.match(&uses, &whole);
             return whole;
         }
 
         pub fn restrict(self: Self, comptime k: usize, uses: [k]Use) Error!Transport(k, middle) {
             try self.validate();
-            var rows: [k]Local = undefined;
-            for (&rows, uses) |*row, use| row.* = try self.find(use);
-            return Transport(k, middle).canonical(rows);
+            var result: Transport(k, middle) = undefined;
+            for (&result.rows, uses) |*row, use| row.* = (try self.find(use, null)).*;
+            try result.canonical();
+            return result;
         }
 
         pub fn glue(
@@ -118,27 +139,28 @@ pub fn Transport(comptime n: usize, comptime middle: usize) type {
         ) Error!Transport(total, middle) {
             try self.validate();
             try other.validate();
-            var rows: [total]Local = undefined;
+            var result: Transport(total, middle) = undefined;
             var used: usize = 0;
-            for (self.rows) |row| {
+            for (&self.rows) |*row| {
                 if (total == 0 or used == total) return error.InvalidFiberSize;
-                rows[used] = row;
+                result.rows[used] = row.*;
                 used += 1;
             }
-            for (other.rows) |row| {
-                if (self.find(row.use)) |shared| {
-                    if (!std.meta.eql(shared.outputs, row.outputs)) return error.Disagreement;
+            for (&other.rows) |*row| {
+                if (self.find(row.use, null)) |shared| {
+                    if (!std.mem.eql(u1, &shared.outputs, &row.outputs)) return error.Disagreement;
                 } else |err| switch (err) {
                     error.MissingUse => {
                         if (total == 0 or used == total) return error.InvalidFiberSize;
-                        rows[used] = row;
+                        result.rows[used] = row.*;
                         used += 1;
                     },
                     else => return err,
                 }
             }
             if (used != total) return error.InvalidFiberSize;
-            return Transport(total, middle).canonical(rows);
+            try result.canonical();
+            return result;
         }
 
         pub fn pullback(
@@ -147,44 +169,52 @@ pub fn Transport(comptime n: usize, comptime middle: usize) type {
             map: []const Substitution,
         ) Error!Transport(k, middle) {
             try self.validate();
-            var rows: [k]Local = undefined;
+            var result: Transport(k, middle) = undefined;
             var used: usize = 0;
+            var lowest: u32 = std.math.maxInt(u32);
+            var highest: u32 = 0;
             for (map, 0..) |choice, i| {
-                for (map[0..i]) |earlier| {
-                    if (earlier.target == choice.target) return error.AmbiguousSubstitution;
+                if (choice.target >= lowest and choice.target <= highest) {
+                    for (map[0..i]) |earlier| {
+                        if (earlier.target == choice.target) return error.AmbiguousSubstitution;
+                    }
                 }
-                for (self.rows) |row| {
-                    if (row.use.candidate != choice.source) continue;
+                lowest = @min(lowest, choice.target);
+                highest = @max(highest, choice.target);
+                const start = self.lowerBound(choice.source, 0);
+                for (self.rows[start..]) |*row| {
+                    if (row.use.candidate != choice.source) break;
                     if (k == 0 or used == k) return error.InvalidFiberSize;
-                    rows[used] = row;
-                    rows[used].use.candidate = choice.target;
+                    result.rows[used] = row.*;
+                    result.rows[used].use.candidate = choice.target;
                     used += 1;
                 }
             }
             if (used != k) return error.InvalidFiberSize;
-            return Transport(k, middle).canonical(rows);
+            try result.canonical();
+            return result;
         }
 
         pub fn freeze(self: Self) Error!Snapshot {
             try self.validate();
             var snapshot: Snapshot = undefined;
-            for (self.rows, &snapshot) |row, *entry| {
+            for (&self.rows, &snapshot) |*row, *entry| {
                 entry.use = row.use;
-                for (row.outputs, &entry.outputs) |label, *out| out.* = label;
+                for (&row.outputs, &entry.outputs) |label, *out| out.* = label;
             }
             return snapshot;
         }
 
         pub fn restore(uses: [n]Use, snapshot: Snapshot) Error!Self {
             var local: Self = undefined;
-            for (snapshot, &local.rows) |entry, *row| {
+            for (&snapshot, &local.rows) |*entry, *row| {
                 row.use = entry.use;
-                for (entry.outputs, &row.outputs) |label, *out| {
+                for (&entry.outputs, &row.outputs) |label, *out| {
                     if (label > 1) return error.InvalidLabel;
                     out.* = @intCast(label);
                 }
             }
-            _ = try local.evaluate(uses);
+            try local.match(&uses, null);
             return local;
         }
     };
