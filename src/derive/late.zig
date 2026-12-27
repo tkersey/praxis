@@ -17,8 +17,8 @@ const Block = struct {
     tuples: []u8 = &.{},
 };
 
-const Product = struct {
-    alloc: Allocator,
+pub const Product = struct {
+    scratch: *Workspace,
     limits: *d.DerivationLimits,
     available: usize,
     max_open: usize,
@@ -27,25 +27,63 @@ const Product = struct {
     blocks: [32]Block = @splat(.{}),
     len: u32 = 0,
 
-    fn deinit(self: *Product) void {
+    /// Discovery keeps whole blocks (1, 2, 4, ...) while emitting the
+    /// graph. Only live rows and a terminal need space in the graph.
+    fn openCapacity(remaining: usize, width: usize, output_stride: usize, ceiling: usize) usize {
+        const stride = @sizeOf(Row) + width;
+        var slots: usize = 1;
+        var best: usize = 0;
+        // A block slot costs at least sizeof(Row), so doubling the
+        // number that fits cannot overflow usize.
+        while (slots <= remaining / stride) : (slots = 2 * slots + 1) {
+            const rows = (remaining - slots * stride) / output_stride;
+            const open = rows -| 1;
+            best = @max(best, @min(slots, open));
+            if (best >= ceiling or open <= slots) break;
+        }
+        return @min(best, ceiling);
+    }
+
+    pub fn init(scratch: *Workspace, limits: *d.DerivationLimits, available: usize, width: usize, actions: usize, minimum_open: usize) !Product {
+        const capacity = @min(none, limits.max_states, limits.max_edges / actions);
+        if (capacity <= minimum_open or width > available / (4 * @sizeOf(u32))) return error.Exhausted;
+        const buckets = width * 4;
+        const remaining = available - buckets * @sizeOf(u32);
+        const stride = @sizeOf(d.State) + actions * @sizeOf(d.Edge);
+        const max_open = openCapacity(remaining, width, stride, capacity - 1);
+        if (max_open < minimum_open) return error.Exhausted;
+        try limits.charge(buckets);
+        const heads = try scratch.temporary(u32, buckets);
+        @memset(heads, none);
+        return .{
+            .scratch = scratch,
+            .limits = limits,
+            .available = remaining,
+            .max_open = max_open,
+            .width = width,
+            .heads = heads,
+        };
+    }
+
+    pub fn deinit(self: *Product) void {
         var it = std.mem.reverseIterator(&self.blocks);
         while (it.next()) |block| {
-            self.alloc.free(block.tuples);
-            self.alloc.free(block.rows);
+            self.scratch.release(block.tuples);
+            self.scratch.release(block.rows);
         }
-        self.alloc.free(self.heads);
+        self.scratch.release(self.heads);
     }
 
     const Entry = struct { row: *Row, tuple: []u8 };
 
-    fn at(self: *Product, i: u32) Entry {
+    pub fn at(self: *Product, i: u32) Entry {
         const k = std.math.log2_int(u32, i + 1);
         const offset = i + 1 - (@as(u32, 1) << k);
         const block = self.blocks[k];
         return .{ .row = &block.rows[offset], .tuple = block.tuples[offset * self.width ..][0..self.width] };
     }
 
-    fn intern(self: *Product, tuple: []const u8) !u32 {
+    pub fn intern(self: *Product, tuple: []const u8) !u32 {
         try self.limits.charge(self.width);
         const bucket = std.hash.Wyhash.hash(0, tuple) % self.heads.len;
         const head = &self.heads[@intCast(bucket)];
@@ -65,8 +103,8 @@ const Product = struct {
             if (count > self.available / stride) return error.Exhausted;
             self.available -= count * stride;
             const block = &self.blocks[std.math.log2_int(u32, id + 1)];
-            block.rows = try self.alloc.alloc(Row, count);
-            block.tuples = try self.alloc.alloc(u8, count * self.width);
+            block.rows = try self.scratch.temporary(Row, count);
+            block.tuples = try self.scratch.temporary(u8, count * self.width);
         }
         const entry = self.at(id);
         @memcpy(entry.tuple, tuple);
@@ -105,23 +143,10 @@ const Product = struct {
 fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, frontier: *usize) !d.Machine {
     const width = source.tables.len;
     const actions = width + 2;
-    const capacity = @min(none, limits.max_states, limits.max_edges / actions);
-    if (capacity < 2) return error.Exhausted;
-    const buckets = width * 4;
-    if (buckets > limits.max_frontier_bytes / @sizeOf(u32)) return error.Exhausted;
-    try limits.charge(buckets);
-    const alloc = workspace.allocator();
+    var scratch = Workspace{ .parent = workspace.allocator() };
     defer if (workspace.fixed) |*fixed| fixed.reset();
-    var product = Product{
-        .alloc = alloc,
-        .limits = limits,
-        .available = limits.max_frontier_bytes - buckets * @sizeOf(u32),
-        .max_open = capacity - 1,
-        .width = width,
-        .heads = try alloc.alloc(u32, buckets),
-    };
+    var product = try Product.init(&scratch, limits, limits.max_frontier_bytes, width, actions, 1);
     defer product.deinit();
-    @memset(product.heads, none);
     try product.explore(source);
 
     const count: usize = product.len + 1;
@@ -148,18 +173,15 @@ fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, 
     return .{ .states = states, .edges = edges, .action_count = @intCast(actions) };
 }
 
-pub fn lower(alloc: Allocator, source: Source, limits: *d.DerivationLimits, peak: *usize) !quotient.Result {
+pub fn lower(alloc: Allocator, source: Source, limits: *d.DerivationLimits, peak: *usize, comptime join: bool) !quotient.Result {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
     var result = blk: {
         const raw = try discover(&workspace, source, limits, peak);
         defer workspace.release(raw.states);
         defer workspace.release(raw.edges);
-        const frontier = limits.max_frontier_bytes;
-        defer limits.max_frontier_bytes = frontier;
-        limits.max_frontier_bytes -= std.mem.sliceAsBytes(raw.states).len + std.mem.sliceAsBytes(raw.edges).len;
-        const reduced = try quotient.minimizeWithin(workspace.allocator(), raw, limits);
-        peak.* = @max(peak.*, frontier - limits.max_frontier_bytes + reduced.frontier_bytes);
+        const reduced = try quotient.minimizeFor(workspace.allocator(), raw, limits, if (join) .intermediate else .staged_input);
+        peak.* = @max(peak.*, reduced.frontier_bytes);
         break :blk reduced;
     };
     workspace.finish(&result);

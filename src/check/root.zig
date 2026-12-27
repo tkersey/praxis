@@ -211,6 +211,15 @@ pub const CheckedPlan = opaque {
 };
 
 pub fn admit(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Limits) !*const CheckedPlan {
+    return admitWithin(alloc, bytes, expected, limits, std.math.maxInt(usize)) catch |err| switch (err) {
+        error.Exhausted => unreachable,
+        else => |e| return e,
+    };
+}
+
+/// A consumer can bound the number of rows it has resources to use.
+/// Keep that budget separate from format limits and identity failures.
+pub fn admitWithin(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Limits, state_budget: usize) !*const CheckedPlan {
     if (bytes.len > limits.max_bytes) return error.LimitExceeded;
     const digest = try envelope(.runtime, bytes);
     if (bytes.len < state_offset) return error.Malformed;
@@ -226,6 +235,7 @@ pub fn admit(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Li
     }
     const actual = Identity{ .binding = bytes[binding_offset..payload_offset].*, .digest = digest };
     if (!actual.eql(expected)) return error.WrongPlan;
+    if (layout.states > state_budget) return error.Exhausted;
 
     const allocation = try alloc.alloc(u8, layout.storage_size);
     const owner: *Storage = @ptrCast(Storage.aligned(allocation).ptr);

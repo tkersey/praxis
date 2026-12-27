@@ -31,42 +31,86 @@ pub const compiler = struct {
             frontier_bytes: usize = 0,
         };
 
-        pub const LateImage = struct {
-            allocator: Allocator,
-            bytes: []const u8,
-            expected: check.Identity,
-            report: LateReport = .{},
+        pub const LateImage = Image(check.Identity);
+        pub const JoinImage = Image(run.context.JoinIdentity);
+        const Limits = data.DerivationLimits;
+        const action_proof = @import("simulation").action;
 
-            pub fn deinit(self: *LateImage) void {
-                self.allocator.free(self.bytes);
-                self.* = undefined;
-            }
-        };
+        fn Image(comptime Identity: type) type {
+            return struct {
+                allocator: Allocator,
+                bytes: []const u8,
+                expected: Identity,
+                report: LateReport = .{},
 
-        pub fn compileLate(alloc: Allocator, source: law.context.Late, limits: *data.DerivationLimits) !LateImage {
+                pub fn deinit(self: *@This()) void {
+                    self.allocator.free(self.bytes);
+                    self.* = undefined;
+                }
+            };
+        }
+
+        pub fn compileLate(alloc: Allocator, source: law.context.Late, limits: *Limits) !LateImage {
+            return issueLate(false, alloc, source, limits);
+        }
+
+        pub fn compileLateJoin(alloc: Allocator, source: law.context.Late, limits: *Limits) !JoinImage {
+            return issueLate(true, alloc, source, limits);
+        }
+
+        fn machineBytes(m: data.Machine) u64 {
+            return @as(u64, std.mem.sliceAsBytes(m.states).len) + std.mem.sliceAsBytes(m.edges).len;
+        }
+
+        fn verifyAndRefine(comptime join: bool, alloc: Allocator, source: law.context.Late, result: *const quotient.Result, limits: *Limits, peak: *usize) !?derive.action.Result {
+            const online = result.machine;
+            const frontier = limits.max_frontier_bytes;
+            defer limits.max_frontier_bytes = frontier;
+            const held = if (join) machineBytes(online) else 0;
+            if (held > frontier) return error.Exhausted;
+            limits.max_frontier_bytes -= @intCast(held);
+            const verification = try verify(alloc, source, online, result.classes, limits);
+            peak.* = @max(peak.*, frontier - limits.max_frontier_bytes + verification);
+            if (!join) return null;
+            const compatible = try action_proof.compatible(alloc, online, limits);
+            peak.* = @max(peak.*, @as(usize, @intCast(held)) + (online.states.len - 1) * 2 * @sizeOf(u32));
+            if (compatible) return null;
+            var actions = try derive.action.build(alloc, online, limits);
+            errdefer actions.deinit();
+            peak.* = @max(peak.*, frontier - limits.max_frontier_bytes + actions.frontier_bytes);
+            const graph = machineBytes(actions.machine);
+            if (graph > limits.max_frontier_bytes) return error.Exhausted;
+            limits.max_frontier_bytes -= @intCast(graph);
+            try action_proof.verify(alloc, online, actions.machine, limits);
+            peak.* = @max(peak.*, @as(usize, @intCast(held + graph + action_proof.frontierBytes(actions.machine))));
+            return actions;
+        }
+
+        fn issueLate(comptime join: bool, alloc: Allocator, source: law.context.Late, limits: *Limits) !(if (join) JoinImage else LateImage) {
             try limits.charge(1 + 4 * @as(u64, @min(source.tables.len, 256)));
-            const binding = try source.binding();
+            const binding = if (join) try source.joinBinding() else try source.binding();
             var storage = derive.Workspace.init(alloc);
             defer storage.deinit();
             const scratch = storage.allocator();
-            var image: LateImage = built: {
+            var image: if (join) JoinImage else LateImage = built: {
                 var peak: usize = undefined;
-                var result = try derive.late.lower(scratch, source, limits, &peak);
+                var result = try derive.late.lower(scratch, source, limits, &peak, join);
                 defer result.deinit();
-                const machine = result.machine;
-                const checked_peak = try verify(scratch, source, machine, result.classes, limits);
+                var actions = try verifyAndRefine(join, scratch, source, &result, limits, &peak);
+                defer if (actions) |*owned| owned.deinit();
+                const machine = if (actions) |a| a.machine else result.machine;
                 try limits.charge(2 * @as(u64, machine.states.len) + 4 * @as(u64, machine.edges.len));
                 const expected = try check.identity(machine, binding);
                 const bytes = try check.encode(scratch, machine, binding);
                 errdefer scratch.free(bytes);
                 try limits.charge(0);
-                break :built .{ .allocator = alloc, .bytes = bytes, .expected = expected, .report = .{
+                break :built .{ .allocator = alloc, .bytes = bytes, .expected = if (join) .{ .identity = expected } else expected, .report = .{
                     .raw_states = result.classes.len,
                     .rounds = result.rounds.len,
                     .states = machine.states.len,
                     .edges = machine.edges.len,
                     .proof_bytes = result.round_capacity * @sizeOf(quotient.Round) + result.rounds.len * std.mem.sliceAsBytes(result.classes).len,
-                    .frontier_bytes = @max(peak, checked_peak),
+                    .frontier_bytes = peak,
                 } };
             };
             image.bytes = storage.keepBytes(image.bytes);

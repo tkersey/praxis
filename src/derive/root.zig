@@ -8,3 +8,4 @@ pub const stream = @import("stream.zig");
 pub const emit = @import("emit.zig");
 pub const late = @import("late.zig");
 pub const Workspace = @import("workspace.zig");
+pub const action = @import("action.zig");

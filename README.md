@@ -64,6 +64,8 @@ The custodian supplies a trusted late-program identity to admission. The plan ow
 
 `zig build demo-context` runs two workers and passes their saved chunks and one shared program to a fresh consumer. It joins in both orders, appends `b` and selects table 193. The `abb` trial succeeds and the `bab` trial fails. `zig build test-context-wasm` repeats the recovery in WASI.
 
+Here `plan`, `left` and `right` use all 256 tables in ID order, so selector 193 means table 193. In the earlier two-table example that same table has ordinal 0.
+
 ```zig
 const index = try plan.prepareJoin(allocator, &limits);
 defer index.deinit();
@@ -77,6 +79,30 @@ const accepted = try joined.finish(193);
 The index proves that prepending either letter respects every reachable push. It owns a shortest predecessor tree for the program identity. The full family needs at most 17 bytes of scratch. Joining reads both chunks without changing them, replays a representative of the right chunk and returns a state borrowing the left plan. Both inputs must be open and come from identical programs. Separate admissions of the same image work.
 
 A summary adequate for sequential processing can lose information needed for join. With table 59 alone, `a` and `b` reach the same class, yet prepending `b` makes their answers differ. In that case `prepareJoin` returns `JoinUnsupported` and sequential use remains available.
+
+### Promise an ordered join before ingestion
+
+When independently produced chunks must compose, select `compileLateJoin` before the workers start. Supply its trusted `JoinIdentity` to `admitLateJoin` with the normal admission limits and a derivation budget for checking the index. The returned owner contains `.plan` and `.index`. Deinitialize it after all borrowed states expire.
+
+```zig
+var image = try p.compiler.context.compileLateJoin(allocator, .{ .tables = &.{59} }, &limits);
+defer image.deinit();
+const owner = try p.run.context.admitLateJoin(allocator, image.bytes, image.expected, .{}, &limits);
+defer owner.deinit();
+var left = p.run.context.Late.initial(owner.plan);
+var right = left;
+try left.push(.b);
+try right.push(.a);
+var scratch: [2]u8 = undefined;
+var joined = try left.join(right, owner.index, &scratch);
+const answer = try joined.finish(0);
+```
+
+This contract uses the binding domain `Praxis/LateJoin/1`. The compiler reuses the online graph when both prepend laws hold. Otherwise it enumerates the distinct actions of chunks on all possible incoming states. A separate check follows every incoming state through every push and verifies that different actions have distinct effects. Table 59 needs five open classes for joining and four for sequential use. A worker must choose the promised representation before it discards any history.
+
+The report counts raw states, refinement rounds and proof bytes for the online reduction. Its final states and edges describe the issued graph. Promising a join charges the online candidate to the frontier while the raw graph is still live, through verification and during any further refinement. The signature scratch is released before the candidate is allocated.
+
+For a promised join with `n` open rows, `admitLateJoin` needs `7n + 2` work units for the index. The decoder checks the row budget before allocating plan storage. An exhausted index budget returns `Exhausted`. Independent format limits still apply to the entire image, including the terminal row.
 
 
 The baseline is commit `b7d794d8071c5d8852baf9aa0f7f9a620d120857`, also the tree merged in `5209a47`. With Zig 0.17.1 on `aarch64-macos.27.4...27.4-none` in Debug, `zig build bench` produced the versioned inventory above, SHA-256 `1db38d6199928667050e27309fcf72d78512c56b8097b78d929e5221c790615f`.
