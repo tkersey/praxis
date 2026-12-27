@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -48,6 +48,21 @@ test("the reported commit describes the supplied directory and its actual inputs
   renameSync(file, join(cwd, "Input"))
   assert.throws(check)
   renameSync(join(cwd, "Input"), file)
+  // A case-sensitive volume can contain both names even when Git folds them.
+  const sibling = join(cwd, "Input")
+  if (!existsSync(sibling)) {
+    writeFileSync(sibling, "untracked", { flag: "wx" })
+    assert.throws(check, /clean checkout/)
+    rmSync(sibling)
+    assert.deepEqual(check(), expected)
+  }
+  // The exact spelling of the ignored import matters on either filesystem.
+  const local = join(cwd, "src/local.zig")
+  const variant = join(cwd, "src/Local.zig")
+  renameSync(local, variant)
+  assert.throws(check, /clean checkout/)
+  renameSync(variant, local)
+  assert.deepEqual(check(), expected)
   for (const flag of ["assume-unchanged", "skip-worktree"]) {
     const extra = join(cwd, "extra")
     writeFileSync(extra, "pending")

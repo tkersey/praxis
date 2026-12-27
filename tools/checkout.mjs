@@ -21,7 +21,7 @@ export function checkout(directory, required, snapshot) {
   const commit = git("rev-parse", "--verify", "HEAD^{commit}")
   const tree = git("rev-parse", commit + "^{tree}")
   assert.equal(git("-c", "core.untrackedCache=false", "-c", "core.fsmonitor=false",
-    "status", "--porcelain", "-z", "--untracked-files=all"), "", "expected clean checkout")
+    "-c", "core.ignoreCase=false", "status", "--porcelain", "-z", "--untracked-files=all"), "", "expected clean checkout")
 
   // Porcelain can hide intent-to-add entries and local edits. Compare both
   // the staged inventory and the actual directory entries with the commit.
