@@ -78,3 +78,38 @@ test "§9.7 keeping both alternatives loses a later nested observation" {
         try equal(expected, try repair.exact.decode(saved));
     }
 }
+
+test "§7.1 a saved prefix supports either late selector in the declared order" {
+    const alloc = std.testing.allocator;
+    const context = p.run.context;
+    var budget = d.DerivationLimits{};
+    var image = try p.compiler.context.compileLate(alloc, .{ .tables = &.{ 193, 59 } }, &budget);
+    defer image.deinit();
+    var wrong = image.expected;
+    wrong.binding[0] ^= 1;
+    try fails(error.WrongPlan, context.admitLate(alloc, image.bytes, wrong, .{}));
+    const plan = try context.admitLate(alloc, image.bytes, image.expected, .{});
+    defer plan.deinit();
+    var stream = context.Late.initial(plan);
+    try stream.push(.b);
+    try stream.push(.a);
+    try stream.push(.b);
+    var buf: [p.run.cut_size]u8 = undefined;
+    const saved = try stream.freeze(&buf);
+    for ([_]bool{ false, true }, 0..) |answer, ordinal| {
+        var trial = try context.Late.restore(plan, saved);
+        try fails(error.InvalidSelector, trial.finish(2));
+        try equal(answer, try trial.finish(@intCast(ordinal)));
+        try fails(error.Finished, trial.push(.a));
+        try fails(error.Finished, trial.push(.b));
+        try fails(error.Finished, trial.finish(0));
+        try fails(error.Finished, trial.finish(1));
+    }
+    var reversed = try p.compiler.context.compileLate(alloc, .{ .tables = &.{ 59, 193 } }, &budget);
+    defer reversed.deinit();
+    const other = try context.admitLate(alloc, reversed.bytes, reversed.expected, .{});
+    defer other.deinit();
+    try fails(error.WrongPlan, context.Late.restore(other, saved));
+    buf[buf.len - 1] ^= 1;
+    try fails(error.BadDigest, context.Late.restore(plan, saved));
+}

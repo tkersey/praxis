@@ -11,6 +11,8 @@ fn among(name: Text, list: []const Text) bool {
 
 fn allowed(path: Text, name: Text) bool {
     if (among(name, &.{ "std", "builtin" })) return true;
+    if (mem.startsWith(u8, path, "test/consumer/") and mem.endsWith(u8, path, "recover.zig"))
+        return among(name, &.{ "praxis_data", "check", "run" });
     if (mem.endsWith(u8, name, ".zig") and mem.findAny(u8, name, "/\\") == null) return true;
     if (mem.startsWith(u8, path, "test/cases/")) return among(name, &.{ "praxis", "praxis_data", "oracle", "conventional" });
     if (mem.startsWith(u8, path, "test/consumer/")) return among(name, &.{ "praxis", "praxis_data", "check", "run" });
@@ -52,6 +54,8 @@ fn imports(path: Text, source: [:0]const u8) !void {
 test "complete imports keep their meaning across formatting and literal escapes" {
     const fails = std.testing.expectError;
     const oracle = "test/oracle/bits.zig";
+    try fails(error.DisallowedDependency, imports("test/consumer/late_recover.zig", "@import(\"praxis\")"));
+    try fails(error.DisallowedDependency, imports("test/consumer/recover.zig", "@import(\"main.zig\")"));
     const multiline = "@import(\n    \"praxis_data\",\n)";
     try fails(error.DisallowedDependency, imports(oracle, multiline));
     try imports("src/law/root.zig", multiline);

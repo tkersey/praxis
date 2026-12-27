@@ -13,6 +13,44 @@ pub const check = @import("check");
 pub const run = @import("run");
 pub const host = @import("host");
 pub const compiler = struct {
+    pub const context = struct {
+        const std = @import("std");
+        const Allocator = std.mem.Allocator;
+        pub const verifyLate = @import("simulation").context.verifyLate;
+
+        pub const LateImage = struct {
+            allocator: Allocator,
+            bytes: []const u8,
+            expected: check.Identity,
+
+            pub fn deinit(self: *LateImage) void {
+                self.allocator.free(self.bytes);
+                self.* = undefined;
+            }
+        };
+
+        pub fn compileLate(alloc: Allocator, source: law.context.Late, limits: *data.DerivationLimits) !LateImage {
+            try limits.charge(1 + 4 * @as(u64, @min(source.tables.len, 256)));
+            const binding = try source.binding();
+            var storage = derive.Workspace.init(alloc);
+            defer storage.deinit();
+            const scratch = storage.allocator();
+            const image: LateImage = built: {
+                var result = try derive.late.lower(scratch, source, limits);
+                defer result.deinit();
+                const machine = result.machine;
+                try verifyLate(scratch, source, machine, result.classes, limits);
+                try limits.charge(2 * @as(u64, machine.states.len) + 4 * @as(u64, machine.edges.len));
+                const expected = try check.identity(machine, binding);
+                const bytes = try check.encode(scratch, machine, binding);
+                errdefer scratch.free(bytes);
+                try limits.charge(0);
+                break :built .{ .allocator = alloc, .bytes = bytes, .expected = expected };
+            };
+            return .{ .allocator = alloc, .bytes = storage.keepBytes(image.bytes), .expected = image.expected };
+        }
+    };
+
     pub const ScopedImage = struct {
         bytes: []const u8,
         entry: run.Entry,

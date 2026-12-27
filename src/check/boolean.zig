@@ -1,3 +1,4 @@
+pub const context = @import("context_proof.zig");
 const std = @import("std");
 const d = @import("praxis_data");
 const law = @import("law");

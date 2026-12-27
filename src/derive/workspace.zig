@@ -54,3 +54,12 @@ pub fn finish(self: *Workspace, result: anytype) void {
     result.storage = region.buffer[0..region.end_index];
     self.fixed = null;
 }
+
+pub fn keepBytes(self: *Workspace, bytes: []const u8) []const u8 {
+    const region = self.fixed orelse return bytes;
+    const retained = region.buffer[0..bytes.len];
+    @memmove(retained, bytes);
+    if (!self.parent.rawResize(region.buffer.ptr[0..self.capacity], .@"1", bytes.len, @returnAddress())) unreachable;
+    self.fixed = null;
+    return retained;
+}

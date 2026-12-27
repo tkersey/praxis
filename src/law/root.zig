@@ -232,3 +232,5 @@ pub const Scope = struct {
         return hash.finalResult();
     }
 };
+
+pub const context = @import("context.zig");

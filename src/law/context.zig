@@ -1,0 +1,48 @@
+const std = @import("std");
+const Generator = @import("root.zig").Generator(2);
+
+pub const Late = struct {
+    tables: []const u8,
+    controls: u8 = 2,
+    generator: Generator = .{ .body = .{ .previous, .{ .consume = .{ 0, 1 } } } },
+
+    pub fn validate(self: Late) !void {
+        try self.generator.validate();
+        const body = self.generator.body;
+        if (body[0] != .previous or !std.mem.eql(u8, &body[1].consume, &.{ 0, 1 }))
+            return error.UnsupportedGenerator;
+        if (self.tables.len == 0 or self.tables.len > 256) return error.InvalidFamily;
+        switch (self.controls) {
+            1 => for (self.tables) |id| {
+                if (id > 3) return error.InvalidTable;
+            },
+            2 => {},
+            else => return error.InvalidFamily,
+        }
+    }
+
+    pub fn digit(self: Late, id: u8, letter: u1, control: u8) u8 {
+        const position = self.controls * letter + control;
+        return (id >> @intCast(self.controls * position)) & (2 * self.controls - 1);
+    }
+
+    pub fn binding(self: Late) ![32]u8 {
+        try self.validate();
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("Praxis/LateMatch/1\x00");
+        hash.update(&.{ 2, 2, 0, 0, 0, self.controls });
+        var count: [4]u8 = undefined;
+        std.mem.writeInt(u32, &count, @intCast(self.tables.len), .little);
+        hash.update(&count);
+        for (self.tables) |id| {
+            var digits: [4]u8 = undefined;
+            for (0..2) |letter| {
+                for (0..self.controls) |control| {
+                    digits[letter * self.controls + control] = self.digit(id, @intCast(letter), @intCast(control));
+                }
+            }
+            hash.update(digits[0 .. 2 * self.controls]);
+        }
+        return hash.finalResult();
+    }
+};
