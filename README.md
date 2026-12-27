@@ -148,6 +148,26 @@ The allocator and optional `max_labels` and `max_states` bounds limit each insta
 
 Use one owner per word. Keep the allocator alive through disposal and borrowed inputs stable until the call returns. A synchronous allocator callback that calls `append`, `begin` or `step` during ingestion or classifier selection receives `error.Busy`. Once the answer is committed, the same calls receive `error.Finished`, even during descriptor release. Call `deinit` once, outside all operations and callbacks. All aliases expire when disposal starts.
 
+### Send a message before the decoder learns its input
+
+`compiler.context.compileSupport` derives a deterministic one-message program from a rectangular list of possible answers. The sender sees a row. The receiver has the message and an authorized column, supplied separately after encoding. A null cell means that world cannot occur. Each row must have at least one possible world.
+
+```zig
+var solution = try p.compiler.context.compileSupport(allocator, .{
+    .columns = 2,
+    .answers = &.{ 0, 0, 0, null, 0, 1 },
+}, .payload, &limits);
+defer solution.deinit();
+const message = try solution.table.encode(2);
+const answer = try solution.table.decode(message, 1);
+```
+
+The row order is A, B, C. Merging A with B works, and merging B with C works. Merging all three would give conflicting answers at column 1. The result is `.no_least`. The table still executes a sufficient encoding. Its witness identifies the conflicting column and the path. Each `witness.encode(step, row)` gives a feasible encoding merging just the pair at that step. These witness encodings use their own message numbers. Use only `table.encode` with `table.decode`. Replacing the null with zero makes a least encoding possible.
+
+The `.payload` order compares messages alone. The `.joint` order compares the message together with the column over reachable worlds. The checker verifies all supported answers and the absence of extra decoder entries. It also verifies the requested order's leastness or the entire obstruction. These claims apply to one deterministic exchange with this fixed support.
+
+Input storage may be released after compilation. The solution owns the row labels, the decoder entries and any conflict path. The caller must preserve the authorized column source until decode. A message and column that no row supports produce `UnreachableInput` at the API boundary. That error supplies no additional observation inside the model.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

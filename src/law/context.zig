@@ -54,3 +54,26 @@ pub const Late = struct {
         return hash.finalResult();
     }
 };
+
+const data = @import("praxis_data");
+pub const Order = data.context.Order;
+
+pub const Support = struct {
+    columns: usize,
+    answers: []const ?u32,
+
+    pub fn validate(self: Support, limits: *data.DerivationLimits) !void {
+        try limits.charge(1);
+        if (self.columns == 0 or self.answers.len == 0 or self.answers.len % self.columns != 0) return error.InvalidSupport;
+        const n = self.answers.len / self.columns;
+        if (n > std.math.maxInt(u32) or n > limits.max_states or self.answers.len > limits.max_edges) return error.Exhausted;
+        if (@as(u64, n) * (n - 1) / 2 > limits.max_pairs) return error.Exhausted;
+        for (0..n) |row| {
+            try limits.charge(self.columns);
+            for (self.answers[row * self.columns ..][0..self.columns], 0..) |value, column| {
+                try limits.pollScan(column);
+                if (value != null) break;
+            } else return error.InvalidSupport;
+        }
+    }
+};
