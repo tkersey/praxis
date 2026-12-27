@@ -381,6 +381,11 @@ test "§10.3 equal message counts can require different proof work before alloca
         defer sol.deinit();
         try equal(0, limits.max_work);
         fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        // Any split across two reachable messages needs at least three
+        // column probes. A smaller budget rules out both shapes at once.
+        limits = .{ .max_work = 22 };
+        try reject(error.Exhausted, verify(fail.allocator(), source, sol.table, .payload, sol.result, &limits));
+        try equal(16, limits.max_work);
         limits = .{ .max_work = 20 + probes - 1 };
         try reject(error.Exhausted, verify(fail.allocator(), source, sol.table, .payload, sol.result, &limits));
         try expect(!fail.has_induced_failure);

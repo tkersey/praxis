@@ -96,14 +96,21 @@ fn checkLeast(source: Support, labels: []align(1) const u32, messages: usize, or
 
 const Pending = enum { none, pairs };
 
-// Moving a row from a larger group to one smaller by at least two
-// reduces the number of same-label pairs. The most cross-label probes
-// occur with balanced groups, each of size q or q + 1.
-fn maxCrossPairs(rows: usize, messages: usize, pairs: u128) u128 {
+// Every pair costs one unit. Only different labels need column probes.
+fn pairWork(rows: usize, messages: usize, width: usize, pairs: u128) struct { min: u128, max: u128 } {
+    // Each message needs a row. Concentrating all extra rows in one
+    // group maximizes equal-label pairs. The first column may suffice.
+    const largest: u128 = rows - messages + 1;
+    const most_same = largest * (largest - 1) / 2;
+    // Moving a row to a group smaller by two or more reduces equal
+    // pairs. Balanced groups may need every column for every other pair.
     const q: u128 = rows / messages;
     const extra = rows % messages;
-    const same = messages * q * (q - 1) / 2 + extra * q;
-    return pairs - same;
+    const fewest_same = messages * q * (q - 1) / 2 + extra * q;
+    return .{
+        .min = pairs + (pairs - most_same),
+        .max = pairs + (pairs - fewest_same) * width,
+    };
 }
 
 fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits, comptime supplied: bool) !Pending {
@@ -123,10 +130,11 @@ fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.co
             decoder + rows + len + (len - 1) * w > limits.max_work) return error.Exhausted;
     } else if (cells > w) {
         const pairs = @as(u128, rows) * (rows - 1) / 2;
-        if (pairs > limits.max_pairs or decoder + pairs > limits.max_work) return error.Exhausted;
+        const work = pairWork(rows, cells / w, w, pairs);
+        if (pairs > limits.max_pairs or decoder + work.min > limits.max_work) return error.Exhausted;
         // Check a supplied decoder first if every possible column probe
         // fits. Otherwise price the actual proof before any allocation.
-        if (supplied and decoder + pairs + maxCrossPairs(rows, cells / w, pairs) * w <= limits.max_work) {
+        if (supplied and decoder + work.max <= limits.max_work) {
             pending = .pairs;
         } else {
             try checkLeast(source, labels, cells / w, order, limits);
