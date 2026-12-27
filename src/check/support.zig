@@ -96,6 +96,16 @@ fn checkLeast(source: Support, labels: []align(1) const u32, messages: usize, or
 
 const Pending = enum { none, pairs };
 
+// Moving a row from a larger group to one smaller by at least two
+// reduces the number of same-label pairs. The most cross-label probes
+// occur with balanced groups, each of size q or q + 1.
+fn maxCrossPairs(rows: usize, messages: usize, pairs: u128) u128 {
+    const q: u128 = rows / messages;
+    const extra = rows % messages;
+    const same = messages * q * (q - 1) / 2 + extra * q;
+    return pairs - same;
+}
+
 fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits, comptime supplied: bool) !Pending {
     try limits.charge(1);
     const w = source.columns;
@@ -116,7 +126,7 @@ fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.co
         if (pairs > limits.max_pairs or decoder + pairs > limits.max_work) return error.Exhausted;
         // Check a supplied decoder first if every possible column probe
         // fits. Otherwise price the actual proof before any allocation.
-        if (supplied and decoder + pairs * (1 + @as(u128, w)) <= limits.max_work) {
+        if (supplied and decoder + pairs + maxCrossPairs(rows, cells / w, pairs) * w <= limits.max_work) {
             pending = .pairs;
         } else {
             try checkLeast(source, labels, cells / w, order, limits);

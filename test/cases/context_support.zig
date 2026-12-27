@@ -429,7 +429,7 @@ test "§10.3 shared messages accept only answers supplied by a peer" {
     const source = p.law.context.Support{ .columns = 2, .answers = &.{ null, 0, 42, 0, null, 1 } };
     var table = d.context.SupportTable{ .columns = 2, .labels = &.{ 1, 1, 0 }, .answers = &.{ null, 1, 42, 0 } };
     for ([_]Order{ .payload, .joint }) |order| {
-        // 22 units for the scans, 3 pairs, 4 probes out of a possible 6.
+        // 22 units for the scans, 3 pairs and at most 4 column probes.
         for ([_]u64{ 29, 30, 31 }) |budget| {
             var limits = d.DerivationLimits{ .max_work = budget };
             try verify(alloc, source, table, order, .least, &limits);
@@ -443,8 +443,10 @@ test "§10.3 shared messages accept only answers supplied by a peer" {
         const original = table.answers;
         defer table.answers = original;
         table.answers = &.{ 42, 1, 42, 0 };
-        limits = .{ .max_work = 31 };
-        try reject(error.InvalidCertificate, verify(alloc, source, table, order, .least, &limits));
-        try expect(31 - limits.max_work <= 22);
+        for ([_]u64{ 29, 30, 31 }) |budget| {
+            limits = .{ .max_work = budget };
+            try reject(error.InvalidCertificate, verify(alloc, source, table, order, .least, &limits));
+            try expect(budget - limits.max_work <= 22);
+        }
     }
 }
