@@ -73,14 +73,18 @@ fn row(m: d.Machine, i: usize) []const d.Edge {
 pub fn verify(raw: d.Machine, machine: d.Machine, classes: []const u32) Error!void {
     try checkShape(raw);
     try checkShape(machine);
-    if (raw.action_count != machine.action_count or raw.states.len != classes.len) return error.InvalidCertificate;
+    if (raw.action_count != machine.action_count or raw.states.len != classes.len) {
+        return error.InvalidCertificate;
+    }
     var seen: u32 = 0;
     for (classes, 0..) |q, i| {
         if (q > seen or q >= machine.states.len) return error.InvalidCertificate;
         if (q == seen) seen += 1;
         if (!std.meta.eql(raw.states[i], machine.states[q])) return error.InvalidCertificate;
         for (row(raw, i), row(machine, q)) |source, emitted| {
-            if (source.output != emitted.output or classes[source.target] != emitted.target) return error.InvalidCertificate;
+            if (source.output != emitted.output or classes[source.target] != emitted.target) {
+                return error.InvalidCertificate;
+            }
         }
     }
     if (seen != machine.states.len) return error.InvalidCertificate;
@@ -103,7 +107,9 @@ const Signatures = struct {
     }
 
     fn equal(self: Signatures, i: usize, j: usize) bool {
-        const old = self.previous orelse return std.meta.eql(self.raw.states[i], self.raw.states[j]);
+        const old = self.previous orelse {
+            return std.meta.eql(self.raw.states[i], self.raw.states[j]);
+        };
         if (old[i] != old[j]) return false;
         for (row(self.raw, i), row(self.raw, j)) |a, b| {
             if (a.output != b.output or old[a.target] != old[b.target]) return false;
@@ -111,7 +117,13 @@ const Signatures = struct {
         return true;
     }
 
-    fn intern(self: Signatures, alloc: Allocator, classes: []u32, capacity: usize, work: *Limits) Error!u32 {
+    fn intern(
+        self: Signatures,
+        alloc: Allocator,
+        classes: []u32,
+        capacity: usize,
+        work: *Limits,
+    ) Error!u32 {
         const scratch = try alloc.alloc(u32, 2 * classes.len);
         defer alloc.free(scratch);
         const buckets = scratch[0..classes.len];
@@ -156,7 +168,12 @@ const Storage = enum { output, staged_input, intermediate };
 
 /// Ordinary output borrows the input. A staged input counts against the
 /// frontier. An intermediate keeps both graphs live through verification.
-pub fn minimizeFor(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Storage) Error!Result {
+pub fn minimizeFor(
+    alloc: Allocator,
+    raw: d.Machine,
+    work: *Limits,
+    comptime storage: Storage,
+) Error!Result {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
     var result = try refine(workspace.allocator(), raw, work, storage);
@@ -164,62 +181,12 @@ pub fn minimizeFor(alloc: Allocator, raw: d.Machine, work: *Limits, comptime sto
     return result;
 }
 
-fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Storage) Error!Result {
-    try start(raw, work);
-    const n = raw.states.len;
-    const stride = @sizeOf(d.State) + @as(usize, raw.action_count) * @sizeOf(d.Edge);
-    if (storage != .output and n > work.max_frontier_bytes / stride) return error.Exhausted;
-    const held = if (storage == .output) 0 else n * stride;
-    const available = work.max_frontier_bytes - held;
-    const row_scratch = 3 * @sizeOf(u32);
-    if (n > available / row_scratch) return error.Exhausted;
-    const capacity = if (storage == .intermediate) available / stride else n;
-    if (capacity == 0) return error.Exhausted;
-    const round_bytes = @sizeOf(Round) + n * @sizeOf(u32);
-    const max_rounds = @min(n, work.max_proof_bytes / round_bytes);
-    if (max_rounds == 0) return error.Exhausted;
-    var staging: Staged = undefined;
-    var rounds: []Round = &staging;
-    var len: usize = 0;
-    errdefer if (rounds.ptr == &staging)
-        releaseMaps(alloc, rounds[0..len])
-    else
-        releaseProof(alloc, rounds[0..len], rounds.len);
-
-    var signatures = Signatures{ .raw = raw, .previous = null };
-    while (true) {
-        try work.charge(n); // Clear the signature buckets before filling this round.
-        if (len == staging.len) {
-            const reserved = @min(max_rounds, len + (n - staging[len - 1].count));
-            rounds = try alloc.alloc(Round, reserved);
-            @memcpy(rounds[0..len], &staging);
-        }
-        const classes = try alloc.alloc(u32, n);
-        errdefer alloc.free(classes);
-        const count = try signatures.intern(alloc, classes, capacity, work);
-        if (signatures.previous) |old| {
-            try work.charge(n);
-            if (std.mem.eql(u32, old, classes)) {
-                alloc.free(classes);
-                break;
-            }
-        }
-        if (len == max_rounds) return error.Exhausted;
-        try work.charge(n);
-        rounds[len] = .{ .count = count, .classes = classes };
-        len += 1;
-        signatures.previous = classes;
-    }
-    const final = rounds[len - 1];
+fn buildQuotientMachine(
+    alloc: Allocator,
+    raw: d.Machine,
+    final: Round,
+) Error!d.Machine {
     const edge_count = @as(usize, final.count) * raw.action_count;
-    var peak = n * row_scratch;
-    if (storage == .intermediate) {
-        // The signature scratch has already been released.
-        peak = @max(peak, final.count * stride);
-    }
-    try work.charge(2 * @as(u64, n) + raw.edges.len);
-    try work.charge(2 * @as(u64, edge_count) + raw.edges.len);
-    if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
     const states = try alloc.alloc(d.State, final.count);
     errdefer alloc.free(states);
     const edges = try alloc.alloc(d.Edge, edge_count);
@@ -230,11 +197,100 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Sto
         states[q] = raw.states[i];
         const base = seen * raw.action_count;
         for (row(raw, i), 0..) |edge, a| {
-            edges[base + a] = .{ .output = edge.output, .target = final.classes[edge.target] };
+            edges[base + a] = .{
+                .output = edge.output,
+                .target = final.classes[edge.target],
+            };
         }
         seen += 1;
     }
-    const machine = d.Machine{ .states = states, .edges = edges, .action_count = raw.action_count };
+    std.debug.assert(seen == final.count);
+    return .{ .states = states, .edges = edges, .action_count = raw.action_count };
+}
+
+const RefineBudget = struct {
+    stride: usize,
+    held: usize,
+    row_scratch: usize,
+    capacity: usize,
+    max_rounds: usize,
+
+    fn compute(raw: d.Machine, work: *Limits, comptime storage: Storage) Error!RefineBudget {
+        try start(raw, work);
+        const n = raw.states.len;
+        const stride = @sizeOf(d.State) + @as(usize, raw.action_count) * @sizeOf(d.Edge);
+        if (storage != .output and n > work.max_frontier_bytes / stride) return error.Exhausted;
+        const held = if (storage == .output) 0 else n * stride;
+        const available = work.max_frontier_bytes - held;
+        const row_scratch = 3 * @sizeOf(u32);
+        if (n > available / row_scratch) return error.Exhausted;
+        const capacity = if (storage == .intermediate) available / stride else n;
+        if (capacity == 0) return error.Exhausted;
+        const round_bytes = @sizeOf(Round) + n * @sizeOf(u32);
+        const max_rounds = @min(n, work.max_proof_bytes / round_bytes);
+        if (max_rounds == 0) return error.Exhausted;
+        return .{
+            .stride = stride,
+            .held = held,
+            .row_scratch = row_scratch,
+            .capacity = capacity,
+            .max_rounds = max_rounds,
+        };
+    }
+};
+
+fn refine(
+    alloc: Allocator,
+    raw: d.Machine,
+    work: *Limits,
+    comptime storage: Storage,
+) Error!Result {
+    const budget = try RefineBudget.compute(raw, work, storage);
+    const n = raw.states.len;
+    var staging: Staged = undefined;
+    var rounds: []Round = &staging;
+    var len: usize = 0;
+    errdefer if (rounds.ptr == &staging)
+        releaseMaps(alloc, rounds[0..len])
+    else
+        releaseProof(alloc, rounds[0..len], rounds.len);
+
+    var signatures = Signatures{ .raw = raw, .previous = null };
+    for (0..budget.max_rounds + 1) |_| {
+        try work.charge(n); // Clear the signature buckets before filling this round.
+        if (len == staging.len) {
+            const reserved = @min(budget.max_rounds, len + (n - staging[len - 1].count));
+            rounds = try alloc.alloc(Round, reserved);
+            @memcpy(rounds[0..len], &staging);
+        }
+        const classes = try alloc.alloc(u32, n);
+        errdefer alloc.free(classes);
+        const count = try signatures.intern(alloc, classes, budget.capacity, work);
+        if (signatures.previous) |old| {
+            try work.charge(n);
+            if (std.mem.eql(u32, old, classes)) {
+                alloc.free(classes);
+                break;
+            }
+        }
+        if (len == budget.max_rounds) return error.Exhausted;
+        try work.charge(n);
+        rounds[len] = .{ .count = count, .classes = classes };
+        len += 1;
+        signatures.previous = classes;
+    }
+    const final = rounds[len - 1];
+    const edge_count = @as(usize, final.count) * raw.action_count;
+    var peak = n * budget.row_scratch;
+    if (storage == .intermediate) peak = @max(peak, final.count * budget.stride);
+    try work.charge(2 * @as(u64, n) + raw.edges.len);
+    try work.charge(2 * @as(u64, edge_count) + raw.edges.len);
+    if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
+    const machine = try buildQuotientMachine(alloc, raw, final);
+    errdefer {
+        alloc.free(machine.states);
+        alloc.free(machine.edges);
+    }
     try verify(raw, machine, final.classes);
     try work.charge(0);
     return .{
@@ -243,7 +299,7 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Sto
         .classes = final.classes,
         .rounds = rounds[0..len],
         .round_capacity = rounds.len,
-        .frontier_bytes = held + peak,
+        .frontier_bytes = budget.held + peak,
     };
 }
 
@@ -253,7 +309,11 @@ pub const Witness = struct {
     storage: ?[]u8 = null,
 
     pub fn deinit(self: *Witness) void {
-        if (self.storage) |bytes| self.allocator.free(bytes) else self.allocator.free(self.actions);
+        if (self.storage) |bytes| {
+            self.allocator.free(bytes);
+        } else {
+            self.allocator.free(self.actions);
+        }
         self.* = undefined;
     }
 };
@@ -262,7 +322,9 @@ fn replay(m: d.Machine, left: u32, right: u32, actions: []const u16) Error!void 
     var l = left;
     var r = right;
     for (actions, 0..) |a, i| {
-        if (a >= m.action_count or !std.meta.eql(m.states[l], m.states[r])) return error.InvalidCertificate;
+        if (a >= m.action_count or !std.meta.eql(m.states[l], m.states[r])) {
+            return error.InvalidCertificate;
+        }
         const x = row(m, l)[a];
         const y = row(m, r)[a];
         if (x.output != y.output) {
@@ -321,7 +383,9 @@ const Search = struct {
             const parent = self.index[i - 1];
             if (parent == none) break;
             try self.work.charge(1);
-            if (parent != 0 and self.index[parent - 1] != none) self.index[i - 1] = self.index[parent - 1];
+            if (parent != 0 and self.index[parent - 1] != none) {
+                self.index[i - 1] = self.index[parent - 1];
+            }
             i = parent;
         }
         return i;
@@ -356,7 +420,13 @@ const Search = struct {
             const count = @min(self.len + 1, self.capacity - self.len);
             self.blocks[slot.block] = try self.workspace.temporary(Pair, count);
         }
-        self.blocks[slot.block][slot.offset] = .{ .lo = lo, .hi = hi, .action = action, .parent = parent, .next = next };
+        self.blocks[slot.block][slot.offset] = .{
+            .lo = lo,
+            .hi = hi,
+            .action = action,
+            .parent = parent,
+            .next = next,
+        };
         self.len += 1;
     }
 
@@ -385,7 +455,13 @@ const Search = struct {
     }
 };
 
-pub fn separate(alloc: Allocator, machine: d.Machine, left: u32, right: u32, limits: Limits) Error!?Witness {
+pub fn separate(
+    alloc: Allocator,
+    machine: d.Machine,
+    left: u32,
+    right: u32,
+    limits: Limits,
+) Error!?Witness {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
     var result = try findSeparator(&workspace, machine, left, right, limits);
@@ -393,7 +469,13 @@ pub fn separate(alloc: Allocator, machine: d.Machine, left: u32, right: u32, lim
     return result;
 }
 
-fn findSeparator(workspace: *Workspace, machine: d.Machine, left: u32, right: u32, limits: Limits) Error!?Witness {
+fn findSeparator(
+    workspace: *Workspace,
+    machine: d.Machine,
+    left: u32,
+    right: u32,
+    limits: Limits,
+) Error!?Witness {
     const alloc = workspace.allocator();
     var work = limits;
     try start(machine, &work);
@@ -406,7 +488,11 @@ fn findSeparator(workspace: *Workspace, machine: d.Machine, left: u32, right: u3
         return .{ .allocator = alloc, .actions = &.{} };
     }
     if (machine.action_count == 0) return null;
-    const count = @min(n - 1, limits.max_pairs, limits.max_frontier_bytes / (@sizeOf(Pair) + @sizeOf(u32)));
+    const count = @min(
+        n - 1,
+        limits.max_pairs,
+        limits.max_frontier_bytes / (@sizeOf(Pair) + @sizeOf(u32)),
+    );
     if (count == 0) return error.Exhausted;
     const bytes = limits.max_frontier_bytes - count * @sizeOf(u32);
     try work.charge(count);
@@ -429,7 +515,9 @@ fn findSeparator(workspace: *Workspace, machine: d.Machine, left: u32, right: u3
         const ys = row(machine, pair.hi);
         for (xs, ys, 0..) |x, y, a| {
             try search.work.charge(1);
-            if (x.output != y.output or !std.meta.eql(machine.states[x.target], machine.states[y.target])) {
+            const differs = x.output != y.output or
+                !std.meta.eql(machine.states[x.target], machine.states[y.target]);
+            if (differs) {
                 const actions = try search.path(i, @intCast(a));
                 errdefer alloc.free(actions);
                 try replay(machine, left, right, actions);

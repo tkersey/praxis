@@ -16,7 +16,9 @@ fn formation(machine: d.Machine, limits: *Limits) !void {
     if (machine.states.len < 2 or machine.states.len > unseen) return invalid;
     if (machine.action_count < 3 or machine.action_count > 258) return invalid;
     if (machine.edges.len != @as(u64, machine.states.len) * machine.action_count) return invalid;
-    if (machine.states.len > limits.max_states or machine.edges.len > limits.max_edges) return error.Exhausted;
+    if (machine.states.len > limits.max_states or machine.edges.len > limits.max_edges) {
+        return error.Exhausted;
+    }
     const terminal = machine.states.len - 1;
     for (machine.states, 0..) |state, i| {
         try limits.charge(1 + machine.action_count);
@@ -26,12 +28,21 @@ fn formation(machine: d.Machine, limits: *Limits) !void {
                 if (edge.output != 3 or edge.target != terminal) return invalid;
             } else if (action < 2) {
                 if (edge.output != 0 or edge.target >= terminal) return invalid;
-            } else if (edge.target != terminal or (edge.output != 1 and edge.output != 2)) return invalid;
+            } else if (edge.target != terminal or (edge.output != 1 and edge.output != 2)) {
+                return invalid;
+            }
         }
     }
 }
 
-fn project(online: d.Machine, chunks: d.Machine, incoming: u32, image: []align(1) u32, queue: []align(1) u32, limits: *Limits) !void {
+fn project(
+    online: d.Machine,
+    chunks: d.Machine,
+    incoming: u32,
+    image: []align(1) u32,
+    queue: []align(1) u32,
+    limits: *Limits,
+) !void {
     try limits.charge(image.len);
     @memset(image, unseen);
     image[0] = incoming;
@@ -61,7 +72,13 @@ fn project(online: d.Machine, chunks: d.Machine, incoming: u32, image: []align(1
     if (count != image.len) return invalid;
 }
 
-fn refine(prior: []align(1) const u32, image: []align(1) const u32, next: []align(1) u32, slots: []align(1) u32, limits: *Limits) !usize {
+fn refine(
+    prior: []align(1) const u32,
+    image: []align(1) const u32,
+    next: []align(1) u32,
+    slots: []align(1) u32,
+    limits: *Limits,
+) !usize {
     try limits.charge(slots.len);
     @memset(slots, unseen);
     var count: usize = 0;
@@ -85,7 +102,12 @@ fn refine(prior: []align(1) const u32, image: []align(1) const u32, next: []alig
     return count;
 }
 
-pub fn verify(alloc: std.mem.Allocator, online: d.Machine, chunks: d.Machine, limits: *Limits) !void {
+pub fn verify(
+    alloc: std.mem.Allocator,
+    online: d.Machine,
+    chunks: d.Machine,
+    limits: *Limits,
+) !void {
     try limits.charge(0);
     if (online.action_count != chunks.action_count) return invalid;
     try formation(online, limits);
@@ -117,13 +139,22 @@ pub fn compatible(alloc: std.mem.Allocator, online: d.Machine, limits: *Limits) 
     try formation(online, limits);
     const n = online.states.len - 1;
     // Each projection starts by initializing a complete image.
-    if (n > limits.max_work or n > limits.max_frontier_bytes / (2 * @sizeOf(u32))) return error.Exhausted;
+    if (n > limits.max_work or n > limits.max_frontier_bytes / (2 * @sizeOf(u32))) {
+        return error.Exhausted;
+    }
     try limits.charge(0);
     const scratch = try alloc.alloc(u8, n * 2 * @sizeOf(u32));
     defer alloc.free(scratch);
     const words = std.mem.bytesAsSlice(u32, scratch);
     for (online.edges[0..2]) |letter| {
-        project(online, online, letter.target, words[0..n], words[n..], limits) catch |err| switch (err) {
+        project(
+            online,
+            online,
+            letter.target,
+            words[0..n],
+            words[n..],
+            limits,
+        ) catch |err| switch (err) {
             error.InvalidCertificate => return false,
             else => return err,
         };

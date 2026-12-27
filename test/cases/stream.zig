@@ -142,7 +142,10 @@ test "every reachable class and edge agrees with closures and the factored windo
                 try expect(target.class < found);
                 try equal(candidate.key(), examples[target.class].example.key());
                 if (cap < 4) {
-                    var extended = Example{ .closure = candidate.closure, .window = example.window };
+                    var extended = Example{
+                        .closure = candidate.closure,
+                        .window = example.window,
+                    };
                     try extended.window.extend(symbol);
                     try extended.compare(null, target);
                 }
@@ -256,7 +259,13 @@ test "a folded prefix cannot acquire switch positions by relabeling a window" {
 
 test "retained summaries accept the same contract and reject equal-size changes" {
     const saved = blk: {
-        var source = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{ .max_classes = 21 });
+        var source = try S.derive(
+            testing.allocator,
+            &handlers,
+            0,
+            .newest_first,
+            .{ .max_classes = 21 },
+        );
         defer source.deinit();
         break :blk try summarize(&source, &right);
     };
@@ -300,7 +309,12 @@ test "checkpoint ownership spans stream specializations and reply phases" {
     const B = stream.Stream(2, 3);
     const toggle = B.Handler{ .{ 0, 1, 2 }, .{ 1, 0, 2 } };
     inline for (.{ stream.Stream(1, 1), stream.Stream(1, 3), S }) |Other| {
-        const a = try Other.compile(testing.allocator, &.{@splat(@splat(0))}, .{ .latest_switch = null }, .{});
+        const a = try Other.compile(
+            testing.allocator,
+            &.{@splat(@splat(0))},
+            .{ .latest_switch = null },
+            .{},
+        );
         defer a.deinit();
         const b = try B.compile(testing.allocator, &.{toggle}, .{ .latest_switch = null }, .{});
         defer b.deinit();
@@ -327,7 +341,10 @@ test "checkpoint ownership spans stream specializations and reply phases" {
 }
 
 test "long compilation stays factored when enumeration exceeds the local work limit" {
-    try reject(error.DerivationLimit, S.derive(testing.allocator, &handlers, 100, .newest_first, .{}));
+    try reject(
+        error.DerivationLimit,
+        S.derive(testing.allocator, &handlers, 100, .newest_first, .{}),
+    );
     var base = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
     defer base.deinit();
     var window = try S.Window(100).init(&base, 100);
@@ -445,7 +462,9 @@ test "independent single-use terminal selections recover every word through leng
             const word = storage[0..length];
             for (word, 0..) |*symbol, i| symbol.* = @intCast(bits >> @intCast(i) & 1);
             var j: usize = 0;
-            while (try trial(word, complement, j) != try trial(word, complement, j + 1)) : (j += 1) {
+            while (try trial(word, complement, j) !=
+                try trial(word, complement, j + 1)) : (j += 1)
+            {
                 try expect(j < length);
                 const actual = try trial(word, parity, j) ^ try trial(word, parity, j + 1);
                 try equal(word[length - 1 - j], actual);
@@ -479,10 +498,19 @@ test "admission, class and resource errors stay explicit" {
     invalid[7][1][0] = 2;
     try reject(error.InvalidHandler, S.derive(testing.allocator, &invalid, 0, .newest_first, .{}));
     const enormous = std.math.maxInt(usize);
-    try reject(error.DerivationLimit, S.derive(testing.allocator, &handlers, enormous, .newest_first, .{}));
+    try reject(
+        error.DerivationLimit,
+        S.derive(testing.allocator, &handlers, enormous, .newest_first, .{}),
+    );
     const small = stream.Limits{ .max_classes = 20 };
-    try reject(error.DerivationLimit, S.derive(testing.allocator, &handlers, 0, .newest_first, small));
-    try reject(error.UnsupportedOrder, S.derive(testing.allocator, &handlers, 1, .oldest_first, .{}));
+    try reject(
+        error.DerivationLimit,
+        S.derive(testing.allocator, &handlers, 0, .newest_first, small),
+    );
+    try reject(
+        error.UnsupportedOrder,
+        S.derive(testing.allocator, &handlers, 1, .oldest_first, .{}),
+    );
     var table = try S.derive(testing.allocator, &handlers, 0, .newest_first, .{});
     defer table.deinit();
     try reject(error.InvalidSymbol, table.push(table.initial(), 2));
@@ -500,8 +528,17 @@ test "admission, class and resource errors stay explicit" {
 }
 
 const pair = [_]S.Handler{ handlers[identity], handlers[parity] };
-const no_row = [_]stream.Limits{ .{ .max_coordinates = 3 }, .{ .max_work = 7 }, .{ .max_classes = 0 } };
-const fits_pair = stream.Limits{ .max_coordinates = 4, .max_work = 16, .max_classes = 2, .max_window_bytes = 1 };
+const no_row = [_]stream.Limits{
+    .{ .max_coordinates = 3 },
+    .{ .max_work = 7 },
+    .{ .max_classes = 0 },
+};
+const fits_pair = stream.Limits{
+    .max_coordinates = 4,
+    .max_work = 16,
+    .max_classes = 2,
+    .max_window_bytes = 1,
+};
 
 test "derivation rejects an impossible first row before allocating" {
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
@@ -522,12 +559,20 @@ test "derivation rejects an impossible first row before allocating" {
 test "finite compilation checks both representations before allocating" {
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     const alloc = failing.allocator();
-    const g = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    const g = @import("praxis").language.Generator(2){
+        .body = .{ .{ .consume = .{ 0, 1 } }, .previous },
+    };
     const query = S.Query{ .first = 0, .second = 1, .after = 1, .seed = 0 };
     for (no_row) |limits| {
         for (0..2) |cap| {
-            try reject(error.InvalidHandler, S.compile(alloc, &.{}, .{ .latest_switch = cap }, limits));
-            try reject(error.DerivationLimit, S.compile(alloc, &pair, .{ .latest_switch = cap }, limits));
+            try reject(
+                error.InvalidHandler,
+                S.compile(alloc, &.{}, .{ .latest_switch = cap }, limits),
+            );
+            try reject(
+                error.DerivationLimit,
+                S.compile(alloc, &pair, .{ .latest_switch = cap }, limits),
+            );
         }
         const session = try S.lower(testing.allocator, g, &pair, .{ .latest_switch = 1 }, limits);
         defer session.deinit();
@@ -554,7 +599,13 @@ fn expectPersistentLimit(cap: usize, limits: stream.Limits) !void {
     var region = std.heap.FixedBufferAllocator.init(&storage);
     const alloc = region.allocator();
     try reject(error.DerivationLimit, Unit.compile(alloc, &one, .{ .latest_switch = cap }, limits));
-    const session = try Unit.lower(alloc, .{ .body = .{ .{ .consume = .{0} }, .previous } }, &one, .{ .latest_switch = cap }, limits);
+    const session = try Unit.lower(
+        alloc,
+        .{ .body = .{ .{ .consume = .{0} }, .previous } },
+        &one,
+        .{ .latest_switch = cap },
+        limits,
+    );
     defer session.deinit();
     try equal(.persistent, session.representation());
     try session.push(0);
@@ -607,10 +658,18 @@ const SealOnAllocation = struct {
 };
 
 test "a persistent push excludes reentrant sealing even when allocation fails" {
-    const generator = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    const generator = @import("praxis").language.Generator(2){
+        .body = .{ .{ .consume = .{ 0, 1 } }, .previous },
+    };
     for ([_]bool{ false, true }) |fail| {
         var probe = SealOnAllocation{ .fail = fail };
-        const session = try S.lower(probe.allocator(), generator, &handlers, .{ .latest_switch = 0 }, .{ .max_classes = 0 });
+        const session = try S.lower(
+            probe.allocator(),
+            generator,
+            &handlers,
+            .{ .latest_switch = 0 },
+            .{ .max_classes = 0 },
+        );
         defer session.deinit();
         try equal(.persistent, session.representation());
         probe.session = session;
@@ -663,11 +722,28 @@ test "source call order and projection survive an exhausted specialization" {
     const flipped = G.Call{ .consume = .{ 1, 0 } };
     const word = [_]u8{ 0, 0, 1 };
     const alloc = testing.allocator;
-    try reject(error.InvalidGenerator, S.lower(alloc, .{ .body = .{ .previous, .previous } }, &handlers, .{ .latest_switch = null }, .{}));
-    try reject(error.InvalidGenerator, S.lower(alloc, .{ .body = .{ flipped, flipped } }, &handlers, .{ .latest_switch = null }, .{}));
-    for ([_]G{ .{ .body = .{ flipped, .previous } }, .{ .body = .{ .previous, flipped } } }, 0..) |g, index| {
+    const unbounded = S.Observer{ .latest_switch = null };
+    try reject(
+        error.InvalidGenerator,
+        S.lower(alloc, .{ .body = .{ .previous, .previous } }, &handlers, unbounded, .{}),
+    );
+    try reject(
+        error.InvalidGenerator,
+        S.lower(alloc, .{ .body = .{ flipped, flipped } }, &handlers, unbounded, .{}),
+    );
+    const generators = [_]G{
+        .{ .body = .{ flipped, .previous } },
+        .{ .body = .{ .previous, flipped } },
+    };
+    for (generators, 0..) |g, index| {
         for ([_]u32{ 0, 8192 }) |limit| {
-            const session = try S.lower(alloc, g, &handlers, .{ .latest_switch = 1 }, .{ .max_classes = limit });
+            const session = try S.lower(
+                alloc,
+                g,
+                &handlers,
+                .{ .latest_switch = 1 },
+                .{ .max_classes = limit },
+            );
             defer session.deinit();
             if (limit == 0) try equal(.persistent, session.representation()) else if (index == 1)
                 try equal(.window, session.representation());
@@ -687,12 +763,21 @@ test "source call order and projection survive an exhausted specialization" {
 }
 
 test "a failed table and its window fallback share a transition budget" {
-    const g = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    const g = @import("praxis").language.Generator(2){
+        .body = .{ .{ .consume = .{ 0, 1 } }, .previous },
+    };
     for (1300..2400) |work| {
-        const s = try S.lower(testing.allocator, g, &handlers, .{ .latest_switch = 1 }, .{ .max_work = work });
+        const s = try S.lower(
+            testing.allocator,
+            g,
+            &handlers,
+            .{ .latest_switch = 1 },
+            .{ .max_work = work },
+        );
         defer s.deinit();
         const first_cost: usize = if (work < 2048) 0 else 1024;
-        try equal(if (work - first_cost < 1344) S.Representation.persistent else S.Representation.window, s.representation());
+        const expected: S.Representation = if (work - first_cost < 1344) .persistent else .window;
+        try equal(expected, s.representation());
     }
 }
 
@@ -761,7 +846,12 @@ test "oldest-first finite sessions keep the calls before the switch in order" {
                     defer session.deinit();
                     try equal(.window, session.representation());
                     failing.fail_index = failing.alloc_index;
-                    const query = S.Query{ .first = first, .second = second, .after = after, .seed = 1 };
+                    const query = S.Query{
+                        .first = first,
+                        .second = second,
+                        .after = after,
+                        .seed = 1,
+                    };
                     var direct = Consumer{ .query = query, .result = query.seed };
                     for (word[0..len]) |bit| {
                         direct.call(bit);
@@ -787,7 +877,12 @@ test "fixed buffer reuse after persistent sessions in either call order" {
     for ([_]stream.Order{ .oldest_first, .newest_first }) |order| {
         var region = std.heap.FixedBufferAllocator.init(&bytes);
         for ([_]usize{ 40, 40, 0, 1, 39, 40 }, 0..) |length, i| {
-            const session = try S.compile(region.allocator(), &pair, .{ .latest_switch = null, .order = order }, .{});
+            const session = try S.compile(
+                region.allocator(),
+                &pair,
+                .{ .latest_switch = null, .order = order },
+                .{},
+            );
             for (0..length) |j| try session.push(@intFromBool(j == 0));
             switch (i % 3) {
                 0 => {},
@@ -816,7 +911,12 @@ test "persistent handler alignment preserves a live prefix across retries" {
             const keep = try region.allocator().alloc(u8, prefix);
             @memset(keep, 0xa5);
             for (0..200) |i| {
-                const session = try S.compile(region.allocator(), pair[0..1], .{ .latest_switch = null, .order = order }, .{});
+                const session = try S.compile(
+                    region.allocator(),
+                    pair[0..1],
+                    .{ .latest_switch = null, .order = order },
+                    .{},
+                );
                 if (i == 0) {
                     while (session.push(0)) {} else |err| try equal(error.OutOfMemory, err);
                     try session.seal(.{ .first = 0, .second = 0, .after = 0, .seed = 1 });
@@ -831,7 +931,9 @@ test "persistent handler alignment preserves a live prefix across retries" {
 }
 
 test "fixed workspace supports repeated table construction and fallback" {
-    const g = @import("praxis").language.Generator(2){ .body = .{ .{ .consume = .{ 0, 1 } }, .previous } };
+    const g = @import("praxis").language.Generator(2){
+        .body = .{ .{ .consume = .{ 0, 1 } }, .previous },
+    };
     var storage: [16384]u8 align(16) = undefined;
     var region = std.heap.FixedBufferAllocator.init(&storage);
     const alloc = region.allocator();
@@ -844,7 +946,8 @@ test "fixed workspace supports repeated table construction and fallback" {
         try equal(prefix.len, region.end_index);
         for ([_]stream.Limits{ .{}, .{ .max_classes = 1 } }) |limits| {
             const session = try S.lower(alloc, g, &pair, .{ .latest_switch = 1 }, limits);
-            try equal(if (limits.max_classes == 1) S.Representation.persistent else S.Representation.table, session.representation());
+            const expected: S.Representation = if (limits.max_classes == 1) .persistent else .table;
+            try equal(expected, session.representation());
             try session.push(0);
             session.deinit();
             try equal(prefix.len, region.end_index);
@@ -859,8 +962,17 @@ test "byte-wide stream cycle covers every transition at the exact work limit" {
         for (row, 0..) |*entry, seed| entry.* = @truncate(seed + symbol + 1);
     }
     const work = 256 * 256 * 256;
-    try reject(error.DerivationLimit, Wide.derive(testing.allocator, &source, 0, .newest_first, .{ .max_work = work - 1 }));
-    var table = try Wide.derive(testing.allocator, &source, 0, .newest_first, .{ .max_work = work });
+    try reject(
+        error.DerivationLimit,
+        Wide.derive(testing.allocator, &source, 0, .newest_first, .{ .max_work = work - 1 }),
+    );
+    var table = try Wide.derive(
+        testing.allocator,
+        &source,
+        0,
+        .newest_first,
+        .{ .max_work = work },
+    );
     defer table.deinit();
     try equal(256, table.count());
     var summary = table.initial();
@@ -869,7 +981,8 @@ test "byte-wide stream cycle covers every transition at the exact work limit" {
             const next = try table.push(summary, @intCast(symbol));
             const seed: u8 = @truncate(offset * 19 + symbol * 23);
             const expected: u8 = @truncate(seed + offset + symbol + 1);
-            try equal(expected, try table.answer(next, .{ .first = 0, .second = 0, .after = 0, .seed = seed }));
+            const query = Wide.Query{ .first = 0, .second = 0, .after = 0, .seed = seed };
+            try equal(expected, try table.answer(next, query));
         }
         summary = try table.push(summary, 0);
     }

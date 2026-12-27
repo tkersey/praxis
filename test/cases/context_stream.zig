@@ -22,6 +22,43 @@ fn handler(id: u8) Stream.Handler {
     return result;
 }
 
+fn checkStreamRow(
+    stream: *const Stream.Table,
+    ids: []const u8,
+    paired: *std.array_hash_map.Auto(Stream.Summary, Late),
+    visited: *std.StaticBitSet(2927),
+    index: usize,
+) !void {
+    const summary = paired.keys()[index];
+    const state = paired.values()[index];
+    errdefer std.debug.print(
+        "stream row {d}, late class {d}\n",
+        .{ summary.class, state.cut.class },
+    );
+    try std.testing.expect(state.cut.class < 2927);
+    visited.set(state.cut.class);
+    for (ids) |id| {
+        errdefer std.debug.print("selector {d}\n", .{id});
+        const response = try stream.answer(
+            summary,
+            .{ .first = id, .second = id, .after = 0, .seed = 0 },
+        );
+        var trial = state;
+        try equal(response == 4, try trial.finish(id));
+    }
+    for ([_]Late.Letter{ .a, .b }, 0..) |letter, symbol| {
+        const next = try stream.push(summary, @intCast(symbol));
+        var successor = state;
+        try successor.push(letter);
+        const entry = try paired.getOrPut(alloc, next);
+        if (entry.found_existing) {
+            try equal(entry.value_ptr.cut, successor.cut);
+        } else {
+            entry.value_ptr.* = successor;
+        }
+    }
+}
+
 test "§7.2 the oldest-first stream realizes every late selector and push on all reachable rows" {
     var ids: [256]u8 = undefined;
     var handlers: [256]Stream.Handler = undefined;
@@ -29,7 +66,11 @@ test "§7.2 the oldest-first stream realizes every late selector and push on all
         id.* = @intCast(i);
         entry.* = handler(id.*);
     }
-    const limits = p.stream.Limits{ .max_coordinates = 1280, .max_classes = 4375, .max_work = 11_200_000 };
+    const limits = p.stream.Limits{
+        .max_coordinates = 1280,
+        .max_classes = 4375,
+        .max_work = 11_200_000,
+    };
     var stream = try Stream.derive(alloc, &handlers, 0, .oldest_first, limits);
     defer stream.deinit();
     try equal(4375, stream.count());
@@ -47,28 +88,7 @@ test "§7.2 the oldest-first stream realizes every late selector and push on all
     var visited: std.StaticBitSet(2927) = .empty;
     var i: usize = 0;
     while (i < paired.count()) : (i += 1) {
-        const summary = paired.keys()[i];
-        const state = paired.values()[i];
-        errdefer std.debug.print("stream row {d}, late class {d}\n", .{ summary.class, state.cut.class });
-        try std.testing.expect(state.cut.class < 2927);
-        visited.set(state.cut.class);
-        for (ids) |id| {
-            errdefer std.debug.print("selector {d}\n", .{id});
-            const response = try stream.answer(summary, .{ .first = id, .second = id, .after = 0, .seed = 0 });
-            var trial = state;
-            try equal(response == 4, try trial.finish(id));
-        }
-        for ([_]Late.Letter{ .a, .b }, 0..) |letter, symbol| {
-            const next = try stream.push(summary, @intCast(symbol));
-            var successor = state;
-            try successor.push(letter);
-            const entry = try paired.getOrPut(alloc, next);
-            if (entry.found_existing) {
-                try equal(entry.value_ptr.cut, successor.cut);
-            } else {
-                entry.value_ptr.* = successor;
-            }
-        }
+        try checkStreamRow(&stream, &ids, &paired, &visited, i);
     }
     try equal(stream.count(), paired.count());
     try equal(2927, visited.count());
@@ -120,8 +140,14 @@ test "§§7.2, 7.4 the full late family reproduces the portable image, refinemen
     try equal(6_061_060, image.bytes.len);
     try equal(4 * (@sizeOf(p.quotient.Round) + 4376 * @sizeOf(u32)), report.proof_bytes);
     const eq = std.testing.expectEqualStrings;
-    try eq("fc2f2b35db0e3077da4ffba228c405144e1a7ca9fcb8a6f5be4d62c3b42de144", &std.fmt.bytesToHex(image.expected.binding, .lower));
-    try eq("c55a69f301e07dd5e2dbadbd94c58a2fcef53a4c0c2095da3005162b8066d428", &std.fmt.bytesToHex(image.expected.digest, .lower));
+    try eq(
+        "fc2f2b35db0e3077da4ffba228c405144e1a7ca9fcb8a6f5be4d62c3b42de144",
+        &std.fmt.bytesToHex(image.expected.binding, .lower),
+    );
+    try eq(
+        "c55a69f301e07dd5e2dbadbd94c58a2fcef53a4c0c2095da3005162b8066d428",
+        &std.fmt.bytesToHex(image.expected.digest, .lower),
+    );
     const loaded = try p.check.admit(alloc, image.bytes, image.expected, .{});
     defer loaded.deinit();
     const machine = loaded.machine();
@@ -131,14 +157,22 @@ test "§§7.2, 7.4 the full late family reproduces the portable image, refinemen
 
     const plan = try p.run.context.admitLate(alloc, image.bytes, image.expected, .{});
     defer plan.deinit();
-    const examples = [_][]const u8{ "", "a", "b", "ab", "ba", "aabb", "abab", "aaaa", "aaaaa", "aababbaabb", "aababbbbaa" };
+    const examples = [_][]const u8{
+        "",     "a",    "b",     "ab",         "ba",         "aabb",
+        "abab", "aaaa", "aaaaa", "aababbaabb", "aababbbbaa",
+    };
     for (examples, [_]u32{ 0, 1, 2, 4, 5, 18, 20, 15, 31, 872, 872 }) |word, expected| {
         var cut = Late.initial(plan);
         for (word) |letter| try cut.push(if (letter == 'a') .a else .b);
         var bytes: [126]u8 = undefined;
         const frozen = try cut.freeze(&bytes);
         try equal(126, frozen.len);
-        if (expected == 18) try eq("cabb79ef9bab45f27713ef0d7c4772e2f6877118be9e9bd0520708179ec9e19f", &std.fmt.bytesToHex(frozen[16..48].*, .lower));
+        if (expected == 18) {
+            try eq(
+                "cabb79ef9bab45f27713ef0d7c4772e2f6877118be9e9bd0520708179ec9e19f",
+                &std.fmt.bytesToHex(frozen[16..48].*, .lower),
+            );
+        }
         try equal(expected, (try p.run.restore(loaded, frozen)).class);
         _ = try cut.finish(255);
         try equal(2927, cut.cut.class);

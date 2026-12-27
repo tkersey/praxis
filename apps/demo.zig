@@ -11,7 +11,12 @@ pub fn main(init: std.process.Init) !void {
     const port = try p.law.derive(program);
     const x = 3;
     const allowed = 10;
-    if (!measure) std.debug.print("Open menu for 11 with permissions 0b1010 is {b:0>4}\n", .{port.bindFirst(x, allowed)});
+    if (!measure) {
+        std.debug.print(
+            "Open menu for 11 with permissions 0b1010 is {b:0>4}\n",
+            .{port.bindFirst(x, allowed)},
+        );
+    }
     for ([_]p.language.Profile{ .inspect, .activate, .remove, .amend }) |profile| {
         var product = try p.compiler.compile(alloc, program, .{ .profile = profile }, .{});
         defer product.deinit();
@@ -44,7 +49,10 @@ pub fn main(init: std.process.Init) !void {
             try stdout.writeStreamingAll(init.io, "\n");
             continue;
         }
-        std.debug.print("{s}  {d} open / {d} total states / {d} edges\n", .{ @tagName(profile), count, table.states.len, table.edges.len });
+        std.debug.print(
+            "{s}  {d} open / {d} total states / {d} edges\n",
+            .{ @tagName(profile), count, table.states.len, table.edges.len },
+        );
         if (profile != .amend) continue;
         const encoder = try product.encoder();
         const id = encoder.identity;

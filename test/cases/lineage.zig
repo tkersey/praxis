@@ -142,14 +142,43 @@ const Fixture = struct {
 };
 
 fn sameThrough(trial: Trial, depth: usize, a: oracle.State, b: oracle.State) bool {
+    const Frame = struct {
+        depth: usize,
+        a: oracle.State,
+        b: oracle.State,
+        action_index: usize,
+    };
+    const depth_max: usize = 16;
+    std.debug.assert(depth < depth_max);
     if (a.view() != b.view()) return false;
     if (depth == 0) return true;
-    for (0..trial.actions) |i| {
-        const action = oracle.action(@intCast(i));
-        const left = oracle.step(a, action);
-        const right = oracle.step(b, action);
-        if (outputCode(left.output, trial.promise.visible) != outputCode(right.output, trial.promise.visible)) return false;
-        if (!sameThrough(trial, depth - 1, left.state, right.state)) return false;
+    var stack: [depth_max]Frame = undefined;
+    stack[0] = .{ .depth = depth, .a = a, .b = b, .action_index = 0 };
+    var sp: usize = 1;
+    while (sp > 0) {
+        const frame = &stack[sp - 1];
+        if (frame.action_index >= trial.actions) {
+            sp -= 1;
+            continue;
+        }
+        const action = oracle.action(@intCast(frame.action_index));
+        frame.action_index += 1;
+        const left = oracle.step(frame.a, action);
+        const right = oracle.step(frame.b, action);
+        const left_code = outputCode(left.output, trial.promise.visible);
+        const right_code = outputCode(right.output, trial.promise.visible);
+        if (left_code != right_code) return false;
+        if (left.state.view() != right.state.view()) return false;
+        if (frame.depth > 1) {
+            std.debug.assert(sp < depth_max);
+            stack[sp] = .{
+                .depth = frame.depth - 1,
+                .a = left.state,
+                .b = right.state,
+                .action_index = 0,
+            };
+            sp += 1;
+        }
     }
     return true;
 }
@@ -223,7 +252,8 @@ fn outputCode(output: oracle.Output, visible: u2) u32 {
         .conflict => 3,
         .refused => 4,
         .ok => 5,
-        .receipt => |receipt| 6 + 3 * receipt.r + (if (visible & bit(receipt.r) == 0) @as(u8, 2) else receipt.z),
+        .receipt => |receipt| 6 + 3 * receipt.r +
+            (if (visible & bit(receipt.r) == 0) @as(u8, 2) else receipt.z),
     };
 }
 
@@ -244,7 +274,12 @@ fn observe(fixture: *const Fixture, i: usize, w: oracle.Separator) !u32 {
 
 fn checkSeparators(trial: Trial, fixture: *const Fixture) !void {
     for (0..64) |i| for (0..i) |j| {
-        const witness = oracle.separate(@intCast(i), @intCast(j), trial.actions != 0, trial.actions == 18);
+        const witness = oracle.separate(
+            @intCast(i),
+            @intCast(j),
+            trial.actions != 0,
+            trial.actions == 18,
+        );
         try equal(witness == null, fixture.encoder.classes[i] == fixture.encoder.classes[j]);
         if (witness) |w| {
             const left = try observe(fixture, i, w);
@@ -311,7 +346,10 @@ fn simulate(trial: Trial, fixture: *const Fixture) !void {
         const cut = try restored(plan, node.cut);
         const observed = try run.view(plan, cut);
         const sort = @backingInt(node.raw.phase);
-        errdefer std.debug.print("entry {d}, raw {any}, class {d}\n", .{ cursor, node.raw, cut.class });
+        errdefer std.debug.print(
+            "entry {d}, raw {any}, class {d}\n",
+            .{ cursor, node.raw, cut.class },
+        );
         try equal(sort, observed.sort);
         try equal(node.raw.view(), observed.view);
         phases[sort] += 1;
@@ -402,7 +440,10 @@ test "P1.5 C 512 proposal races detect stale acceptance and blanket invalidation
             }
             for (10..18) |j| {
                 const edit: u8 = @intCast(j);
-                errdefer std.debug.print("raw {any}, proposal {d}, edit {d}\n", .{ state, y, edit });
+                errdefer std.debug.print(
+                    "raw {any}, proposal {d}, edit {d}\n",
+                    .{ state, y, edit },
+                );
                 const current = oracle.step(state, oracle.action(edit)).state;
                 const expected = oracle.step(current, .{ .activate = y });
                 const update = try run.step(plan, if (proposed) original else before.cut, edit);
@@ -486,9 +527,15 @@ fn checkCrossing(old: *const Fixture, new: *const Fixture, r: u8) !void {
 
     const live = try praxis.host.start(alloc, new.plan, try new.entry(second));
     defer live.session.deinit();
-    try equal((try run.view(old.plan, try old.enter(second))).view, (try live.session.view(live.handle)).view);
+    try equal(
+        (try run.view(old.plan, try old.enter(second))).view,
+        (try live.session.view(live.handle)).view,
+    );
     try equal(1, (try live.session.submit(live.handle, .{ .action = .{ .activate = 0 } })).output);
-    try equal(7 + 3 * r, (try live.session.submit(live.handle, .{ .action = .{ .reply = @intCast(r) } })).output);
+    try equal(
+        7 + 3 * r,
+        (try live.session.submit(live.handle, .{ .action = .{ .reply = @intCast(r) } })).output,
+    );
 
     const cut = try old.enter(first);
     try expectError(error.WrongPlan, run.step(new.plan, cut, 0));
@@ -509,7 +556,12 @@ test "P1.5 E one premise swaps which receipts survive in two incompatible 39-cla
     try checkCrossing(&left, &right, 1);
     try checkCrossing(&right, &left, 0);
 
-    var product = try praxis.compiler.compile(alloc, language.Term.xor(), observeOne(1).promise, .{});
+    var product = try praxis.compiler.compile(
+        alloc,
+        language.Term.xor(),
+        observeOne(1).promise,
+        .{},
+    );
     defer product.deinit();
     var substituted = product;
     substituted.quotient.machine = right.plan.machine();
@@ -518,9 +570,14 @@ test "P1.5 E one premise swaps which receipts survive in two incompatible 39-cla
     try equal(left.plan.identity(), try product.identity());
 }
 
-test "a retained entry works with another admission of identical content after product destruction" {
+test "retained entry works with another admission of identical content after product destruction" {
     const entry = blk: {
-        var product = try praxis.compiler.compile(alloc, language.Term.xor(), observeOne(1).promise, .{});
+        var product = try praxis.compiler.compile(
+            alloc,
+            language.Term.xor(),
+            observeOne(1).promise,
+            .{},
+        );
         defer product.deinit();
         break :blk try product.entry(2, 15);
     };

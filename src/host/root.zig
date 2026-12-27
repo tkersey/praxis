@@ -117,7 +117,9 @@ pub const Session = opaque {
         const key = request.action.key();
         const retry = if (key) |k| phase > k else false;
         if (retry) {
-            if (state.preconditions[key.?] != request.if_revision) return .{ .output = 3, .status = .rejected };
+            if (state.preconditions[key.?] != request.if_revision) {
+                return .{ .output = 3, .status = .rejected };
+            }
         } else if (request.if_revision) |expected| {
             if (expected != state.current.revision) return error.StaleRevision;
         }

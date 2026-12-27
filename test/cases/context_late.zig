@@ -37,11 +37,15 @@ fn requireSeparated(machine: d.Machine) !void {
         changed = false;
         for (0..count) |i| {
             for (0..i) |j| {
-                if (apart[i * count + j] or machine.states[i].sort != machine.states[j].sort) continue;
+                if (apart[i * count + j] or machine.states[i].sort != machine.states[j].sort) {
+                    continue;
+                }
                 for (0..machine.action_count) |a| {
                     const left = try machine.transition(@intCast(i), @intCast(a));
                     const right = try machine.transition(@intCast(j), @intCast(a));
-                    if (left.output != right.output or (a < seal and apart[left.target * count + right.target])) {
+                    if (left.output != right.output or
+                        (a < seal and apart[left.target * count + right.target]))
+                    {
                         apart[i * count + j] = true;
                         apart[j * count + i] = true;
                         changed = true;
@@ -52,7 +56,11 @@ fn requireSeparated(machine: d.Machine) !void {
         }
     }
     for (0..count) |i| {
-        for (0..i) |j| if (machine.states[i].sort == machine.states[j].sort and !apart[i * count + j]) return error.Redundant;
+        for (0..i) |j| {
+            if (machine.states[i].sort == machine.states[j].sort and !apart[i * count + j]) {
+                return error.Redundant;
+            }
+        }
     }
 }
 
@@ -115,6 +123,30 @@ fn binaryWord(code: usize, buffer: *[8]u8) []const u8 {
 
 const Late = p.run.context.Late;
 
+fn checkTerminalRefusals(
+    plan: *const p.run.context.LatePlan,
+    machine: d.Machine,
+    expected_open: usize,
+) !void {
+    var finished = Late.initial(plan);
+    _ = try finished.finish(0);
+    var end: [p.run.cut_size]u8 = undefined;
+    var restored = try Late.restore(plan, try finished.freeze(&end));
+    try equal(d.State{ .sort = 1, .view = 0 }, machine.states[expected_open]);
+    for (0..machine.action_count) |action| {
+        const edge = try machine.transition(@intCast(expected_open), @intCast(action));
+        try equal(3, edge.output);
+        try equal(expected_open, edge.target);
+        if (action < seal) {
+            try reject(error.Finished, restored.push(if (action == 0) .a else .b));
+        } else {
+            try reject(error.Finished, restored.finish(@intCast(action - seal)));
+        }
+    }
+    var after: [p.run.cut_size]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &end, try restored.freeze(&after));
+}
+
 fn checkFamily(source: p.law.context.Late, expected_open: usize) !void {
     var budget: d.DerivationLimits = .{};
     var image = try p.compiler.context.compileLate(alloc, source, &budget);
@@ -134,7 +166,10 @@ fn checkFamily(source: p.law.context.Late, expected_open: usize) !void {
     for (1..classes.len) |code| {
         var buffer: [8]u8 = undefined;
         const word = binaryWord(code, &buffer);
-        errdefer std.debug.print("controls {d}, tables {any}, prefix '{s}'\n", .{ source.controls, source.tables, word });
+        errdefer std.debug.print(
+            "controls {d}, tables {any}, prefix '{s}'\n",
+            .{ source.controls, source.tables, word },
+        );
         var live = Late.initial(plan);
         for (word) |letter| try live.push(if (letter == 'a') .a else .b);
         try reject(error.InvalidSelector, live.finish(@intCast(source.tables.len)));
@@ -165,7 +200,8 @@ fn checkFamily(source: p.law.context.Late, expected_open: usize) !void {
             try equal(if (answer) @as(u32, 2) else 1, edge.output);
             try equal(expected_open, edge.target);
             var ended: [p.run.cut_size]u8 = undefined;
-            try equal(edge.target, (try p.run.restore(raw, try resumed.freeze(&ended))).class);
+            const end_cut = try p.run.restore(raw, try resumed.freeze(&ended));
+            try equal(edge.target, end_cut.class);
         }
         if (word.len < buffer.len and represented[key] == null) represented[key] = id;
         try equal(id, represented[key] orelse return error.MissingShortRepresentative);
@@ -175,28 +211,14 @@ fn checkFamily(source: p.law.context.Late, expected_open: usize) !void {
         try std.testing.expect(count > 0);
         merged += count * (count - 1) / 2;
     }
-    if (source.controls == 1 and std.mem.eql(u8, source.tables, &.{ 0, 1, 2, 3 })) try equal(91624, merged);
-
-    var finished = Late.initial(plan);
-    _ = try finished.finish(0);
-    var end: [p.run.cut_size]u8 = undefined;
-    var restored = try Late.restore(plan, try finished.freeze(&end));
-    try equal(d.State{ .sort = 1, .view = 0 }, machine.states[expected_open]);
-    for (0..machine.action_count) |action| {
-        const edge = try machine.transition(@intCast(expected_open), @intCast(action));
-        try equal(3, edge.output);
-        try equal(expected_open, edge.target);
-        if (action < seal) {
-            try reject(error.Finished, restored.push(if (action == 0) .a else .b));
-        } else {
-            try reject(error.Finished, restored.finish(@intCast(action - seal)));
-        }
+    if (source.controls == 1 and std.mem.eql(u8, source.tables, &.{ 0, 1, 2, 3 })) {
+        try equal(91624, merged);
     }
-    var after: [p.run.cut_size]u8 = undefined;
-    try std.testing.expectEqualSlices(u8, &end, try restored.freeze(&after));
+    try checkTerminalRefusals(plan, machine, expected_open);
 }
 
-test "§§7.1–2, 13.2, 13.4 every prefix through length eight covers all reachable rows, seals and terminal refusals" {
+// Every prefix through length eight covers all reachable rows, seals and terminal refusals.
+test "§§7.1–2, 13.2, 13.4 prefixes up to 8 cover reachable rows, seals and terminal refusals" {
     try checkFamily(.{ .tables = &.{193} }, 5);
     try checkFamily(.{ .tables = &.{59} }, 4);
     try checkFamily(.{ .tables = &.{ 193, 59 } }, 10);

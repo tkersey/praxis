@@ -12,17 +12,30 @@ const Fixture = struct {
     encoder: praxis.compiler.Encoder,
 
     fn load() !Fixture {
-        var product = try praxis.compiler.compile(alloc, praxis.language.Term.xor(), .{ .profile = .amend }, .{});
+        var product = try praxis.compiler.compile(
+            alloc,
+            praxis.language.Term.xor(),
+            .{ .profile = .amend },
+            .{},
+        );
         defer product.deinit();
         const encoder = try product.encoder();
         const machine = product.quotient.machine;
         const bytes = try check.encode(alloc, machine, product.binding);
         defer alloc.free(bytes);
-        return .{ .plan = try check.admit(alloc, bytes, encoder.identity, .{}), .encoder = encoder };
+        return .{
+            .plan = try check.admit(alloc, bytes, encoder.identity, .{}),
+            .encoder = encoder,
+        };
     }
 };
 
-fn exercise(session: *host.Session, initial: host.Handle, activation: host.Request, receipt: u32) !void {
+fn exercise(
+    session: *host.Session,
+    initial: host.Handle,
+    activation: host.Request,
+    receipt: u32,
+) !void {
     var handle = initial;
     const reply = host.Request{ .action = .{ .reply = 1 }, .if_revision = 2 };
     const armed = try session.checkpoint(handle);
@@ -33,19 +46,45 @@ fn exercise(session: *host.Session, initial: host.Handle, activation: host.Reque
             handle = try session.transfer(handle, armed);
             try expectError(error.NotOwner, session.submit(initial, reply));
         }
-        try equal(host.Result{ .output = 1, .status = .replayed }, try session.submit(handle, activation));
-        try equal(host.Result{ .output = 4, .status = .rejected }, try session.submit(handle, .{ .action = .{ .stale = activation.action.activate } }));
+        try equal(
+            host.Result{ .output = 1, .status = .replayed },
+            try session.submit(handle, activation),
+        );
+        const stale = host.Request{ .action = .{ .stale = activation.action.activate } };
+        try equal(
+            host.Result{ .output = 4, .status = .rejected },
+            try session.submit(handle, stale),
+        );
     }
-    try equal(host.Result{ .output = receipt, .status = .committed }, try session.submit(handle, reply));
+    try equal(
+        host.Result{ .output = receipt, .status = .committed },
+        try session.submit(handle, reply),
+    );
     const terminal = try session.checkpoint(handle);
     try equal(3, terminal.revision);
     try equal(2, (try session.view(handle)).sort);
     for (0..2) |pass| {
         if (pass != 0) handle = try session.transfer(handle, terminal);
-        try equal(host.Result{ .output = 1, .status = .replayed }, try session.submit(handle, activation));
-        try equal(host.Result{ .output = receipt, .status = .replayed }, try session.submit(handle, reply));
-        try equal(host.Result{ .output = 3, .status = .rejected }, try session.submit(handle, .{ .action = .{ .reply = 0 }, .if_revision = 2 }));
-        try equal(host.Result{ .output = 3, .status = .rejected }, try session.submit(handle, .{ .action = .{ .activate = activation.action.activate ^ 1 } }));
+        try equal(
+            host.Result{ .output = 1, .status = .replayed },
+            try session.submit(handle, activation),
+        );
+        try equal(
+            host.Result{ .output = receipt, .status = .replayed },
+            try session.submit(handle, reply),
+        );
+        const other_reply = host.Request{ .action = .{ .reply = 0 }, .if_revision = 2 };
+        try equal(
+            host.Result{ .output = 3, .status = .rejected },
+            try session.submit(handle, other_reply),
+        );
+        const other_act = host.Request{
+            .action = .{ .activate = activation.action.activate ^ 1 },
+        };
+        try equal(
+            host.Result{ .output = 3, .status = .rejected },
+            try session.submit(handle, other_act),
+        );
         try equal(3, (try session.checkpoint(handle)).revision);
     }
 }
@@ -69,9 +108,18 @@ test "the current owner rechecks each of 512 proposed activations and consumes o
                 try std.testing.expect((try s.view(h)).view & mask != 0);
                 const proposal = host.Request{ .action = .{ .activate = y } };
                 const atom: u2 = @intCast(edit % 4);
-                const move = if (edit < 4) host.Action{ .remove = atom } else host.Action{ .add = atom };
-                const after = oracle.step(.{ .x = x, .allowed = allowed }, oracle.action(@intCast(10 + edit))).state;
-                try equal(host.Result{ .output = 5, .status = .committed }, try s.submit(h, .{ .action = move }));
+                const move: host.Action = if (edit < 4)
+                    .{ .remove = atom }
+                else
+                    .{ .add = atom };
+                const after = oracle.step(
+                    .{ .x = x, .allowed = allowed },
+                    oracle.action(@intCast(10 + edit)),
+                ).state;
+                try equal(
+                    host.Result{ .output = 5, .status = .committed },
+                    try s.submit(h, .{ .action = move }),
+                );
                 const edited = try s.checkpoint(h);
                 try equal(1, edited.revision);
                 const actual = try s.submit(h, proposal);
@@ -80,7 +128,10 @@ test "the current owner rechecks each of 512 proposed activations and consumes o
                     try equal(host.Result{ .output = 2, .status = .rejected }, actual);
                     try equal(edited, try s.checkpoint(h));
                     _ = try s.submit(h, .{ .action = .{ .add = atom } });
-                    try equal(host.Result{ .output = 1, .status = .committed }, try s.submit(h, proposal));
+                    try equal(
+                        host.Result{ .output = 1, .status = .committed },
+                        try s.submit(h, proposal),
+                    );
                 } else {
                     counts[if (after.allowed == allowed) @as(usize, 2) else 1] += 1;
                     try equal(host.Result{ .output = 1, .status = .committed }, actual);
@@ -104,7 +155,10 @@ test "same bytes do not renew a stale owner or override an exact revision" {
     const before = try s.checkpoint(old);
     const exact = host.Request{ .action = .{ .activate = 1 }, .if_revision = 0 };
     try expectError(error.NotOwner, s.submit(other.handle, exact));
-    try expectError(error.StaleCheckpoint, s.transfer(old, try other.session.checkpoint(other.handle)));
+    try expectError(
+        error.StaleCheckpoint,
+        s.transfer(old, try other.session.checkpoint(other.handle)),
+    );
     _ = try s.submit(old, .{ .action = .{ .add = 2 } });
     const after = try s.checkpoint(old);
     try equal(before.bytes, after.bytes);
@@ -124,14 +178,21 @@ test "same bytes do not renew a stale owner or override an exact revision" {
     try equal(host.Result{ .output = 3, .status = .rejected }, try s.submit(fresh, exact));
     try equal(host.Result{ .output = 1, .status = .replayed }, try s.submit(fresh, current));
     const armed = try praxis.run.restore(fixture.plan, &(try s.checkpoint(fresh)).bytes);
-    try expectError(error.NotEntry, host.start(alloc, fixture.plan, .{ .identity = armed.identity, .class = armed.class }));
+    try expectError(
+        error.NotEntry,
+        host.start(alloc, fixture.plan, .{ .identity = armed.identity, .class = armed.class }),
+    );
 }
 
 test "handoff needs no allocation and a failed handoff leaves the current owner in place" {
     const fixture = try Fixture.load();
     defer fixture.plan.deinit();
     var failing = std.testing.FailingAllocator.init(alloc, .{});
-    const live = try host.start(failing.allocator(), fixture.plan, try fixture.encoder.entry(0, 15));
+    const live = try host.start(
+        failing.allocator(),
+        fixture.plan,
+        try fixture.encoder.entry(0, 15),
+    );
     const s = live.session;
     defer s.deinit();
     const h = live.handle;
@@ -146,7 +207,10 @@ test "handoff needs no allocation and a failed handoff leaves the current owner 
     try std.testing.expect(!failing.has_induced_failure);
     try expectError(error.NotOwner, s.checkpoint(h));
     try expectError(error.NotOwner, s.checkpoint(@fromBackingInt(future.generation)));
-    try equal(host.Result{ .output = 1, .status = .committed }, try s.submit(fresh, .{ .action = .{ .activate = 1 } }));
+    try equal(
+        host.Result{ .output = 1, .status = .committed },
+        try s.submit(fresh, .{ .action = .{ .activate = 1 } }),
+    );
 }
 
 test "one KiB supports repeated handoffs and storage reuse never revives an old owner" {

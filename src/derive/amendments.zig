@@ -53,7 +53,11 @@ fn derive(workspace: *Workspace, replies: u8, mode: Mode, limits: q.Limits) !q.R
             edges[i * actions + a] = .{ .output = 0, .target = target };
         }
     }
-    return q.minimize(workspace.allocator(), .{ .states = states, .edges = edges, .action_count = actions }, work);
+    return q.minimize(
+        workspace.allocator(),
+        .{ .states = states, .edges = edges, .action_count = actions },
+        work,
+    );
 }
 
 pub fn encode3(mask: u8) !u5 {

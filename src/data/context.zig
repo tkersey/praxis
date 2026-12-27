@@ -13,7 +13,8 @@ pub const SupportTable = struct {
     pub fn decode(self: SupportTable, message: u32, side: usize) !u32 {
         if (side >= self.columns) return error.InvalidColumn;
         if (message >= self.answers.len / self.columns) return error.InvalidMessage;
-        return self.answers[@as(usize, message) * self.columns + side] orelse error.UnreachableInput;
+        const index = @as(usize, message) * self.columns + side;
+        return self.answers[index] orelse error.UnreachableInput;
     }
 };
 
@@ -71,7 +72,11 @@ pub const Refinement = struct {
     /// The image fixes the cost of replay but the depth of a repeated
     /// lookup depends on which pair repeats. Price the actual searches
     /// only when the budget cannot cover every possible depth.
-    pub fn admitCheck(source: []const Pair, image: []align(1) const Pair, limits: *Limits) !CheckWork {
+    pub fn admitCheck(
+        source: []const Pair,
+        image: []align(1) const Pair,
+        limits: *Limits,
+    ) !CheckWork {
         const std = @import("std");
         try limits.charge(0);
         const entries = image.len;
@@ -239,7 +244,11 @@ pub const Routes = struct {
         const routes = self.programs.items();
         outer: for (routes, 0..) |candidate, i| {
             for (routes, 0..) |other, j| {
-                if (other.need.fits(candidate.need) and (j < i or !candidate.need.fits(other.need))) continue :outer;
+                if (other.need.fits(candidate.need) and
+                    (j < i or !candidate.need.fits(other.need)))
+                {
+                    continue :outer;
+                }
             }
             result.append(candidate.need);
         }

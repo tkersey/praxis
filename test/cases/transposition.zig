@@ -24,7 +24,12 @@ test "transpose literals, erased and repeated arguments and all Boolean operator
             try equal(mask, port.demands[x][y]);
         };
         for (0..4) |visible| {
-            var product = try p.compiler.compile(a, program, .{ .profile = .amend, .visible = @intCast(visible) }, .{});
+            var product = try p.compiler.compile(
+                a,
+                program,
+                .{ .profile = .amend, .visible = @intCast(visible) },
+                .{},
+            );
             defer product.deinit();
             try product.verify();
         }
@@ -63,7 +68,14 @@ test "tiny budgets yield no claimed plan and the unoptimized source still runs" 
     const term = l.Term.xor();
     const promise = l.Promise{ .profile = .amend };
     var cancel = std.atomic.Value(bool).init(true);
-    for ([_]p.quotient.Limits{ .{ .max_states = 63 }, .{ .max_edges = 4607 }, .{ .max_work = 0 }, .{ .max_proof_bytes = 1 }, .{ .max_frontier_bytes = 1 }, .{ .expired = &cancel } }) |limits| {
+    for ([_]p.quotient.Limits{
+        .{ .max_states = 63 },
+        .{ .max_edges = 4607 },
+        .{ .max_work = 0 },
+        .{ .max_proof_bytes = 1 },
+        .{ .max_frontier_bytes = 1 },
+        .{ .expired = &cancel },
+    }) |limits| {
         try reject(error.Exhausted, p.compiler.compile(a, term, promise, limits));
     }
     const open = try l.Residual.enter(term, 10);
@@ -73,7 +85,12 @@ test "tiny budgets yield no claimed plan and the unoptimized source still runs" 
 }
 
 fn inspectionFits(term: l.Term, work: u64) !bool {
-    var product = p.compiler.compile(a, term, .{ .profile = .inspect }, .{ .max_work = work }) catch |err| switch (err) {
+    var product = p.compiler.compile(
+        a,
+        term,
+        .{ .profile = .inspect },
+        .{ .max_work = work },
+    ) catch |err| switch (err) {
         error.Exhausted => return false,
         else => return err,
     };
@@ -110,8 +127,16 @@ test "the sole refinement frontier is three u32 arrays over reachable rows" {
         const n: usize = if (profile == .inspect) 64 else 256;
         const bytes = n * 3 * @sizeOf(u32);
         const promise = l.Promise{ .profile = profile };
-        try reject(error.Exhausted, p.compiler.compile(a, l.Term.xor(), promise, .{ .max_frontier_bytes = bytes - 1 }));
-        var product = try p.compiler.compile(a, l.Term.xor(), promise, .{ .max_frontier_bytes = bytes });
+        try reject(
+            error.Exhausted,
+            p.compiler.compile(a, l.Term.xor(), promise, .{ .max_frontier_bytes = bytes - 1 }),
+        );
+        var product = try p.compiler.compile(
+            a,
+            l.Term.xor(),
+            promise,
+            .{ .max_frontier_bytes = bytes },
+        );
         defer product.deinit();
         try equal(n, product.quotient.classes.len);
         try product.verify();
@@ -152,7 +177,8 @@ test "fixed workspace handles late exhaustion and repeated emission" {
         try equal(prefix.len, region.end_index);
     }
     var held = try p.compiler.compile(alloc, term, promise, .{});
-    const row_size = @sizeOf(p.data.State) + @as(usize, held.quotient.machine.action_count) * @sizeOf(p.data.Edge);
+    const row_size = @sizeOf(p.data.State) +
+        @as(usize, held.quotient.machine.action_count) * @sizeOf(p.data.Edge);
     try std.testing.expect(region.end_index <= storage.len - held.quotient.classes.len * row_size);
     const live = try alloc.alloc(u8, 8);
     @memset(live, 0x5a);

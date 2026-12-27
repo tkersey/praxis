@@ -106,7 +106,7 @@ test "§7.5 invalid labels, descriptors and exhausted limits preserve the open p
     try equal(true, (try stream.step(3)).?);
 }
 
-test "§10.3 failed chunk and descriptor allocations can be retried without losing or duplicating input" {
+test "§10.3 failed chunk and descriptor allocations retry without losing or duplicating input" {
     var f = std.testing.FailingAllocator.init(alloc, .{});
     const stream = try w.Word.init(f.allocator(), .{});
     defer stream.deinit();

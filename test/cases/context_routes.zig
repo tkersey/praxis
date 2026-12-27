@@ -21,7 +21,9 @@ fn replay(decision: d.Decision, chooser: oracle.Chooser, disclosed: bool, lanes:
         var belief: u4 = 0;
         for (0..4) |candidate| {
             const same = if (chooser == .source) candidate / 2 == f else candidate % 2 == site;
-            if (same and (!disclosed or candidate == world)) belief |= @as(u4, 1) << @intCast(candidate);
+            if (same and (!disclosed or candidate == world)) {
+                belief |= @as(u4, 1) << @intCast(candidate);
+            }
         }
         try equal(belief, try decision.belief(own, revealed));
     }
@@ -59,7 +61,10 @@ fn twoBits(proto: Codec, lanes: u4) !void {
     try equal(@intFromBool(proto.read != .try_first), minimal_sends);
 
     for (0..8) |g| for (0..fallback + 1) |c| {
-        errdefer std.debug.print("mode {s}, grants {d}, credits {d}\n", .{ @tagName(proto.read), g, c });
+        errdefer std.debug.print(
+            "mode {s}, grants {d}, credits {d}\n",
+            .{ @tagName(proto.read), g, c },
+        );
         const have = d.Bundle{ .grants = @intCast(g), .credits = @intCast(c) };
         const menu = plan.offers(have);
         var reads: usize = 0;
@@ -95,8 +100,14 @@ fn twoBits(proto: Codec, lanes: u4) !void {
     };
 }
 
-test "§11.5 the 96 acquisition cases preserve all affordable first moves and every charged outcome" {
-    var proto = Codec{ .lane = .different, .read = .reliable, .read_cost = 1, .delegate_cost = 2, .public_lane = true };
+test "§11.5 96 acquisition cases preserve all affordable first moves and every charged outcome" {
+    var proto = Codec{
+        .lane = .different,
+        .read = .reliable,
+        .read_cost = 1,
+        .delegate_cost = 2,
+        .public_lane = true,
+    };
     try twoBits(proto, oracle.correct);
     proto.read = .may_deny;
     try twoBits(proto, oracle.correct);
@@ -105,7 +116,13 @@ test "§11.5 the 96 acquisition cases preserve all affordable first moves and ev
 }
 
 test "§11.5 changing the truth table and prices changes both chooser programs and denial costs" {
-    var proto = Codec{ .lane = .same, .read = .may_deny, .read_cost = 4, .delegate_cost = 3, .public_lane = true };
+    var proto = Codec{
+        .lane = .same,
+        .read = .may_deny,
+        .read_cost = 4,
+        .delegate_cost = 3,
+        .public_lane = true,
+    };
     try twoBits(proto, ~oracle.correct);
     proto.read = .reliable;
     try twoBits(proto, ~oracle.correct);
@@ -117,7 +134,15 @@ test "§11.5 changing the truth table and prices changes both chooser programs a
 
 test "§11.5 private observations can suffice at one chooser without any disclosure" {
     var limits = p.data.DerivationLimits{};
-    var proto = Codec{ .lane = .source, .read = .absent, .send = false, .delegate = false, .read_cost = 1, .delegate_cost = 3, .public_lane = true };
+    var proto = Codec{
+        .lane = .source,
+        .read = .absent,
+        .send = false,
+        .delegate = false,
+        .read_cost = 1,
+        .delegate_cost = 3,
+        .public_lane = true,
+    };
     const local = try p.compiler.context.compileRoutes(proto, &limits);
     const free = d.Bundle{ .grants = 0, .credits = 0 };
     const source_menu = local.offers(free);
@@ -187,7 +212,13 @@ test "§11.5 denial preserves every viable continuation even at zero cost" {
     try expect(!@hasDecl(d.Menu, "append"));
     try expect(!@hasDecl(d.Minima, "append"));
     var limits = p.data.DerivationLimits{};
-    const proto = Codec{ .public_lane = true, .lane = .site, .read = .may_deny, .read_cost = 0, .delegate_cost = 0 };
+    const proto = Codec{
+        .public_lane = true,
+        .lane = .site,
+        .read = .may_deny,
+        .read_cost = 0,
+        .delegate_cost = 0,
+    };
     const plan = try p.compiler.context.compileRoutes(proto, &limits);
     const menu = plan.offers(.{ .grants = 7, .credits = 0 });
     var plans: u8 = 0;
@@ -198,7 +229,9 @@ test "§11.5 denial preserves every viable continuation even at zero cost" {
             try equal(0, try route.charge(true));
             const denial = route.denied.?;
             try replay(denial, .site, route.need.grants & 2 != 0, 0b1010);
-            if (!denial.disclosed) try std.testing.expectError(error.InvalidObservation, denial.choose(1, 1));
+            if (!denial.disclosed) {
+                try std.testing.expectError(error.InvalidObservation, denial.choose(1, 1));
+            }
         }
     }
     try equal(0xf0, plans);

@@ -6,9 +6,11 @@ const equal = std.testing.expectEqual;
 const fails = std.testing.expectError;
 
 fn digest(comptime hex: *const [64]u8) [32]u8 {
-    var bytes: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&bytes, hex) catch unreachable;
-    return bytes;
+    return comptime blk: {
+        var bytes: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&bytes, hex) catch @compileError("invalid digest hex");
+        break :blk bytes;
+    };
 }
 
 const expected = check.Identity{
@@ -44,5 +46,9 @@ pub fn main(init: std.process.Init) !void {
         try fails(error.Finished, done.finish(0));
         try fails(error.Finished, done.finish(1));
     }
-    std.debug.print("After recovery, classifier 193 accepts abb and rejects bab. Classifier 59 accepts the same saved bab.\n", .{});
+    std.debug.print(
+        "After recovery, classifier 193 accepts abb and rejects bab. " ++
+            "Classifier 59 accepts the same saved bab.\n",
+        .{},
+    );
 }

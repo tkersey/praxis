@@ -42,7 +42,13 @@ const Partition = union(enum) {
     path: struct { len: usize, column: usize },
 };
 
-fn partition(alloc: Allocator, source: Source, order: Order, labels: []align(1) u32, limits: *Limits) !Partition {
+fn partition(
+    alloc: Allocator,
+    source: Source,
+    order: Order,
+    labels: []align(1) u32,
+    limits: *Limits,
+) !Partition {
     const n = labels.len;
     try limits.charge(0);
     const temp = try alloc.alignedAlloc(u32, .@"1", 2 * n);
@@ -148,7 +154,9 @@ pub fn propose(alloc: Allocator, source: Source, order: Order, limits: *Limits) 
     const choice = try partition(alloc, source, order, labels, limits);
     const messages = if (choice == .labels) choice.labels else n - 1;
     const cells = messages * source.columns;
-    if (choice == .path and choice.path.len > limits.max_proof_bytes / @sizeOf(u32)) return error.Exhausted;
+    if (choice == .path and choice.path.len > limits.max_proof_bytes / @sizeOf(u32)) {
+        return error.Exhausted;
+    }
     // Fund both outputs together before either allocation.
     try limits.charge(cells);
     if (choice == .path) try limits.charge(@as(u64, n) + choice.path.len);
@@ -158,7 +166,13 @@ pub fn propose(alloc: Allocator, source: Source, order: Order, limits: *Limits) 
 
 /// Takes ownership of the proposal on success. Only an obstruction replaces
 /// the temporary path in labels. A least partition is already final.
-pub fn emit(alloc: Allocator, source: Source, order: Order, proposal: Proposal, limits: *Limits) !Solution {
+pub fn emit(
+    alloc: Allocator,
+    source: Source,
+    order: Order,
+    proposal: Proposal,
+    limits: *Limits,
+) !Solution {
     const labels = proposal.labels;
     const n = labels.len;
     const cells = proposal.cells;

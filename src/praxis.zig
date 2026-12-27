@@ -21,26 +21,55 @@ pub const compiler = struct {
 
         pub const verifyRefinement = @import("simulation").refinement.verify;
 
-        pub fn compileRefinement(alloc: Allocator, source: []const data.context.Pair, limits: *data.DerivationLimits) !derive.refinement.Solution {
+        pub fn compileRefinement(
+            alloc: Allocator,
+            source: []const data.context.Pair,
+            limits: *data.DerivationLimits,
+        ) !derive.refinement.Solution {
             var prepared = try derive.refinement.build(alloc, source, limits);
             errdefer prepared.solution.deinit();
-            try @import("simulation").refinement.verifyWithin(alloc, source, prepared.solution.table, limits, prepared.work);
+            try @import("simulation").refinement.verifyWithin(
+                alloc,
+                source,
+                prepared.solution.table,
+                limits,
+                prepared.work,
+            );
             try limits.charge(0);
             return prepared.solution;
         }
 
-        pub fn verifySupport(alloc: Allocator, source: law.context.Support, table: data.context.SupportTable, order: law.context.Order, result: data.context.SupportResult, limits: *data.DerivationLimits) !void {
+        pub fn verifySupport(
+            alloc: Allocator,
+            source: law.context.Support,
+            table: data.context.SupportTable,
+            order: law.context.Order,
+            result: data.context.SupportResult,
+            limits: *data.DerivationLimits,
+        ) !void {
             try source.validateDimensions(limits);
             try @import("simulation").support.verify(alloc, source, table, order, result, limits);
         }
 
-        pub fn compileSupport(alloc: Allocator, source: law.context.Support, order: law.context.Order, limits: *data.DerivationLimits) !derive.support.Solution {
+        pub fn compileSupport(
+            alloc: Allocator,
+            source: law.context.Support,
+            order: law.context.Order,
+            limits: *data.DerivationLimits,
+        ) !derive.support.Solution {
             try source.validate(limits);
             const proof = @import("simulation").support;
             var solution = blk: {
                 const proposal = try derive.support.propose(alloc, source, order, limits);
                 errdefer alloc.free(proposal.labels);
-                try proof.prepare(source, proposal.labels, proposal.cells, order, proposal.pathLen(), limits);
+                try proof.prepare(
+                    source,
+                    proposal.labels,
+                    proposal.cells,
+                    order,
+                    proposal.pathLen(),
+                    limits,
+                );
                 break :blk try derive.support.emit(alloc, source, order, proposal, limits);
             };
             errdefer solution.deinit();
@@ -51,7 +80,13 @@ pub const compiler = struct {
 
         const verify = @import("simulation").context.verifyLate;
 
-        pub fn verifyLate(alloc: Allocator, source: law.context.Late, machine: data.Machine, classes: []const u32, limits: *data.DerivationLimits) !void {
+        pub fn verifyLate(
+            alloc: Allocator,
+            source: law.context.Late,
+            machine: data.Machine,
+            classes: []const u32,
+            limits: *data.DerivationLimits,
+        ) !void {
             _ = try verify(alloc, source, machine, classes, limits);
         }
 
@@ -87,7 +122,11 @@ pub const compiler = struct {
             return issueLate(false, alloc, source, limits);
         }
 
-        pub fn compileLateJoin(alloc: Allocator, source: law.context.Late, limits: *Limits) !JoinImage {
+        pub fn compileLateJoin(
+            alloc: Allocator,
+            source: law.context.Late,
+            limits: *Limits,
+        ) !JoinImage {
             return issueLate(true, alloc, source, limits);
         }
 
@@ -95,7 +134,14 @@ pub const compiler = struct {
             return @as(u64, std.mem.sliceAsBytes(m.states).len) + std.mem.sliceAsBytes(m.edges).len;
         }
 
-        fn verifyAndRefine(comptime join: bool, alloc: Allocator, source: law.context.Late, result: *const quotient.Result, limits: *Limits, peak: *usize) !?derive.action.Result {
+        fn verifyAndRefine(
+            comptime join: bool,
+            alloc: Allocator,
+            source: law.context.Late,
+            result: *const quotient.Result,
+            limits: *Limits,
+            peak: *usize,
+        ) !?derive.action.Result {
             const online = result.machine;
             const frontier = limits.max_frontier_bytes;
             defer limits.max_frontier_bytes = frontier;
@@ -106,7 +152,9 @@ pub const compiler = struct {
             peak.* = @max(peak.*, frontier - limits.max_frontier_bytes + verification);
             if (!join) return null;
             const compatible = try action_proof.compatible(alloc, online, limits);
-            peak.* = @max(peak.*, @as(usize, @intCast(held)) + (online.states.len - 1) * 2 * @sizeOf(u32));
+            const compat_bytes = @as(usize, @intCast(held)) +
+                (online.states.len - 1) * 2 * @sizeOf(u32);
+            peak.* = @max(peak.*, compat_bytes);
             if (compatible) return null;
             var actions = try derive.action.build(alloc, online, limits);
             errdefer actions.deinit();
@@ -115,11 +163,19 @@ pub const compiler = struct {
             if (graph > limits.max_frontier_bytes) return error.Exhausted;
             limits.max_frontier_bytes -= @intCast(graph);
             try action_proof.verify(alloc, online, actions.machine, limits);
-            peak.* = @max(peak.*, @as(usize, @intCast(held + graph + action_proof.frontierBytes(actions.machine))));
+            const refine_bytes: usize = @intCast(
+                held + graph + action_proof.frontierBytes(actions.machine),
+            );
+            peak.* = @max(peak.*, refine_bytes);
             return actions;
         }
 
-        fn issueLate(comptime join: bool, alloc: Allocator, source: law.context.Late, limits: *Limits) !(if (join) JoinImage else LateImage) {
+        fn issueLate(
+            comptime join: bool,
+            alloc: Allocator,
+            source: law.context.Late,
+            limits: *Limits,
+        ) !(if (join) JoinImage else LateImage) {
             try limits.charge(1 + 4 * @as(u64, @min(source.tables.len, 256)));
             const binding = if (join) try source.joinBinding() else try source.binding();
             var storage = derive.Workspace.init(alloc);
@@ -132,19 +188,27 @@ pub const compiler = struct {
                 var actions = try verifyAndRefine(join, scratch, source, &result, limits, &peak);
                 defer if (actions) |*owned| owned.deinit();
                 const machine = if (actions) |a| a.machine else result.machine;
-                try limits.charge(2 * @as(u64, machine.states.len) + 4 * @as(u64, machine.edges.len));
+                const encode_cost = 2 * @as(u64, machine.states.len) +
+                    4 * @as(u64, machine.edges.len);
+                try limits.charge(encode_cost);
                 const expected = try check.identity(machine, binding);
                 const bytes = try check.encode(scratch, machine, binding);
                 errdefer scratch.free(bytes);
                 try limits.charge(0);
-                break :built .{ .allocator = alloc, .bytes = bytes, .expected = if (join) .{ .identity = expected } else expected, .report = .{
-                    .raw_states = result.classes.len,
-                    .rounds = result.rounds.len,
-                    .states = machine.states.len,
-                    .edges = machine.edges.len,
-                    .proof_bytes = result.round_capacity * @sizeOf(quotient.Round) + result.rounds.len * std.mem.sliceAsBytes(result.classes).len,
-                    .frontier_bytes = peak,
-                } };
+                break :built .{
+                    .allocator = alloc,
+                    .bytes = bytes,
+                    .expected = if (join) .{ .identity = expected } else expected,
+                    .report = .{
+                        .raw_states = result.classes.len,
+                        .rounds = result.rounds.len,
+                        .states = machine.states.len,
+                        .edges = machine.edges.len,
+                        .proof_bytes = result.round_capacity * @sizeOf(quotient.Round) +
+                            result.rounds.len * std.mem.sliceAsBytes(result.classes).len,
+                        .frontier_bytes = peak,
+                    },
+                };
             };
             image.bytes = storage.keepBytes(image.bytes);
             return image;
@@ -156,7 +220,12 @@ pub const compiler = struct {
         entry: run.Entry,
     };
 
-    pub fn compileScope(alloc: @import("std").mem.Allocator, source: language.Scope, limits: data.DerivationLimits, out: []u8) !ScopedImage {
+    pub fn compileScope(
+        alloc: @import("std").mem.Allocator,
+        source: language.Scope,
+        limits: data.DerivationLimits,
+        out: []u8,
+    ) !ScopedImage {
         var budget = limits;
         var local: [512]u8 align(@alignOf(quotient.Round)) = undefined;
         var scratch = @import("std").heap.BufferFirstAllocator.init(&local, alloc);
@@ -169,7 +238,10 @@ pub const compiler = struct {
         try budget.charge(0);
         return .{
             .bytes = try check.encodeInto(machine, binding, out),
-            .entry = .{ .identity = id, .class = result.classes[@backingInt(language.Scope.State.paused)] },
+            .entry = .{
+                .identity = id,
+                .class = result.classes[@backingInt(language.Scope.State.paused)],
+            },
         };
     }
 
@@ -205,18 +277,35 @@ pub const compiler = struct {
             try self.verifyWithin(&budget);
         }
         fn verifyWithin(self: *const Product, budget: *data.DerivationLimits) !void {
-            try @import("simulation").verify(self.term, self.promise, self.binding, self.quotient.machine, self.quotient.classes, budget);
+            try @import("simulation").verify(
+                self.term,
+                self.promise,
+                self.binding,
+                self.quotient.machine,
+                self.quotient.classes,
+                budget,
+            );
         }
         pub fn identity(self: *const Product) !check.Identity {
             try self.verify();
             return check.identity(self.quotient.machine, self.binding);
         }
     };
-    pub fn compile(alloc: @import("std").mem.Allocator, term: language.Term, promise: language.Promise, limits: derive.quotient.Limits) !Product {
+    pub fn compile(
+        alloc: @import("std").mem.Allocator,
+        term: language.Term,
+        promise: language.Promise,
+        limits: derive.quotient.Limits,
+    ) !Product {
         var budget = limits;
         try budget.charge(1 + 2 * @as(u64, term.len));
         const binding = try term.binding(promise);
-        var product = Product{ .term = term, .promise = promise, .binding = binding, .quotient = try derive.emit.lower(alloc, term, promise, &budget) };
+        var product = Product{
+            .term = term,
+            .promise = promise,
+            .binding = binding,
+            .quotient = try derive.emit.lower(alloc, term, promise, &budget),
+        };
         errdefer product.deinit();
         try product.verifyWithin(&budget);
         return product;

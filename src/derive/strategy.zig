@@ -89,7 +89,9 @@ pub const Game = struct {
             for (remaining) |move| {
                 const key = view(move);
                 if (key < batch[0] or key > batch[batch.len - 1]) continue;
-                if (std.sort.binarySearch(u64, batch, key, compare) != null) return error.DuplicateView;
+                if (std.sort.binarySearch(u64, batch, key, compare) != null) {
+                    return error.DuplicateView;
+                }
             }
         }
     }
@@ -130,7 +132,9 @@ pub const Game = struct {
     fn prepare(self: Game, work: ?Workspace) Error!u64 {
         if (self.nodes.len == 0) return error.EmptyDomain;
         if (work) |w| {
-            if (w.bindings.len < self.moves.len or w.nodes.len < self.nodes.len) return error.InsufficientSpace;
+            if (w.bindings.len < self.moves.len or w.nodes.len < self.nodes.len) {
+                return error.InsufficientSpace;
+            }
         }
         var through: usize = 0;
         const total = self.programs(&through);
@@ -216,7 +220,13 @@ pub const Game = struct {
         return verdict;
     }
 
-    pub fn project(self: Game, index: u64, actor: Actor, work: Workspace, out: []Local) Error![]const Local {
+    pub fn project(
+        self: Game,
+        index: u64,
+        actor: Actor,
+        work: Workspace,
+        out: []Local,
+    ) Error![]const Local {
         _ = try self.inspect(index, work);
         var n: usize = 0;
         for (self.moves, 0..) |move, i| {
@@ -392,7 +402,13 @@ pub const Observation = struct {
         return worst + probe.price;
     }
 
-    fn bestStep(self: Observation, worlds: u64, probes: []const Probe, selected: u64, table: anytype) Step {
+    fn bestStep(
+        self: Observation,
+        worlds: u64,
+        probes: []const Probe,
+        selected: u64,
+        table: anytype,
+    ) Step {
         const actions = self.menu(worlds);
         if (actions != 0) return .{ .menu = actions };
         var result: Step = .impossible;
@@ -416,13 +432,25 @@ pub const Observation = struct {
         return table.steps[table.steps.len - 1];
     }
 
-    pub fn derive(self: Observation, worlds: u64, probes: []const Probe, selected: u64, steps: []Step) Error!Step {
+    pub fn derive(
+        self: Observation,
+        worlds: u64,
+        probes: []const Probe,
+        selected: u64,
+        steps: []Step,
+    ) Error!Step {
         const table = try self.prepare(worlds, probes, steps, .by_mask);
         if (selected >= bit(probes.len)) return error.InvalidProbe;
         return self.solve(probes, selected, table);
     }
 
-    pub fn policy(self: Observation, worlds: u64, probes: []const Probe, selected: u64, scratch: []Step) Error!Policy {
+    pub fn policy(
+        self: Observation,
+        worlds: u64,
+        probes: []const Probe,
+        selected: u64,
+        scratch: []Step,
+    ) Error!Policy {
         const table = try self.prepare(worlds, probes, scratch, .compact);
         if (selected >= bit(probes.len)) return error.InvalidProbe;
         _ = self.solve(probes, selected, table);
@@ -467,7 +495,13 @@ pub const Observation = struct {
             }
         };
 
-        fn constrainPeers(self: *Planner, probe: Probe, peers: *[64]u64, required: u64, excluded: u64) void {
+        fn constrainStep(
+            self: *Planner,
+            probe: Probe,
+            peers: *[64]u64,
+            required: u64,
+            excluded: u64,
+        ) u64 {
             var largest: u64 = 0;
             var seen: u64 = 0;
             for (probe.outcomes) |answer| {
@@ -481,19 +515,54 @@ pub const Observation = struct {
                 largest = @max(largest, child);
                 seen |= child;
             }
-            if (largest == 0) return;
+            if (largest == 0) return 0;
             var cover = largest;
             for (probe.outcomes) |answer| {
                 if (answer & largest == largest) cover = @max(cover, answer & self.active);
             }
             var rest = cover;
             while (rest != 0) : (rest &= rest - 1) peers[@ctz(rest)] &= cover;
-            var outside = seen & ~cover;
-            var skip = excluded;
-            while (outside != 0) : (outside &= outside - 1) {
-                const next = outside & -%outside;
-                self.constrainPeers(probe, peers, required | next, skip);
-                skip |= next;
+            return seen & ~cover;
+        }
+
+        fn constrainPeers(
+            self: *Planner,
+            probe: Probe,
+            peers: *[64]u64,
+            initial_required: u64,
+            initial_excluded: u64,
+        ) void {
+            const Frame = struct { required: u64, skip: u64, outside: u64 };
+            const first = self.constrainStep(probe, peers, initial_required, initial_excluded);
+            if (first == 0) return;
+            var stack: [65]Frame = undefined;
+            stack[0] = .{
+                .required = initial_required,
+                .skip = initial_excluded,
+                .outside = first,
+            };
+            var depth: usize = 1;
+            while (depth > 0) {
+                const frame = &stack[depth - 1];
+                if (frame.outside == 0) {
+                    depth -= 1;
+                    continue;
+                }
+                const next = frame.outside & -%frame.outside;
+                frame.outside &= frame.outside - 1;
+                const child_required = frame.required | next;
+                const child_excluded = frame.skip;
+                frame.skip |= next;
+                const child = self.constrainStep(probe, peers, child_required, child_excluded);
+                if (child != 0) {
+                    std.debug.assert(depth < stack.len);
+                    stack[depth] = .{
+                        .required = child_required,
+                        .skip = child_excluded,
+                        .outside = child,
+                    };
+                    depth += 1;
+                }
             }
         }
 
@@ -520,7 +589,10 @@ pub const Observation = struct {
                 const i = @ctz(remaining);
                 if (peers[i] & self.active != 0) self.active &= ~bit(i);
             }
-            self.cells.len = Policy.requiredSteps(self.active) catch unreachable;
+            std.debug.assert(self.active != 0);
+            const active_count = @popCount(self.active);
+            std.debug.assert(active_count < @bitSizeOf(usize));
+            self.cells.len = @as(usize, 1) << @intCast(active_count);
         }
 
         fn entry(self: *Planner, worlds: u64) *Cell {
@@ -551,7 +623,9 @@ pub const Observation = struct {
                 var left = self.possible;
                 while (left != 0) : (left &= left - 1) self.companions[@ctz(left)] |= other;
                 var right = other;
-                while (right != 0) : (right &= right - 1) self.companions[@ctz(right)] |= self.possible;
+                while (right != 0) : (right &= right - 1) {
+                    self.companions[@ctz(right)] |= self.possible;
+                }
                 self.possible |= other;
             }
         };
@@ -594,7 +668,10 @@ pub const Observation = struct {
 
         fn covered(self: *Planner, worlds: u64, probe: Probe, child: u64) bool {
             const choices = self.entry(child).fork.choices;
-            const direct = if (self.entry(child).fork.flags & all_immediate != 0) choices else self.immediate(child, choices);
+            const direct = if (self.entry(child).fork.flags & all_immediate != 0)
+                choices
+            else
+                self.immediate(child, choices);
             if (direct == 0) return false;
             var scanned: usize = 0;
             defer {
@@ -608,12 +685,67 @@ pub const Observation = struct {
                 if (other == 0 or other == child) continue;
                 const sibling = &self.entry(other).fork;
                 if (sibling.flags & (maximal_child | tested) != maximal_child) continue;
-                if (sibling.choices & ~direct == 0 and
-                    (other < child or sibling.choices != choices or sibling.flags & all_immediate == 0)) return true;
+                const covers = other < child or
+                    sibling.choices != choices or
+                    sibling.flags & all_immediate == 0;
+                if (sibling.choices & ~direct == 0 and covers) return true;
                 sibling.flags |= tested;
                 scanned = end;
             }
             return false;
+        }
+
+        fn propagateBranchChildren(
+            self: *Planner,
+            worlds: u64,
+            probe: Probe,
+            branch: *Branch,
+            count: usize,
+        ) void {
+            if (count > 1) {
+                for (probe.outcomes) |answer| {
+                    const child = answer & worlds;
+                    if (child == 0) continue;
+                    const state = self.entry(child);
+                    const child_mask = maximal_child | retained | discarded;
+                    if (state.fork.flags & child_mask != maximal_child) continue;
+                    state.fork.flags |= if (self.covered(worlds, probe, child))
+                        discarded
+                    else
+                        retained;
+                }
+            }
+            for (probe.outcomes) |answer| {
+                const child = answer & worlds;
+                if (child == 0) continue;
+                const state = self.entry(child);
+                const flags = state.fork.flags;
+                if (flags & maximal_child == 0) continue;
+                var choices = Choices{
+                    .first = state.fork.choices,
+                    .later = flags & may_follow != 0,
+                };
+                if (count > 1) {
+                    const cheapest = self.problem.bestStep(child, self.probes, choices.first, self);
+                    state.price.best = cheapest.cost().?;
+                }
+                state.price.spent = flags & unreachable_cost;
+                if (flags & discarded != 0) continue;
+                switch (branch.next) {
+                    .forward => |arrival| arrival.reach(state),
+                    .join => |*join| {
+                        if (count == 1) {
+                            const paired = join.possible | join.companions[@ctz(join.possible)];
+                            choices = self.choicesAt(child, branch, branch.live & ~paired);
+                        }
+                        const more = if (choices.later)
+                            self.arrivals(child, branch.live, branch.budget, .collect)
+                        else
+                            choices.first;
+                        join.combine(more);
+                    },
+                }
+            }
         }
 
         fn propagate(self: *Planner, worlds: u64, probe: Probe, action: union(enum) {
@@ -651,43 +783,12 @@ pub const Observation = struct {
                 const choices = self.choicesAt(child, action.branch, action.branch.live);
                 state.fork.choices = choices.first;
                 if (choices.later) state.fork.flags |= may_follow;
-                if (self.immediate(child, choices.first) == choices.first) state.fork.flags |= all_immediate;
+                if (self.immediate(child, choices.first) == choices.first) {
+                    state.fork.flags |= all_immediate;
+                }
             }
             if (count == 0) return;
-            if (count > 1) {
-                for (probe.outcomes) |answer| {
-                    const child = answer & worlds;
-                    if (child == 0) continue;
-                    const state = self.entry(child);
-                    if (state.fork.flags & (maximal_child | retained | discarded) != maximal_child) continue;
-                    state.fork.flags |= if (self.covered(worlds, probe, child)) discarded else retained;
-                }
-            }
-            const branch = action.branch;
-            for (probe.outcomes) |answer| {
-                const child = answer & worlds;
-                if (child == 0) continue;
-                const state = self.entry(child);
-                const flags = state.fork.flags;
-                if (flags & maximal_child == 0) continue;
-                var choices = Choices{ .first = state.fork.choices, .later = flags & may_follow != 0 };
-                if (count > 1) {
-                    const cheapest = self.problem.bestStep(child, self.probes, choices.first, self);
-                    state.price.best = cheapest.cost().?;
-                }
-                state.price.spent = flags & unreachable_cost;
-                if (flags & discarded != 0) continue;
-                switch (branch.next) {
-                    .forward => |arrival| arrival.reach(state),
-                    .join => |*join| {
-                        if (count == 1) {
-                            const paired = join.possible | join.companions[@ctz(join.possible)];
-                            choices = self.choicesAt(child, branch, branch.live & ~paired);
-                        }
-                        join.combine(if (choices.later) self.arrivals(child, branch.live, branch.budget, .collect) else choices.first);
-                    },
-                }
-            }
+            self.propagateBranchChildren(worlds, probe, action.branch, count);
         }
 
         const Candidate = struct {
@@ -703,9 +804,13 @@ pub const Observation = struct {
             self.cells[0].uses = .{};
             for (self.probes, 0..) |probe, i| {
                 if (live & bit(i) == 0) continue;
-                for (probe.outcomes) |answer| self.entry(answer & self.active).uses.covering |= bit(i);
+                for (probe.outcomes) |answer| {
+                    self.entry(answer & self.active).uses.covering |= bit(i);
+                }
                 for (self.probes, 0..) |other, j| {
-                    if (i != j and live & bit(j) != 0 and probe.price <= other.price) self.incompatible[i] |= bit(j);
+                    if (i != j and live & bit(j) != 0 and probe.price <= other.price) {
+                        self.incompatible[i] |= bit(j);
+                    }
                 }
             }
             var slot = self.cells.len - 1;
@@ -784,23 +889,46 @@ pub const Observation = struct {
             }
         }
 
-        fn priorExclusions(priors: []const Alternative, required: u64, available: u64, blocked: u64, found: ?*u64) u64 {
-            if (priors.len == 0) return blocked;
-            const first = priors[0].probes;
-            const change = first ^ priors[priors.len - 1].probes;
-            const prefix = if (change == 0) first else first & ~((std.math.floorPowerOfTwo(u64, change) << 1) - 1);
-            if (prefix & (~available | blocked) != 0) return blocked;
-            const missing = prefix & ~required;
-            if (@popCount(missing) > 1) return blocked;
-            if (change == 0) {
-                if (missing != 0) return blocked | missing;
-                if (found) |out| out.* = first;
-                return impossible;
+        fn priorExclusions(
+            initial_priors: []const Alternative,
+            required: u64,
+            available: u64,
+            initial_blocked: u64,
+            found: ?*u64,
+        ) u64 {
+            if (initial_priors.len == 0) return initial_blocked;
+            var stack: [65][]const Alternative = undefined;
+            stack[0] = initial_priors;
+            var depth: usize = 1;
+            var blocked = initial_blocked;
+            while (depth > 0) {
+                depth -= 1;
+                const priors = stack[depth];
+                if (priors.len == 0) continue;
+                const first = priors[0].probes;
+                const change = first ^ priors[priors.len - 1].probes;
+                const prefix = if (change == 0)
+                    first
+                else
+                    first & ~((std.math.floorPowerOfTwo(u64, change) << 1) - 1);
+                if (prefix & (~available | blocked) != 0) continue;
+                const missing = prefix & ~required;
+                if (@popCount(missing) > 1) continue;
+                if (change == 0) {
+                    if (missing != 0) {
+                        blocked |= missing;
+                        continue;
+                    }
+                    if (found) |out| out.* = first;
+                    return impossible;
+                }
+                const mid = priors.len / 2;
+                std.debug.assert(depth + 2 <= stack.len);
+                stack[depth] = priors[mid..];
+                stack[depth + 1] = priors[0..mid];
+                depth += 2;
             }
-            const mid = priors.len / 2;
-            const left = priorExclusions(priors[0..mid], required, available, blocked, found);
-            if (left == impossible) return impossible;
-            return priorExclusions(priors[mid..], required, available, left, found);
+            return blocked;
         }
 
         fn forbidden(self: *Planner, required: u64, available: u64) u64 {
@@ -811,7 +939,13 @@ pub const Observation = struct {
             return priorExclusions(self.output[0..self.count], required, available, result, null);
         }
 
-        fn obligations(self: *Planner, worlds: u64, choices: u64, required: u64, available: u64) Bounds {
+        fn obligations(
+            self: *Planner,
+            worlds: u64,
+            choices: u64,
+            required: u64,
+            available: u64,
+        ) Bounds {
             if (choices == 0) return terminal;
             var common = Bounds{ .required = bit(self.probes.len) - 1, .forbidden = impossible };
             var remaining = choices;
@@ -828,7 +962,13 @@ pub const Observation = struct {
             return common;
         }
 
-        fn arrivals(self: *Planner, start: u64, selected: u64, budget: u64, comptime mode: enum { price, collect, record }) u64 {
+        fn arrivals(
+            self: *Planner,
+            start: u64,
+            selected: u64,
+            budget: u64,
+            comptime mode: enum { price, collect, record },
+        ) u64 {
             self.entry(start).price.spent = 0;
             var pending: usize = 1;
             var live: u64 = 0;
@@ -865,37 +1005,56 @@ pub const Observation = struct {
             return live;
         }
 
-        fn affordable(self: *Planner, required: u64, selected: u64, initial: bool) ?Candidate {
-            if (@popCount(selected) < 2) return null;
-            self.visited += 1;
-            var worlds: u64 = 0;
-            while (worlds != self.active) {
-                worlds = (worlds -% self.active) & self.active;
-                const step = self.problem.bestStep(worlds, self.probes, selected, self);
-                self.entry(worlds).* = .{ .price = .{ .best = step.cost() orelse unreachable_cost, .spent = unreachable_cost } };
+        fn affordable(
+            self: *Planner,
+            initial_required: u64,
+            initial_selected: u64,
+            initial_pass: bool,
+        ) ?Candidate {
+            var required = initial_required;
+            var selected = initial_selected;
+            var initial = initial_pass;
+            for (0..65) |_| {
+                if (@popCount(selected) < 2) return null;
+                self.visited += 1;
+                var worlds: u64 = 0;
+                while (worlds != self.active) {
+                    worlds = (worlds -% self.active) & self.active;
+                    const step = self.problem.bestStep(worlds, self.probes, selected, self);
+                    self.entry(worlds).* = .{ .price = .{
+                        .best = step.cost() orelse unreachable_cost,
+                        .spent = unreachable_cost,
+                    } };
+                }
+                const root = self.entry(self.active);
+                const cost = root.cost() orelse return null;
+                if (cost > self.ceiling) return null;
+                var live = selected;
+                if (initial) {
+                    var companions: [63]u64 = @splat(0);
+                    live = self.arrivals(self.active, selected, self.ceiling, .price);
+                    self.indexCompanions(live, &companions);
+                    const rec = self.arrivals(self.active, live, self.ceiling, .record);
+                    live = self.indexRefinements(rec, &companions);
+                } else live = self.arrivals(self.active, selected, self.ceiling, .record);
+                if (required & ~live != 0) return null;
+                worlds = 0;
+                while (worlds != self.active) {
+                    worlds = (worlds -% self.active) & self.active;
+                    const state = self.entry(worlds);
+                    const choices = state.uses.choices & live;
+                    state.* = .{ .bounds = self.obligations(worlds, choices, required, live) };
+                }
+                if (root.bounds.forbidden == impossible) return null;
+                const remaining = live & ~root.bounds.forbidden;
+                if (remaining == live) {
+                    return .{ .probes = live, .mandatory = root.bounds.required, .cost = cost };
+                }
+                required |= root.bounds.required;
+                selected = remaining;
+                initial = false;
             }
-            const root = self.entry(self.active);
-            const cost = root.cost() orelse return null;
-            if (cost > self.ceiling) return null;
-            var live = selected;
-            if (initial) {
-                var companions: [63]u64 = @splat(0);
-                live = self.arrivals(self.active, selected, self.ceiling, .price);
-                self.indexCompanions(live, &companions);
-                live = self.indexRefinements(self.arrivals(self.active, live, self.ceiling, .record), &companions);
-            } else live = self.arrivals(self.active, selected, self.ceiling, .record);
-            if (required & ~live != 0) return null;
-            worlds = 0;
-            while (worlds != self.active) {
-                worlds = (worlds -% self.active) & self.active;
-                const state = self.entry(worlds);
-                const bounds = self.obligations(worlds, state.uses.choices & live, required, live);
-                state.* = .{ .bounds = bounds };
-            }
-            if (root.bounds.forbidden == impossible) return null;
-            const remaining = live & ~root.bounds.forbidden;
-            if (remaining != live) return self.affordable(required | root.bounds.required, remaining, false);
-            return .{ .probes = live, .mandatory = root.bounds.required, .cost = cost };
+            return null;
         }
 
         fn emit(self: *Planner, probes: u64, cost: u64) void {
@@ -967,29 +1126,110 @@ pub const Observation = struct {
             return best;
         }
 
-        fn block(self: *Planner, fixed: u64, optional: u64, known: ?Candidate) void {
-            var required = fixed;
-            if (required >= self.cutoff) return;
-            const excluded = self.forbidden(required, required | optional);
-            if (excluded == impossible) return;
-            var upper = required | (optional & ~excluded);
-            while (upper >= self.cutoff) {
-                const highest = std.math.floorPowerOfTwo(u64, upper & ~required);
-                if (required | highest < self.cutoff) break;
-                upper ^= highest;
+        fn block(
+            self: *Planner,
+            initial_fixed: u64,
+            initial_optional: u64,
+            initial_known: ?Candidate,
+        ) void {
+            const Frame = struct { fixed: u64, optional: u64, known: ?Candidate };
+            var stack: [65]Frame = undefined;
+            stack[0] = .{
+                .fixed = initial_fixed,
+                .optional = initial_optional,
+                .known = initial_known,
+            };
+            var depth: usize = 1;
+            while (depth > 0) {
+                depth -= 1;
+                const frame = stack[depth];
+                var required = frame.fixed;
+                if (required >= self.cutoff) continue;
+                const excluded = self.forbidden(required, required | frame.optional);
+                if (excluded == impossible) continue;
+                var upper = required | (frame.optional & ~excluded);
+                while (upper >= self.cutoff) {
+                    const highest = std.math.floorPowerOfTwo(u64, upper & ~required);
+                    if (required | highest < self.cutoff) break;
+                    upper ^= highest;
+                }
+                const live = if (frame.known != null and frame.known.?.probes == upper)
+                    frame.known.?
+                else
+                    self.affordable(required, upper, false) orelse continue;
+                required |= live.mandatory;
+                if (required >= self.cutoff) continue;
+                if (self.forbidden(required, live.probes) == impossible) continue;
+                const extra = live.probes & ~required;
+                if (extra == 0) {
+                    self.emit(required, live.cost);
+                    continue;
+                }
+                const split = self.choose(live.probes, extra);
+                const rest = extra ^ split;
+                std.debug.assert(depth + 2 <= stack.len);
+                stack[depth] = .{ .fixed = required | split, .optional = rest, .known = live };
+                stack[depth + 1] = .{ .fixed = required, .optional = rest, .known = null };
+                depth += 2;
             }
-            const live = if (known != null and known.?.probes == upper)
-                known.?
-            else
-                self.affordable(required, upper, false) orelse return;
-            required |= live.mandatory;
-            if (required >= self.cutoff or self.forbidden(required, live.probes) == impossible) return;
-            const extra = live.probes & ~required;
-            if (extra == 0) return self.emit(required, live.cost);
-            const split = self.choose(live.probes, extra);
-            const rest = extra ^ split;
-            self.block(required, rest, null);
-            self.block(required | split, rest, live);
+        }
+
+        fn scanProbes(
+            self: *Planner,
+            worlds: u64,
+            limit: u64,
+        ) struct { singles: u64, available: u64 } {
+            var singles: u64 = 0;
+            var unresolved: u64 = 0;
+            var available: u64 = 0;
+            scan: for (self.probes, 0..) |probe, i| {
+                if (bit(i) >= limit) break;
+                if (probe.price > self.ceiling) continue;
+                var resolves = true;
+                for (probe.outcomes) |answer| {
+                    const child = answer & worlds;
+                    if (child == worlds) continue :scan;
+                    if (child != 0 and self.problem.menu(child) == 0) resolves = false;
+                }
+                if (resolves) {
+                    self.visited += 1;
+                    if (@popCount(singles) == self.output.len) {
+                        self.cutoff = bit(i);
+                        break;
+                    }
+                    singles |= bit(i);
+                } else {
+                    var earlier = unresolved;
+                    while (earlier != 0) : (earlier &= earlier - 1) {
+                        const j = @ctz(earlier);
+                        const pair = bit(i) | bit(j);
+                        if (pair >= limit) break;
+                        if (self.probes[j].price <= self.ceiling - probe.price) available |= pair;
+                    }
+                    unresolved |= bit(i);
+                }
+            }
+            return .{ .singles = singles, .available = available };
+        }
+
+        fn run(self: *Planner, worlds: u64, limit: u64, steps: []Step) void {
+            const scanned = self.scanProbes(worlds, limit);
+            if (scanned.available != 0) {
+                self.reduceWorlds(scanned.available);
+                const used = @divCeil(std.mem.sliceAsBytes(self.cells).len, @sizeOf(Step));
+                defer @memset(steps[0..used], .impossible);
+                if (self.affordable(0, scanned.available, true)) |live| {
+                    self.block(0, live.probes, live);
+                    for (self.substitutes, 0..) |source, i| {
+                        if (source != 0) self.expand(source, bit(i));
+                    }
+                }
+            }
+            var singles = scanned.singles;
+            while (singles != 0) : (singles &= singles - 1) {
+                const i = @ctz(singles);
+                self.emit(bit(i), self.probes[i].price);
+            }
         }
     };
 
@@ -1020,12 +1260,18 @@ pub const Observation = struct {
         var active = worlds;
         while (active != 0) : (active &= active - 1) {
             if (self.allowed[@ctz(active)] == 0) {
-                return .{ .alternatives = output[0..0], .checked = limit, .total = total, .visited = 1 };
+                return .{
+                    .alternatives = output[0..0],
+                    .checked = limit,
+                    .total = total,
+                    .visited = 1,
+                };
             }
         }
         const bytes = std.mem.sliceAsBytes(table.steps);
         comptime std.debug.assert(@sizeOf(Planner.Cell) <= @sizeOf(Step));
-        const cells = std.mem.bytesAsSlice(Planner.Cell, bytes[0 .. table.steps.len * @sizeOf(Planner.Cell)]);
+        const cell_bytes = table.steps.len * @sizeOf(Planner.Cell);
+        const cells = std.mem.bytesAsSlice(Planner.Cell, bytes[0..cell_bytes]);
         var planner = Planner{
             .problem = self,
             .probes = probes,
@@ -1036,53 +1282,14 @@ pub const Observation = struct {
             .cutoff = limit,
             .visited = 1,
         };
-        var singles: u64 = 0;
-        var unresolved: u64 = 0;
-        var available: u64 = 0;
-        scan: for (probes, 0..) |probe, i| {
-            if (bit(i) >= limit) break;
-            if (probe.price > ceiling) continue;
-            var resolves = true;
-            for (probe.outcomes) |answer| {
-                const child = answer & worlds;
-                if (child == worlds) continue :scan;
-                if (child != 0 and self.menu(child) == 0) resolves = false;
-            }
-            if (resolves) {
-                planner.visited += 1;
-                if (@popCount(singles) == output.len) {
-                    planner.cutoff = bit(i);
-                    break;
-                }
-                singles |= bit(i);
-            } else {
-                var earlier = unresolved;
-                while (earlier != 0) : (earlier &= earlier - 1) {
-                    const j = @ctz(earlier);
-                    const pair = bit(i) | bit(j);
-                    if (pair >= limit) break;
-                    if (probes[j].price <= ceiling - probe.price) available |= pair;
-                }
-                unresolved |= bit(i);
-            }
-        }
-        if (available != 0) {
-            planner.reduceWorlds(available);
-            const used = @divCeil(std.mem.sliceAsBytes(planner.cells).len, @sizeOf(Step));
-            defer @memset(table.steps[0..used], .impossible);
-            if (planner.affordable(0, available, true)) |live| {
-                planner.block(0, live.probes, live);
-                for (planner.substitutes, 0..) |source, i| {
-                    if (source != 0) planner.expand(source, bit(i));
-                }
-            }
-        }
-        while (singles != 0) : (singles &= singles - 1) {
-            const i = @ctz(singles);
-            planner.emit(bit(i), probes[i].price);
-        }
+        planner.run(worlds, limit, table.steps);
         const choices = output[0..planner.count];
         std.mem.sort(Alternative, choices, {}, Alternative.before);
-        return .{ .alternatives = choices, .checked = planner.cutoff, .total = total, .visited = planner.visited };
+        return .{
+            .alternatives = choices,
+            .checked = planner.cutoff,
+            .total = total,
+            .visited = planner.visited,
+        };
     }
 };

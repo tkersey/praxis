@@ -46,7 +46,8 @@ pub const Late = struct {
             var digits: [4]u8 = undefined;
             for (0..2) |letter| {
                 for (0..self.controls) |control| {
-                    digits[letter * self.controls + control] = self.digit(id, @intCast(letter), @intCast(control));
+                    const slot = letter * self.controls + control;
+                    digits[slot] = self.digit(id, @intCast(letter), @intCast(control));
                 }
             }
             hash.update(digits[0 .. 2 * self.controls]);
@@ -66,9 +67,19 @@ pub const Support = struct {
     /// row has a supported cell, either here or during decoder validation.
     pub fn validateDimensions(self: Support, limits: *data.DerivationLimits) !void {
         try limits.charge(1);
-        if (self.columns == 0 or self.answers.len == 0 or self.answers.len % self.columns != 0) return error.InvalidSupport;
+        if (self.columns == 0 or
+            self.answers.len == 0 or
+            self.answers.len % self.columns != 0)
+        {
+            return error.InvalidSupport;
+        }
         const n = self.answers.len / self.columns;
-        if (n > std.math.maxInt(u32) or n > limits.max_states or self.answers.len > limits.max_edges) return error.Exhausted;
+        if (n > std.math.maxInt(u32) or
+            n > limits.max_states or
+            self.answers.len > limits.max_edges)
+        {
+            return error.Exhausted;
+        }
     }
 
     pub fn validate(self: Support, limits: *data.DerivationLimits) !void {

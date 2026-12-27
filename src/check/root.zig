@@ -31,6 +31,8 @@ const Writer = struct {
     offset: usize = 0,
 
     fn init(kind: Kind, size: usize, out: ?[]u8) Writer {
+        std.debug.assert(size >= header_size);
+        if (out) |buf| std.debug.assert(buf.len == size);
         var w = Writer{ .out = out };
         w.put("PRAX");
         w.int(u16, d.catalog.version);
@@ -42,7 +44,10 @@ const Writer = struct {
 
     fn put(w: *Writer, bytes: []const u8) void {
         w.hash.update(bytes);
-        if (w.out) |out| @memcpy(out[w.offset..][0..bytes.len], bytes);
+        if (w.out) |out| {
+            std.debug.assert(w.offset + bytes.len <= out.len);
+            @memcpy(out[w.offset..][0..bytes.len], bytes);
+        }
         w.offset += bytes.len;
     }
 
@@ -57,6 +62,9 @@ const Writer = struct {
         if (w.out) |out| {
             std.debug.assert(w.offset == out.len);
             @memcpy(out[16..header_size], &digest);
+            std.debug.assert(std.mem.eql(u8, out[0..4], "PRAX"));
+            std.debug.assert(read(u64, out, 8) == out.len - header_size);
+            std.debug.assert(std.mem.eql(u8, out[16..header_size], &digest));
         }
         return digest;
     }
@@ -76,6 +84,11 @@ fn envelope(kind: Kind, bytes: []const u8) !Digest {
     hash.update(bytes[header_size..]);
     const digest = hash.finalResult();
     if (!std.mem.eql(u8, bytes[16..header_size], &digest)) return error.BadDigest;
+    std.debug.assert(std.mem.eql(u8, bytes[0..4], "PRAX"));
+    std.debug.assert(read(u16, bytes, 4) == d.catalog.version);
+    std.debug.assert(read(u16, bytes, 6) == @backingInt(kind));
+    std.debug.assert(read(u64, bytes, 8) == bytes.len - header_size);
+    std.debug.assert(std.mem.eql(u8, bytes[16..header_size], &digest));
     return digest;
 }
 
@@ -121,6 +134,9 @@ pub fn encodedSize(machine: d.Machine) !usize {
 }
 
 fn emit(machine: d.Machine, binding: Digest, size: usize, out: ?[]u8) Identity {
+    std.debug.assert(machine.states.len > 0);
+    std.debug.assert(machine.edges.len == machine.states.len * machine.action_count);
+    std.debug.assert(size >= state_offset);
     var w = Writer.init(.runtime, size, out);
     w.int(u16, finite_profile);
     w.put(&binding);
@@ -135,7 +151,14 @@ fn emit(machine: d.Machine, binding: Digest, size: usize, out: ?[]u8) Identity {
         w.int(u32, edge.output);
         w.int(u32, edge.target);
     }
-    return .{ .binding = binding, .digest = w.finish() };
+    const id = Identity{ .binding = binding, .digest = w.finish() };
+    if (out) |bytes| {
+        std.debug.assert(bytes.len == size);
+        std.debug.assert(read(u16, bytes, 6) == @backingInt(Kind.runtime));
+        std.debug.assert(std.mem.eql(u8, bytes[binding_offset..payload_offset], &id.binding));
+        std.debug.assert(std.mem.eql(u8, bytes[16..header_size], &id.digest));
+    }
+    return id;
 }
 
 pub fn identity(machine: d.Machine, binding: Digest) !Identity {
@@ -181,7 +204,10 @@ const Storage = struct {
     fn rows(self: *const Storage) struct { states: []d.State, edges: []d.Edge } {
         const bytes = aligned(self.allocation);
         const states: [*]d.State = @ptrCast(bytes[@sizeOf(Storage)..].ptr);
-        const edges: [*]d.Edge = if (self.action_count == 0) &.{} else @ptrCast(states + self.state_count);
+        const edges: [*]d.Edge = if (self.action_count == 0)
+            &.{}
+        else
+            @ptrCast(states + self.state_count);
         return .{
             .states = states[0..self.state_count],
             .edges = edges[0 .. self.state_count * self.action_count],
@@ -210,8 +236,19 @@ pub const CheckedPlan = opaque {
     }
 };
 
-pub fn admit(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Limits) !*const CheckedPlan {
-    return admitWithin(alloc, bytes, expected, limits, std.math.maxInt(usize)) catch |err| switch (err) {
+pub fn admit(
+    alloc: Allocator,
+    bytes: []const u8,
+    expected: Identity,
+    limits: Limits,
+) !*const CheckedPlan {
+    return admitWithin(
+        alloc,
+        bytes,
+        expected,
+        limits,
+        std.math.maxInt(usize),
+    ) catch |err| switch (err) {
         error.Exhausted => unreachable,
         else => |e| return e,
     };
@@ -219,21 +256,32 @@ pub fn admit(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Li
 
 /// A consumer can bound the number of rows it has resources to use.
 /// Keep that budget separate from format limits and identity failures.
-pub fn admitWithin(alloc: Allocator, bytes: []const u8, expected: Identity, limits: Limits, state_budget: usize) !*const CheckedPlan {
+pub fn admitWithin(
+    alloc: Allocator,
+    bytes: []const u8,
+    expected: Identity,
+    limits: Limits,
+    state_budget: usize,
+) !*const CheckedPlan {
     if (bytes.len > limits.max_bytes) return error.LimitExceeded;
     const digest = try envelope(.runtime, bytes);
     if (bytes.len < state_offset) return error.Malformed;
     if (read(u16, bytes, header_size) != finite_profile) return error.Unsupported;
     const actions = read(u16, bytes, payload_offset);
     const layout = try Layout.init(read(u64, bytes, state_count_offset), actions);
-    if (layout.states > limits.max_states or layout.edges > limits.max_edges) return error.LimitExceeded;
+    if (layout.states > limits.max_states or layout.edges > limits.max_edges) {
+        return error.LimitExceeded;
+    }
     if (layout.size != bytes.len or read(u64, bytes, layout.edge_offset - 8) != layout.edges)
         return error.InvalidShape;
     for (0..layout.edges) |i| {
         if (read(u32, bytes, layout.edge_offset + edge_size * i + 4) >= layout.states)
             return error.InvalidClass;
     }
-    const actual = Identity{ .binding = bytes[binding_offset..payload_offset].*, .digest = digest };
+    const actual = Identity{
+        .binding = bytes[binding_offset..payload_offset].*,
+        .digest = digest,
+    };
     if (!actual.eql(expected)) return error.WrongPlan;
     if (layout.states > state_budget) return error.Exhausted;
 
@@ -255,6 +303,10 @@ pub fn admitWithin(alloc: Allocator, bytes: []const u8, expected: Identity, limi
         const at = layout.edge_offset + edge_size * i;
         edge.* = .{ .output = read(u32, bytes, at), .target = read(u32, bytes, at + 4) };
     }
+    std.debug.assert(owner.id.eql(expected));
+    std.debug.assert(rows.states.len == layout.states);
+    std.debug.assert(rows.edges.len == layout.edges);
+    std.debug.assert(rows.states.len <= state_budget);
     return @ptrCast(owner);
 }
 
@@ -272,7 +324,8 @@ pub const CutImage = struct {
 
     pub fn write(self: CutImage, out: []u8) ![]const u8 {
         if (out.len < size) return error.ShortOutput;
-        var w = Writer.init(.guest_cut, size, out[0..size]);
+        const dest = out[0..size];
+        var w = Writer.init(.guest_cut, size, dest);
         w.int(u16, finite_profile);
         w.put(&self.id.binding);
         w.int(u16, @backingInt(Kind.runtime));
@@ -281,18 +334,23 @@ pub const CutImage = struct {
         w.int(u16, self.phase);
         w.int(u16, payload_tag);
         w.int(u32, self.class);
-        _ = w.finish();
-        return out[0..size];
+        const cut_digest = w.finish();
+        std.debug.assert(dest.len == size);
+        std.debug.assert(read(u16, dest, 6) == @backingInt(Kind.guest_cut));
+        std.debug.assert(std.mem.eql(u8, dest[16..header_size], &cut_digest));
+        std.debug.assert(std.mem.eql(u8, dest[binding_offset..payload_offset], &self.id.binding));
+        std.debug.assert(std.mem.eql(u8, dest[digest_offset..phase_offset], &self.id.digest));
+        return dest;
     }
 
     pub fn parse(bytes: []const u8) !CutImage {
         if (bytes.len != size) return error.Malformed;
-        _ = try envelope(.guest_cut, bytes);
+        const cut_digest = try envelope(.guest_cut, bytes);
         if (read(u16, bytes, header_size) != finite_profile or
             read(u16, bytes, payload_offset + 2) != d.catalog.version or
             read(u16, bytes, tag_offset) != payload_tag) return error.Unsupported;
         if (read(u16, bytes, payload_offset) != @backingInt(Kind.runtime)) return error.WrongKind;
-        return .{
+        const cut = CutImage{
             .id = .{
                 .binding = bytes[binding_offset..payload_offset].*,
                 .digest = bytes[digest_offset..phase_offset].*,
@@ -300,5 +358,10 @@ pub const CutImage = struct {
             .phase = read(u16, bytes, phase_offset),
             .class = read(u32, bytes, class_offset),
         };
+        std.debug.assert(bytes.len == size);
+        std.debug.assert(std.mem.eql(u8, bytes[16..header_size], &cut_digest));
+        std.debug.assert(std.mem.eql(u8, bytes[binding_offset..payload_offset], &cut.id.binding));
+        std.debug.assert(std.mem.eql(u8, bytes[digest_offset..phase_offset], &cut.id.digest));
+        return cut;
     }
 };

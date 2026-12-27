@@ -18,7 +18,14 @@ pub const Status = union(enum) {
     waiting,
     returned: u1,
 };
-pub const Error = law.Error || error{ Duplicate, Blocked, Incomplete, Conflict, InvalidRecord, NoSpace };
+pub const Error = law.Error || error{
+    Duplicate,
+    Blocked,
+    Incomplete,
+    Conflict,
+    InvalidRecord,
+    NoSpace,
+};
 pub const record_size = law.max_ops + 9;
 pub const Residual = struct {
     term: Term,
@@ -36,7 +43,9 @@ pub const Residual = struct {
         const port = try law.derive(self.term);
         const x = self.first orelse {
             if (self.reply != null) return error.Incomplete;
-            if (self.second) |y| return .{ .missing_first = @intCast(port.bindSecond(y, self.allowed)) };
+            if (self.second) |y| {
+                return .{ .missing_first = @intCast(port.bindSecond(y, self.allowed)) };
+            }
             return .missing_both;
         };
         const y = self.second orelse {
@@ -83,13 +92,29 @@ pub const Residual = struct {
     }
 
     pub fn restore(bytes: []const u8) Error!Residual {
-        if (bytes.len < 9 or !std.mem.eql(u8, bytes[0..4], "PXB1") or bytes[4] > 15 or bytes[5] > 4 or bytes[6] > 4 or bytes[7] > 2 or bytes[8] > law.max_ops or bytes.len != 9 + bytes[8]) return error.InvalidRecord;
+        if (bytes.len < 9 or
+            !std.mem.eql(u8, bytes[0..4], "PXB1") or
+            bytes[4] > 15 or
+            bytes[5] > 4 or
+            bytes[6] > 4 or
+            bytes[7] > 2 or
+            bytes[8] > law.max_ops or
+            bytes.len != 9 + bytes[8])
+        {
+            return error.InvalidRecord;
+        }
         var term = Term{ .len = bytes[8] };
         for (bytes[9..], 0..) |tag, i| {
             if (tag < 1 or tag > @backingInt(Op.either)) return error.InvalidRecord;
             term.code[i] = @fromBackingInt(@intCast(tag));
         }
-        const out = Residual{ .term = term, .allowed = @intCast(bytes[4]), .first = if (bytes[5] == 4) null else @intCast(bytes[5]), .second = if (bytes[6] == 4) null else @intCast(bytes[6]), .reply = if (bytes[7] == 2) null else @intCast(bytes[7]) };
+        const out = Residual{
+            .term = term,
+            .allowed = @intCast(bytes[4]),
+            .first = if (bytes[5] == 4) null else @intCast(bytes[5]),
+            .second = if (bytes[6] == 4) null else @intCast(bytes[6]),
+            .reply = if (bytes[7] == 2) null else @intCast(bytes[7]),
+        };
         _ = try out.status();
         return out;
     }

@@ -15,10 +15,18 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 2) return error.ExpectedTrustedFixturePath;
     const plan_offset = 64 + run.cut_size;
     const limits = check.Limits{};
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], init.gpa, .limited(plan_offset + limits.max_bytes));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(
+        init.io,
+        args[1],
+        init.gpa,
+        .limited(plan_offset + limits.max_bytes),
+    );
     defer init.gpa.free(bytes);
     if (bytes.len <= plan_offset) return error.IncompleteCheckpoint;
-    const trusted_producer_identity = check.Identity{ .binding = bytes[0..32].*, .digest = bytes[32..64].* };
+    const trusted_producer_identity = check.Identity{
+        .binding = bytes[0..32].*,
+        .digest = bytes[32..64].*,
+    };
     const plan = try check.admit(init.gpa, bytes[plan_offset..], trusted_producer_identity, limits);
     defer plan.deinit();
 

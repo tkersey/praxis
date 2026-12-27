@@ -5,15 +5,29 @@ const CheckWork = d.context.Refinement.CheckWork;
 const invalid = error.InvalidCertificate;
 
 /// Check the exact image both ways, then replay its canonical local ranks.
-pub fn verify(alloc: std.mem.Allocator, source: []const Pair, table: d.context.Refinement, limits: *d.DerivationLimits) !void {
+pub fn verify(
+    alloc: std.mem.Allocator,
+    source: []const Pair,
+    table: d.context.Refinement,
+    limits: *d.DerivationLimits,
+) !void {
     return verifyWithin(alloc, source, table, limits, null);
 }
 
-pub fn verifyWithin(alloc: std.mem.Allocator, source: []const Pair, table: d.context.Refinement, limits: *d.DerivationLimits, prepared: ?CheckWork) !void {
+pub fn verifyWithin(
+    alloc: std.mem.Allocator,
+    source: []const Pair,
+    table: d.context.Refinement,
+    limits: *d.DerivationLimits,
+    prepared: ?CheckWork,
+) !void {
     const image = table.image;
     if (image.len == 0 or image.len > source.len or image.len != table.joint_count) return invalid;
     if (source.len > limits.max_edges or image.len > limits.max_states or
-        image.len > std.math.maxInt(u32) or image.len > limits.max_frontier_bytes) return error.Exhausted;
+        image.len > std.math.maxInt(u32) or image.len > limits.max_frontier_bytes)
+    {
+        return error.Exhausted;
+    }
 
     const work = prepared orelse try d.context.Refinement.admitCheck(source, image, limits);
     try limits.charge(image.len);
@@ -25,7 +39,13 @@ pub fn verifyWithin(alloc: std.mem.Allocator, source: []const Pair, table: d.con
     try limits.charge(0);
 }
 
-fn checkImage(source: []const Pair, table: d.context.Refinement, seen: []bool, work: CheckWork, limits: *d.DerivationLimits) !void {
+fn checkImage(
+    source: []const Pair,
+    table: d.context.Refinement,
+    seen: []bool,
+    work: CheckWork,
+    limits: *d.DerivationLimits,
+) !void {
     const image = table.image;
     for (seen, 0..) |*entry, index| {
         try limits.pollScan(index);

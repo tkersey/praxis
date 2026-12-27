@@ -10,8 +10,13 @@ capacity: usize = 0,
 
 pub fn init(parent: Allocator) Workspace {
     const v = parent.vtable;
-    if (v.alloc != Fixed.alloc or v.resize != Fixed.resize or v.remap != Fixed.remap or v.free != Fixed.free)
+    if (v.alloc != Fixed.alloc or
+        v.resize != Fixed.resize or
+        v.remap != Fixed.remap or
+        v.free != Fixed.free)
+    {
         return .{ .parent = parent };
+    }
     const region: *Fixed = @ptrCast(@alignCast(parent.ptr));
     const len = region.buffer.len - region.end_index;
     if (len == 0) return .{ .parent = parent };
@@ -43,14 +48,18 @@ pub fn release(self: *Workspace, memory: anytype) void {
 }
 
 pub fn deinit(self: *Workspace) void {
-    if (self.fixed) |region| self.parent.rawFree(region.buffer.ptr[0..self.capacity], .@"1", @returnAddress());
+    if (self.fixed) |region| {
+        const memory = region.buffer.ptr[0..self.capacity];
+        self.parent.rawFree(memory, .@"1", @returnAddress());
+    }
 }
 
 pub fn finish(self: *Workspace, result: anytype) void {
     const region = self.fixed orelse return;
     result.allocator = self.parent;
     if (region.end_index == 0) return;
-    if (!self.parent.rawResize(region.buffer.ptr[0..self.capacity], .@"1", region.end_index, @returnAddress())) unreachable;
+    const memory = region.buffer.ptr[0..self.capacity];
+    if (!self.parent.rawResize(memory, .@"1", region.end_index, @returnAddress())) unreachable;
     result.storage = region.buffer[0..region.end_index];
     self.fixed = null;
 }
@@ -59,7 +68,8 @@ pub fn keepBytes(self: *Workspace, bytes: []const u8) []const u8 {
     const region = self.fixed orelse return bytes;
     const retained = region.buffer[0..bytes.len];
     @memmove(retained, bytes);
-    if (!self.parent.rawResize(region.buffer.ptr[0..self.capacity], .@"1", bytes.len, @returnAddress())) unreachable;
+    const memory = region.buffer.ptr[0..self.capacity];
+    if (!self.parent.rawResize(memory, .@"1", bytes.len, @returnAddress())) unreachable;
     self.fixed = null;
     return retained;
 }

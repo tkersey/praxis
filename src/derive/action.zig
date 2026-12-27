@@ -73,8 +73,12 @@ fn emit(workspace: *Workspace, online: d.Machine, limits: *d.DerivationLimits) !
         const from = online.edges[endpoint * actions ..][0..actions];
         state.* = .{ .sort = 0, .view = 0 };
         const row = edges[i * actions ..][0..actions];
-        for (row[0..2], entry.row.pushes) |*edge, target| edge.* = .{ .output = 0, .target = target };
-        for (row[2..], from[2..]) |*edge, seal| edge.* = .{ .output = seal.output, .target = terminal };
+        for (row[0..2], entry.row.pushes) |*edge, target| {
+            edge.* = .{ .output = 0, .target = target };
+        }
+        for (row[2..], from[2..]) |*edge, seal| {
+            edge.* = .{ .output = seal.output, .target = terminal };
+        }
     }
     states[terminal] = .{ .sort = 1, .view = 0 };
     @memset(edges[terminal * actions ..], .{ .output = 3, .target = terminal });
