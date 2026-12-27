@@ -1,0 +1,493 @@
+const std = @import("std");
+const Io = std.Io;
+const posix = std.posix;
+const SIG = posix.SIG;
+const Child = std.process.Child;
+
+var signal = std.atomic.Value(u32).init(0);
+var parent: ?posix.pid_t = null;
+const delivering: u32 = 1 << 31;
+const managed_signals = [_]SIG{ .HUP, .INT, .QUIT, .TERM };
+
+fn cancel(sig: SIG) callconv(.c) void {
+    if (signal.cmpxchgStrong(0, @backingInt(sig), .monotonic, .monotonic)) |old| {
+        if (old & delivering != 0) std.c._exit(1);
+    }
+}
+
+fn reason() ?SIG {
+    const raw = signal.load(.monotonic) & ~delivering;
+    if (raw != 0) return @fromBackingInt(raw);
+    if (parent) |expected| if (std.c.getppid() != expected) return .HUP;
+    return null;
+}
+
+pub fn interrupted() !void {
+    if (reason() != null) return error.Interrupted;
+}
+
+// After scratch removal (worker) or reap (launcher), nothing needs to
+// defer termination. A signal either won before this handoff or exits
+// even in a blocked write. Never publish after the former.
+fn endDeferral() ?SIG {
+    _ = signal.fetchOr(delivering, .monotonic);
+    return reason();
+}
+
+pub fn finish() !void {
+    if (endDeferral() != null) return error.Interrupted;
+}
+
+var failure: ?struct { git: ?Text, status: Child.Term, log: Text } = null;
+
+// The private worker pipe carries either a successful report or a diagnostic
+// (exit 2). Only the launcher can block on an external reader after cleanup.
+const diagnostic = 2;
+const cancelled = 3;
+
+// The caller already asked to stop. Try one small diagnostic on a
+// receptive sink, including the driver's acknowledgment when available.
+fn stopped(sig: SIG, detail: Text) u8 {
+    // TOSTOP may suspend a background writer even after poll says writable.
+    setHandler(.TTOU, SIG.IGN);
+    var fds = [_]posix.pollfd{.{ .fd = 2, .events = posix.POLL.OUT, .revents = 0 }};
+    if ((posix.poll(&fds, 0) catch 0) != 0 and fds[0].revents & posix.POLL.OUT != 0) {
+        var buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Benchmark stopped: SIG{t}\n{s}", .{
+            sig, detail[0..@min(448, detail.len)],
+        }) catch return 1;
+        // Another writer can fill the pipe after poll. Bound this last
+        // attempt without changing the caller's shared descriptor flags.
+        // endDeferral has already made cancel exit immediately.
+        setHandler(.ALRM, cancel);
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, .ALRM);
+        posix.sigprocmask(SIG.UNBLOCK, &mask, null);
+        _ = std.c.alarm(1);
+        _ = std.c.write(2, msg.ptr, msg.len);
+    }
+    return 1;
+}
+
+fn setHandler(sig: SIG, handler: ?posix.Sigaction.handler_fn) void {
+    posix.sigaction(sig, &.{
+        .handler = .{ .handler = handler },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    }, null);
+}
+
+// Let a failed snapshot write report EFBIG and unwind. A caught disposition
+// resets on exec, so command failures stay visible in the child status.
+fn fileLimit(_: SIG) callconv(.c) void {}
+
+pub fn diagnose(io: Io, err: anyerror) u8 {
+    const sig = endDeferral();
+    if (sig) |s| {
+        // A worker can still acknowledge cancellation after launcher loss.
+        var detail: [448]u8 = undefined;
+        var msg = Io.Writer.fixed(&detail);
+        writeFailure(&msg, err, true) catch return stopped(s, msg.buffered());
+        _ = stopped(s, msg.buffered());
+        return if (parent == null) 1 else cancelled;
+    }
+    if (parent == null) {
+        std.debug.print("error: {s}\n", .{@errorName(err)});
+        return 1;
+    }
+    var buf: [1024]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buf);
+    writeFailure(&out.interface, err, false) catch return 1;
+    return diagnostic;
+}
+
+// A kernel can report signals with no Zig enum name.
+pub fn describe(status: Child.Term, buf: *[64]u8) Text {
+    return switch (status) {
+        .signal, .stopped => |sig| blk: {
+            const prefix = if (status == .stopped) "stopped by " else "";
+            if (std.enums.tagName(SIG, sig)) |name|
+                break :blk std.fmt.bufPrint(buf, "{s}SIG{s}", .{ prefix, name });
+            break :blk std.fmt.bufPrint(buf, "{s}signal {d}", .{ prefix, @backingInt(sig) });
+        },
+        else => std.fmt.bufPrint(buf, "{f}", .{status}),
+    } catch "process status too long";
+}
+
+fn writeFailure(out: *Io.Writer, err: anyerror, stopping: bool) !void {
+    if (failure) |f| {
+        var buf: [64]u8 = undefined;
+        if (f.git) |name| {
+            try out.print("git {s} {s}: ", .{ name, describe(f.status, &buf) });
+            // A helper acknowledges shutdown at the end of the log.
+            try out.writeAll(if (stopping) f.log[f.log.len -| tail_bytes..] else f.log);
+        } else switch (f.status) {
+            .exited => |code| try out.print("Benchmark stopped: {d}\n", .{code}),
+            else => |status| try out.print("Benchmark stopped: {s}\n", .{describe(status, &buf)}),
+        }
+    }
+    try out.print("error: {s}\n", .{@errorName(err)});
+    if (!stopping) try out.flush();
+}
+
+// Reserve closed stdin and stderr before spawn allocates its pipe. Neither
+// endpoint may double as an inherited standard stream. We need real stdout.
+fn reserveStreams() !void {
+    // open returns the lowest free descriptor. Only stdin needs a second open.
+    for (0..2) |_| {
+        const fd = try posix.openatZ(posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        switch (fd) {
+            0 => continue,
+            1 => return error.ClosedOutput,
+            2 => return,
+            else => {
+                _ = std.c.close(fd);
+                return;
+            },
+        }
+    }
+    return error.UnstableStreams;
+}
+
+fn manageSignals() void {
+    setHandler(.CHLD, SIG.DFL);
+    // A launcher can leave these signals blocked across exec. The driver
+    // must also be able to receive TERM during its graceful shutdown.
+    var managed = posix.sigemptyset();
+    for (managed_signals) |sig| {
+        if (sig == .HUP) {
+            // nohup requests an ignored disposition, unlike a blocked HUP.
+            var action: posix.Sigaction = undefined;
+            posix.sigaction(sig, null, &action);
+            if (action.handler.handler == SIG.IGN) continue;
+        }
+        setHandler(sig, cancel);
+        posix.sigaddset(&managed, sig);
+    }
+    posix.sigprocmask(SIG.UNBLOCK, &managed, null);
+}
+
+fn beginWorker(id: Text) !void {
+    parent = try std.fmt.parseInt(posix.pid_t, id, 10);
+    setHandler(.XFSZ, fileLimit);
+    // Only this single-command worker can inherit orphaned helpers.
+    if (@import("builtin").os.tag == .linux) {
+        _ = try posix.prctl(.SET_CHILD_SUBREAPER, .{ 1, 0, 0, 0 });
+    } else {
+        // Establish that group membership is observable before starting work.
+        var members: [2]posix.pid_t = undefined;
+        if (groupMembers(getpgrp(), &members) <= 0) return error.GroupUnavailable;
+    }
+    // The driver inherits live stderr in a separate process group.
+    // TOSTOP on the controlling terminal must not suspend its writes.
+    setHandler(.TTOU, SIG.IGN);
+    try interrupted();
+}
+
+/// The worker owns both scratch and the build. Even if the invoking process
+/// dies without running any handlers, its worker can still clean up.
+/// Return the launcher's exit code, or null to run the worker.
+pub fn begin(init: std.process.Init) !?u8 {
+    manageSignals();
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--worker")) {
+        try beginWorker(args[2]);
+        return null;
+    }
+    if (args.len != 1) return error.UnexpectedArgument;
+    try reserveStreams();
+    const exe = try std.process.executablePathAlloc(init.io, arena);
+    const id = try std.fmt.allocPrint(arena, "{d}", .{std.c.getpid()});
+    const io = init.io;
+    var worker = try std.process.spawn(io, .{ .argv = &.{ exe, "--worker", id }, .stdout = .pipe });
+    defer {
+        if (worker.stdout) |pipe| {
+            pipe.close(io);
+            worker.stdout = null;
+        }
+        worker.kill(io);
+    }
+
+    // Drain reports larger than a pipe while supervising even a silent build.
+    // Only the launcher commits a successful sample to the caller's stdout.
+    var buffer: Io.File.MultiReader.Buffer(1) = undefined;
+    var report: Io.File.MultiReader = undefined;
+    report.init(arena, io, buffer.toStreams(), &.{worker.stdout.?});
+    defer report.deinit();
+    const poll: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } };
+    var forwarded = false;
+    while (true) { // tiger: event-loop -- poll for cancellation until worker pipe EOF.
+        if (!forwarded) if (reason()) |sig| {
+            try send(worker.id.?, sig);
+            forwarded = true;
+        };
+        report.fill(4096, poll) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.EndOfStream => break,
+            else => return err,
+        };
+    }
+    try report.checkAnyError();
+    const status = try worker.wait(io);
+    if (status == .exited and status.exited == cancelled) return 1;
+    const bytes = report.reader(0).buffered();
+    const failed_report = status == .exited and status.exited == diagnostic;
+    if (endDeferral()) |sig| {
+        if (!failed_report) return stopped(sig, "");
+        if (bytes.len <= 448) return stopped(sig, bytes);
+        return stopped(sig, &(bytes[0..96].* ++ bytes[bytes.len - 352 ..][0..352].*));
+    }
+    if (failed_report) {
+        try Io.File.stderr().writeStreamingAll(io, bytes);
+        return 1;
+    }
+    if (!status.success()) return error.MeasurementFailed;
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+    return 0;
+}
+
+// POSIX waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT) observes death
+// without releasing the group leader's PID. This keeps the group address
+// ours until every remaining worker is signaled, even if it closed stdout.
+extern "c" fn waitid(kind: c_int, id: posix.pid_t, info: *posix.siginfo_t, flags: c_int) c_int;
+const wait_flags = switch (@import("builtin").os.tag) {
+    .macos => 4 | posix.W.NOHANG | 0x20,
+    .linux => posix.W.EXITED | posix.W.NOHANG | posix.W.NOWAIT,
+    else => @compileError("benchmark process groups require macOS or Linux"),
+};
+
+fn send(pid: posix.pid_t, sig: SIG) !void {
+    posix.kill(pid, sig) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        // On Darwin, a group containing only the unreaped driver has
+        // no live target. The same call succeeds with a worker present.
+        error.PermissionDenied => if (pid > 0 or @import("builtin").os.tag != .macos) return err,
+        else => return err,
+    };
+}
+
+const Text = []const u8;
+const tail_bytes = 320;
+
+// File capture can silently lose a Git warning at a write limit.
+const Capture = struct {
+    arena: std.mem.Allocator,
+    git: bool,
+    fds: [2]posix.pollfd,
+    out: std.ArrayList(u8) = .empty,
+    log: std.ArrayList(u8),
+    overflow: bool = false,
+    stopping: bool = false,
+    incomplete: bool = false,
+
+    fn take(file: *?Io.File) posix.pollfd {
+        const fd = if (file.*) |f| f.handle else -1;
+        file.* = null; // Child.wait must not discard queued bytes.
+        return .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
+    }
+
+    fn close(self: *Capture) void {
+        for (self.fds) |fd| if (fd.fd >= 0) {
+            _ = std.c.close(fd.fd);
+        };
+    }
+
+    fn pending(self: *const Capture) bool {
+        return self.fds[0].fd >= 0 or self.fds[1].fd >= 0;
+    }
+
+    // Shutdown consumes only the last part of Git's diagnostic. Keep
+    // draining both pipes without allocating or retaining new stdout.
+    fn appendTail(self: *Capture, bytes: Text) void {
+        const suffix = bytes[bytes.len -| tail_bytes..];
+        const log = self.log.items;
+        const keep = log[log.len -| (tail_bytes - suffix.len)..];
+        std.mem.copyForwards(u8, log[0..keep.len], keep);
+        self.log.items.len = keep.len;
+        self.log.appendSliceAssumeCapacity(suffix);
+    }
+
+    // Give each channel one read, even on hangup. A flood on either
+    // channel must leave time for cancellation and waitid.
+    fn drain(self: *Capture, timeout: i32) !void {
+        // A retry inside posix.poll restarts the full timeout on every
+        // signal, starving both cancellation and the shutdown deadline.
+        const ready = std.c.poll(&self.fds, self.fds.len, timeout);
+        switch (posix.errno(ready)) {
+            .SUCCESS => {},
+            .INTR => return,
+            .NOMEM => return error.SystemResources,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+        if (ready == 0) {
+            if (timeout == 0) return error.IncompleteCommandOutput;
+            return;
+        }
+        for (&self.fds, 0..) |*fd, i| {
+            if (fd.fd < 0 or fd.revents == 0) continue;
+            var buf: [16384]u8 = undefined;
+            const n = std.c.read(fd.fd, &buf, buf.len);
+            switch (posix.errno(n)) {
+                .SUCCESS => {},
+                .INTR, .AGAIN => continue,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+            if (n == 0) {
+                _ = std.c.close(fd.fd);
+                fd.fd = -1;
+                continue;
+            }
+            const bytes = buf[0..@intCast(n)];
+            if (self.stopping) {
+                if (i == 1) self.appendTail(bytes);
+            } else if (i == 1) {
+                try self.log.appendSlice(self.arena, bytes);
+            } else if (!self.git and (self.overflow or bytes.len + self.out.items.len > 1 << 20)) {
+                self.overflow = true;
+            } else try self.out.appendSlice(self.arena, bytes);
+        }
+    }
+};
+
+fn dead(pid: posix.pid_t) !bool {
+    var info: posix.siginfo_t = undefined;
+    info.signo = @fromBackingInt(0);
+    return switch (posix.errno(waitid(1, pid, &info, wait_flags))) {
+        // Darwin also reports stops. Only exit, kill and dump are terminal.
+        .SUCCESS => info.signo == .CHLD and info.code >= 1 and info.code <= 3,
+        .INTR => false,
+        else => |err| posix.unexpectedErrno(err),
+    };
+}
+
+fn observe(io: Io, pid: posix.pid_t, capture: *Capture) !void {
+    var ending: ?Io.Timestamp = null;
+    var delay_ms: i32 = 1;
+    while (true) { // tiger: event-loop -- drain through driver exit and EOF or grace expiry.
+        if (!capture.stopping and reason() != null) {
+            // No more commands will be launched. Protect the first reason
+            // and its acknowledgment from subsequent foreground signals.
+            var mask = posix.sigemptyset();
+            for (managed_signals) |sig| posix.sigaddset(&mask, sig);
+            posix.sigprocmask(SIG.BLOCK, &mask, null);
+            capture.stopping = true;
+            try send(-pid, .TERM);
+            ending = .now(io, .awake);
+        }
+        // The leader can exit while a helper is forwarding a warning.
+        // EOF caused by killing that helper cannot establish a clean scan.
+        if (try dead(pid)) {
+            if (!capture.pending()) return;
+            if (ending == null) ending = .now(io, .awake);
+        }
+        if (ending) |started| {
+            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) {
+                capture.incomplete = capture.pending();
+                return;
+            }
+        }
+        try capture.drain(delay_ms);
+        delay_ms = @min(20, delay_ms * 2);
+    }
+}
+
+extern "c" fn getpgrp() posix.pid_t;
+extern "c" fn proc_listpgrppids(group: posix.pid_t, members: *[2]posix.pid_t, bytes: c_int) c_int;
+
+fn groupMembers(pid: posix.pid_t, members: *[2]posix.pid_t) c_int {
+    return proc_listpgrppids(pid, members, @sizeOf([2]posix.pid_t));
+}
+
+// Darwin counts zombies. Keep the leader unreaped until it is the only
+// member. No operation can then observe an unrelated recycled group.
+fn waitDarwin(io: Io, pid: posix.pid_t) !void {
+    var members: [2]posix.pid_t = undefined;
+    while (true) { // tiger: event-loop -- wait until only the unreaped leader remains.
+        if (try dead(pid)) {
+            const count = groupMembers(pid, &members);
+            if (count == 1 and members[0] == pid) return;
+            if (count == 2) try send(-pid, .KILL);
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
+    const pid = child.id.?;
+    const observed = observe(io, pid, capture);
+    const killed = send(-pid, .KILL);
+    if (@import("builtin").os.tag == .macos) try waitDarwin(io, pid);
+    const status = try child.wait(io);
+    if (@import("builtin").os.tag == .linux) {
+        // Subreaping closes the gap between requesting death and the
+        // kernel actually releasing descendants' open files.
+        while (true) { // tiger: event-loop -- reap adopted children until ECHILD.
+            const rc = std.c.waitpid(-1, null, 0);
+            switch (posix.errno(rc)) {
+                .SUCCESS, .INTR => continue,
+                .CHILD => break,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        }
+    }
+    try killed;
+    try observed;
+    while (capture.pending()) try capture.drain(0);
+    return status;
+}
+
+pub const Command = struct {
+    argv: []const Text,
+    cwd: Child.Cwd,
+    env: *const std.process.Environ.Map,
+};
+
+// Zig streams diagnostics live. Git warnings invalidate a scan.
+pub fn run(arena: std.mem.Allocator, io: Io, cmd: Command, git: ?Text) !Text {
+    try interrupted();
+    const log: std.ArrayList(u8) = if (git != null)
+        try .initCapacity(arena, tail_bytes)
+    else
+        .empty;
+    var driver = try std.process.spawn(io, .{
+        .argv = cmd.argv,
+        .environ_map = cmd.env,
+        .cwd = cmd.cwd,
+        .pgid = 0,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = if (git != null) .pipe else .inherit,
+    });
+    defer driver.kill(io);
+    var capture: Capture = .{
+        .arena = arena,
+        .git = git != null,
+        .log = log,
+        .fds = .{ Capture.take(&driver.stdout), Capture.take(&driver.stderr) },
+    };
+    defer capture.close();
+    const status = try wait(io, &driver, &capture);
+    if (!status.success() or reason() != null or capture.log.items.len != 0) {
+        failure = .{ .git = git, .status = status, .log = capture.log.items };
+        try interrupted();
+        return if (git != null) error.GitFailed else error.BuildFailed;
+    }
+    if (capture.incomplete) return error.IncompleteCommandOutput;
+    if (capture.overflow) return error.StreamTooLong;
+    return capture.out.items;
+}
+
+pub fn zig(
+    arena: std.mem.Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    cwd: Text,
+    argv: []const Text,
+) !Text {
+    return run(arena, io, .{
+        .env = env,
+        .cwd = .{ .path = cwd },
+        .argv = argv,
+    }, null);
+}

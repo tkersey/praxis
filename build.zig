@@ -12,6 +12,55 @@ fn runTests(b: *Build, suite: *Build.Step, root: *Build.Module) void {
     suite.dependOn(&run.step);
 }
 
+fn hostModule(b: *Build, path: []const u8, optimize: std.lang.Optimize) *Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+}
+
+fn addTooling(b: *Build, optimize: std.lang.Optimize) *Build.Step {
+    const tools = b.step("tools", "Install the offline reference and measurement tools");
+    const reference = b.addExecutable(.{
+        .name = "praxis-reference",
+        .root_module = hostModule(b, "tools/reference.zig", optimize),
+    });
+    const measure = b.addExecutable(.{
+        .name = "praxis-measure",
+        .root_module = hostModule(b, "tools/measure.zig", optimize),
+    });
+    for ([_]*Build.Step.Compile{ reference, measure }) |exe| {
+        tools.dependOn(&b.addInstallArtifact(exe, .{}).step);
+    }
+
+    const tests = b.step(
+        "test-tools",
+        "Check fixture provenance, isolated builds and benchmark answers",
+    );
+    const inventory = b.addRunArtifact(reference);
+    inventory.has_side_effects = true;
+    inventory.setCwd(b.path("."));
+    tests.dependOn(&inventory.step);
+    const driver = b.addExecutable(.{
+        .name = "test-driver",
+        .root_module = hostModule(b, "tools/driver.zig", optimize),
+    });
+    const paths = b.addOptions();
+    paths.addOptionPathUntracked("source", b.path("."));
+    paths.addOptionPathUntracked("scratch", Build.LazyPath.cache_root.path(b, "tmp"));
+    paths.addOptionPath("measure", measure.getEmittedBin());
+    paths.addOptionPath("driver", driver.getEmittedBin());
+    const probe = hostModule(b, "tools/test.zig", optimize);
+    probe.addOptions("test_paths", paths);
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = probe }));
+    run.has_side_effects = true;
+    // The generated paths and the caller's PATH share the invocation directory.
+    tests.dependOn(&run.step);
+    return tests;
+}
+
 const CoreModules = struct {
     data: *Build.Module,
     lib: *Build.Module,
@@ -100,6 +149,7 @@ const AuditSetup = struct {
     step: *Build.Step,
     root: *Build.Module,
     run: *Build.Step.Run,
+    outputs: [3]Build.LazyPath,
 };
 
 fn addAuditStep(
@@ -109,6 +159,11 @@ fn addAuditStep(
     mods: CoreModules,
 ) AuditSetup {
     const audit_step = b.step("check", "Check formatting, imports, inventory and downstream use");
+    const outputs = [_]Build.LazyPath{
+        Build.LazyPath.cache_root,
+        b.graph.path(.global_cache, ""),
+        b.graph.path(.install_bin, ""),
+    };
     const fmt = b.addFmt(.{
         .paths = &.{
             b.path("src"),
@@ -118,20 +173,23 @@ fn addAuditStep(
             b.path("build.zig"),
             b.path("build.zig.zon"),
         },
+        .exclude_paths = &outputs,
         .check = true,
     });
     audit_step.dependOn(&fmt.step);
-    const audit_root = createModule(b, "tools/check.zig", b.graph.host, optimize);
+    const audit_root = hostModule(b, "tools/check.zig", optimize);
     const audit = b.addRunArtifact(b.addTest(.{ .root_module = audit_root }));
     audit.has_side_effects = true;
-    audit.setCwd(b.path("."));
     audit_step.dependOn(&audit.step);
     const consumer = createModule(b, "test/consumer/main.zig", target, optimize);
     consumer.addImport("praxis", mods.lib);
     consumer.addImport("praxis_data", mods.data);
     runTests(b, audit_step, consumer);
     const tiger_runner = createModule(b, "tools/tiger_style.zig", b.graph.host, optimize);
-    runTests(b, audit_step, tiger_runner);
+    const tiger_tests = b.addRunArtifact(b.addTest(.{ .root_module = tiger_runner }));
+    // The runner's local Git mirror uses std.testing.tmpDir.
+    tiger_tests.setCwd(.cache_root);
+    audit_step.dependOn(&tiger_tests.step);
     const tiger_exe = b.addExecutable(.{ .name = "tiger-style", .root_module = tiger_runner });
     const tiger_run = b.addRunArtifact(tiger_exe);
     tiger_run.setCwd(b.path("."));
@@ -139,7 +197,7 @@ fn addAuditStep(
     tiger_run.addPassthruArgs();
     b.step("tiger-style", "Audit committed Zig sources with the pinned TigerStyle auditor")
         .dependOn(&tiger_run.step);
-    return .{ .step = audit_step, .root = audit_root, .run = audit };
+    return .{ .step = audit_step, .root = audit_root, .run = audit, .outputs = outputs };
 }
 
 fn addTestSuites(
@@ -150,6 +208,7 @@ fn addTestSuites(
 ) SuiteSteps {
     const audit = addAuditStep(b, target, optimize, mods);
     const all = b.step("test", "Run deterministic offline tests");
+    all.dependOn(addTooling(b, optimize));
     all.dependOn(&audit.run.step);
     const kernel = b.step("test-kernel", "Check finite completion");
     const boundary = b.step("test-boundary", "Check open terms and decoders");
@@ -176,7 +235,7 @@ fn addTestSuites(
     lineage.dependOn(protocol);
     all.dependOn(strategy);
     all.dependOn(stream);
-    registerCaseSuites(b, target, optimize, mods, audit.root, .{
+    registerCaseSuites(b, target, optimize, mods, audit, .{
         kernel, boundary, strategy, stream, protocol, lineage, context,
     });
     return .{
@@ -194,7 +253,7 @@ fn registerCaseSuites(
     target: Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     mods: CoreModules,
-    audit_root: *Build.Module,
+    audit: AuditSetup,
     groups: [7]*Build.Step,
 ) void {
     const kernel = groups[0];
@@ -245,15 +304,34 @@ fn registerCaseSuites(
     }
     const suite_list = b.addOptions();
     suite_list.addOption([]const []const u8, "suites", &paths);
-    audit_root.addOptions("suite_list", suite_list);
+    suite_list.addOptionPathUntracked("source", b.path("."));
+    for (audit.outputs, [_][]const u8{ "local", "global", "bin" }) |output, name| {
+        suite_list.addOptionPathUntracked(name, output);
+    }
+    audit.root.addOptions("suite_list", suite_list);
 }
+
+// The host may receive an absolute cache path. The guest sees only the
+// file name inside the preopened directory, regardless of the cache root.
+const Input = struct {
+    file: Build.LazyPath,
+    name: []const u8,
+
+    fn output(run: *Build.Step.Run, name: []const u8, group: ?*Build.Step.WriteFile) Input {
+        const file = run.addOutputFileArg2(name, .{});
+        return .{
+            .file = if (group) |dir| dir.addCopyFile(file, name) else file,
+            .name = name,
+        };
+    }
+};
 
 fn addJoinChunks(
     b: *Build,
     target: Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     mods: CoreModules,
-) [3]Build.LazyPath {
+) [3]Input {
     const chunk = createModule(b, "apps/join.zig", target, optimize);
     chunk.addImport("praxis", mods.lib);
     const worker = b.addExecutable(.{ .name = "praxis-chunk", .root_module = chunk });
@@ -265,9 +343,9 @@ fn addJoinChunks(
     right.addArg("b");
     const files = b.addWriteFiles();
     return .{
-        files.addCopyFile(left.addOutputFileArg2("left.cut", .{}), "left.cut"),
-        files.addCopyFile(right.addOutputFileArg2("right.cut", .{}), "right.cut"),
-        files.addCopyFile(left.addOutputFileArg2("runtime", .{}), "runtime"),
+        Input.output(left, "left.cut", files),
+        Input.output(right, "right.cut", files),
+        Input.output(left, "runtime", files),
     };
 }
 
@@ -288,13 +366,11 @@ fn addDemosAndWasm(
     bench.dependOn(&measure.step);
     const inventory = b.addRunArtifact(producer);
     inventory.addArg("--measure");
-    const compare = b.addSystemCommand(&.{"cmp"});
-    compare.addFileArg(b.path("test/fixtures/boolean-v1.jsonl"));
-    compare.addFileArg(inventory.captureStdOut(.{}));
-    steps.lineage.dependOn(&compare.step);
+    inventory.expectStdOutEqual(@embedFile("test/fixtures/boolean-v1.jsonl"));
+    steps.lineage.dependOn(&inventory.step);
     const produce = b.addRunArtifact(producer);
     produce.has_side_effects = true;
-    const saved = produce.addOutputFileArg2("snapshot", .{});
+    const saved = Input.output(produce, "snapshot", null);
     steps.protocol.dependOn(demo);
 
     const bench_context = b.step(
@@ -322,7 +398,7 @@ fn addDemosAndWasm(
         b.addExecutable(.{ .name = "praxis-late", .root_module = late_driver }),
     );
     late_produce.has_side_effects = true;
-    const prefixes = late_produce.addOutputFileArg2("prefixes", .{});
+    const prefixes = Input.output(late_produce, "prefixes", null);
     steps.audit_step.dependOn(late_demo);
     steps.context.dependOn(late_demo);
 
@@ -333,7 +409,7 @@ fn addDemosAndWasm(
 const RecoveryFixture = struct {
     name: []const u8,
     path: []const u8,
-    inputs: []const Build.LazyPath,
+    inputs: []const Input,
     native_step: *Build.Step,
     wasi_step: *Build.Step,
 };
@@ -345,6 +421,7 @@ fn addRecoveryFixture(
     optimize: std.lang.Optimize,
     mods: CoreModules,
     wasm: *Build.Step,
+    wasmtime: Build.LazyPath,
     fixture: RecoveryFixture,
 ) void {
     const native = createModule(b, fixture.path, target, optimize);
@@ -357,15 +434,20 @@ fn addRecoveryFixture(
     const recover = b.addRunArtifact(
         b.addExecutable(.{ .name = fixture.name, .root_module = native }),
     );
-    for (fixture.inputs) |input| recover.addFileArg(input);
+    for (fixture.inputs) |input| recover.addFileArg(input.file);
     fixture.native_step.dependOn(&recover.step);
     const wasi = b.addExecutable(.{ .name = fixture.name, .root_module = guest });
     const artifact = b.addInstallArtifact(wasi, .{});
     wasm.dependOn(&artifact.step);
-    const replay = b.addSystemCommand(&.{"node"});
-    replay.addFileArg(b.path("tools/recover.mjs"));
-    replay.addArtifactArg(wasi);
-    for (fixture.inputs) |input| replay.addFileArg(input);
+    const replay = Build.Step.Run.create(b, "run wasmtime");
+    replay.addFileArg2(wasmtime, .{ .make_absolute = true });
+    replay.addArgs(&.{ "run", "--dir", "." });
+    replay.setCwd(fixture.inputs[0].file.dirname());
+    replay.addFileArg2(wasi.getEmittedBin(), .{ .make_absolute = true });
+    for (fixture.inputs) |input| {
+        replay.addFileInput(input.file);
+        replay.addArg(input.name);
+    }
     fixture.wasi_step.dependOn(&replay.step);
 }
 
@@ -376,15 +458,16 @@ fn addWasmRecovery(
     mods: CoreModules,
     demo: *Build.Step,
     late_demo: *Build.Step,
-    saved: Build.LazyPath,
-    prefixes: Build.LazyPath,
-    chunks: []const Build.LazyPath,
+    saved: Input,
+    prefixes: Input,
+    chunks: []const Input,
 ) void {
     const wasm = b.step("wasm", "Build the standalone recovery programs for WASI");
-    const test_wasm = b.step("test-wasm", "Replay the native fixtures in WASI with Node");
-    const late_wasm = b.step("test-context-wasm", "Replay the late classifier in WASI with Node");
+    const test_wasm = b.step("test-wasm", "Replay the native fixtures with Wasmtime");
+    const late_wasm = b.step("test-context-wasm", "Replay the late classifier with Wasmtime");
     test_wasm.dependOn(late_wasm);
     const wasi_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const wasmtime = b.findProgramLazy(.{ .names = &.{"wasmtime"} });
     const fixtures = [_]RecoveryFixture{
         .{
             .name = "praxis-recover",
@@ -409,7 +492,7 @@ fn addWasmRecovery(
         },
     };
     for (fixtures) |fixture| {
-        addRecoveryFixture(b, target, wasi_target, optimize, mods, wasm, fixture);
+        addRecoveryFixture(b, target, wasi_target, optimize, mods, wasm, wasmtime, fixture);
     }
 }
 

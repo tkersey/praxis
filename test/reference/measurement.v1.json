@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "profile": "finite",
+  "generator": "zig build bench-context -Doptimize=ReleaseSafe",
+  "seed": null,
+  "concurrency": 1,
+  "order": ["193", "193,59", "pure", "full"],
+  "history": {"prefix": "bab", "padding_letter": "a", "pushes": 65536, "restore_finish_trials": 4096, "selector_order": "round_robin_from_zero"},
+  "phases": {
+    "compile_ns": "Compile and check one family",
+    "admit_ns": "Admit its image",
+    "push_ns": "Ingest the ordered history",
+    "freeze_ns": "Save the open state",
+    "first_restore_ns": "First restore on an already admitted plan",
+    "restore_finish_ns": "Repeated restores and terminal answers"
+  },
+  "comparison": {
+    "warmups": 5,
+    "pairs": 30,
+    "order": "Alternate which implementation goes first. Replay the identical histories. Account for failed and interrupted trials.",
+    "baseline": ["direct execution", "straightforward recomputation"],
+    "scope": "Individual diagnostic runs provide samples only. A performance claim requires paired samples on the same machine, inspected failures, uncertainty and peak working sets."
+  },
+  "scale": {
+    "tasks": [1, 100, 1000, 10000, 30000],
+    "status": "open",
+    "requirements": "Declare resident fraction, external limits and admission targets. Measure wake-up, drain, recovery and cleanup with synthetic providers."
+  }
+}

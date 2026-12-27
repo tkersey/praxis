@@ -9,9 +9,14 @@ jobs:
   finite:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+      - name: Fetch the exact event commit
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          AUTH="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" git --config-env=http.extraheader=AUTH fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
       - name: Install pinned Zig
         run: |
           curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
@@ -19,17 +24,31 @@ jobs:
           echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz" | sha256sum -c -
           tar -xf zig.tar.xz
           echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
-      - run: zig build check test test-wasm --summary all
-      - run: zig build test -Doptimize=ReleaseSafe --summary all
+      - name: Install pinned Wasmtime
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz -o wasmtime.tar.xz
+          echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  wasmtime.tar.xz" | sha256sum -c -
+          tar -xf wasmtime.tar.xz
+          echo "$RUNNER_TEMP/wasmtime-v52.0.1-x86_64-linux" >> "$GITHUB_PATH"
+      - run: zig build check test wasm test-wasm --cache-dir "$RUNNER_TEMP/praxis" --summary all
+      - name: Run ReleaseSafe from the parent with a cache under tools
+        working-directory: ..
+        run: zig build --build-file "${GITHUB_WORKSPACE##*/}/build.zig" test -Doptimize=ReleaseSafe --cache-dir "$GITHUB_WORKSPACE/tools/build-cache" --summary all
   tiger-style:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Fetch the exact audit commit with full history
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          AUTH="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" git --config-env=http.extraheader=AUTH fetch --tags origin "$TIGER_HEAD" 'refs/heads/*:refs/remotes/origin/*'
+          git checkout --detach "$TIGER_HEAD"
       - name: Install pinned Zig
         run: |
           curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
@@ -40,6 +59,4 @@ jobs:
       - name: Test TigerStyle runner
         run: zig test tools/tiger_style.zig
       - name: Enforce TigerStyle on committed Zig sources
-        env:
-          TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: zig run tools/tiger_style.zig -- audit --head "$TIGER_HEAD"

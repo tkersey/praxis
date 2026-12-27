@@ -49,7 +49,7 @@ const AuditorCheckout = struct {
     }
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     const allocator = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     var stderr_writer = std.Io.File.stderr().writer(init.io, &.{});
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
                 "Usage: zig run tools/tiger_style.zig -- [audit] [--head REV] [--offline]\n",
             .{@errorName(err)},
         );
-        std.process.exit(64);
+        return 64;
     };
 
     var git_env = try sanitizeGitEnv(allocator, init.environ_map);
@@ -91,9 +91,12 @@ pub fn main(init: std.process.Init) !void {
         "TigerStyle: head={s} auditor={s}\n",
         .{ options.head, auditor_revision },
     );
-    try runChildStreaming(allocator, init.io, repo_root, init.environ_map, &.{
+    // The auditor's self-tests create private commits. They must run with
+    // just Git, even when the user's normal commits require a signing tool.
+    try isolateConfig(&git_env);
+    if (!try runChildStreaming(allocator, init.io, repo_root, &git_env, &.{
         zig_exe, "test", auditor_main,
-    });
+    })) return 2;
 
     var audit_argv: std.ArrayList([]const u8) = .empty;
     defer audit_argv.deinit(allocator);
@@ -101,7 +104,8 @@ pub fn main(init: std.process.Init) !void {
         zig_exe, "run", auditor_main, "--", "audit-commit", "--head", options.head,
     });
     try audit_argv.appendSlice(allocator, &default_auditor_flags);
-    try runChildStreaming(allocator, init.io, repo_root, init.environ_map, audit_argv.items);
+    if (!try runChildStreaming(allocator, init.io, repo_root, &git_env, audit_argv.items)) return 2;
+    return 0;
 }
 
 fn parseOptions(argv: []const []const u8) !Options {
@@ -209,10 +213,14 @@ fn acquireAuditorRevision(
             // Resolve relative mirrors against caller CWD before git runs with -C stage_dir.
             const resolved = try std.Io.Dir.cwd().realPathFileAlloc(io, local_source, allocator);
             defer allocator.free(resolved);
+            var local_env = try git_env.clone(allocator);
+            defer local_env.deinit();
+            try isolateConfig(&local_env);
+            try local_env.put("GIT_ALLOW_PROTOCOL", "file");
             return exportVerifiedCheckout(
                 allocator,
                 io,
-                git_env,
+                &local_env,
                 writer,
                 resolved,
                 expected_revision,
@@ -280,6 +288,15 @@ fn resolveCachePath(
     return null;
 }
 
+fn isolateConfig(env: *std.process.Environ.Map) !void {
+    const keys = [_][]const u8{
+        "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
+    };
+    for (keys) |key| _ = env.swapRemove(key);
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+}
+
 fn buildFetchEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -309,11 +326,7 @@ fn buildFetchEnv(
     defer allocator.free(transport_res.stdout);
     defer allocator.free(transport_res.stderr);
 
-    for ([_][]const u8{ "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM" }) |k| {
-        _ = env.swapRemove(k);
-    }
-    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try isolateConfig(&env);
 
     var count: usize = 0;
     if (transport_res.term == .exited and transport_res.term.exited == 0) {
@@ -350,30 +363,14 @@ fn isVerifiedCleanCheckout(
     };
     if (stat.kind != .directory) return false;
 
-    const head_res = try std.process.run(allocator, io, .{
-        .argv = &.{ "git", "-C", path, "rev-parse", "--verify", "HEAD" },
-        .environ_map = env,
-        .stdout_limit = .limited(revision_bytes_max),
-        .stderr_limit = .limited(4096),
-    });
-    defer allocator.free(head_res.stdout);
-    defer allocator.free(head_res.stderr);
-    if (head_res.term != .exited or head_res.term.exited != 0) return false;
-    if (!std.mem.eql(u8, std.mem.trim(u8, head_res.stdout, " \t\r\n"), expected_revision)) {
-        return false;
-    }
-
-    const status_res = try std.process.run(allocator, io, .{
-        .argv = &.{ "git", "-C", path, "status", "--porcelain=v1", "--untracked-files=all" },
-        .environ_map = env,
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    });
-    defer allocator.free(status_res.stdout);
-    defer allocator.free(status_res.stderr);
-    return status_res.term == .exited and
-        status_res.term.exited == 0 and
-        status_res.stdout.len == 0;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const verify = @import("checkout.zig").verifyAuditor;
+    const source = verify(arena.allocator(), io, env, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return std.mem.eql(u8, source.commit, expected_revision);
 }
 
 fn exportVerifiedCheckout(
@@ -410,7 +407,7 @@ fn exportVerifiedCheckout(
         "{s}/tiger-style-auditor-{s}",
         .{ stage_parent, suffix },
     );
-    var stage_on_disk = true;
+    var stage_on_disk = false;
     defer if (stage_dir) |dir| {
         if (stage_on_disk) {
             std.Io.Dir.cwd().deleteTree(io, dir) catch |err| {
@@ -420,6 +417,8 @@ fn exportVerifiedCheckout(
         allocator.free(dir);
     };
 
+    try std.Io.Dir.cwd().createDir(io, stage_dir.?, .fromMode(0o700));
+    stage_on_disk = true;
     try populateAuditorStage(
         allocator,
         io,
@@ -488,11 +487,7 @@ fn populateAuditorStage(
     }, 4096);
     allocator.free(checkout_out);
 
-    const head_out = try runCapture(allocator, io, null, env, writer, &.{
-        "git", "-C", stage_dir, "rev-parse", "--verify", "HEAD",
-    }, revision_bytes_max);
-    defer allocator.free(head_out);
-    if (!std.mem.eql(u8, std.mem.trim(u8, head_out, " \t\r\n"), expected_revision)) {
+    if (!try isVerifiedCleanCheckout(allocator, io, env, stage_dir, expected_revision)) {
         try writer.writeAll("TigerStyle auditor revision mismatch.\n");
         return error.AuditorRevisionMismatch;
     }
@@ -541,7 +536,7 @@ fn runChildStreaming(
     cwd_path: []const u8,
     env: *const std.process.Environ.Map,
     argv: []const []const u8,
-) !void {
+) !bool {
     const result = try std.process.run(allocator, io, .{
         .argv = argv,
         .cwd = .{ .path = cwd_path },
@@ -553,7 +548,7 @@ fn runChildStreaming(
     defer allocator.free(result.stderr);
     if (result.stdout.len > 0) try std.Io.File.stdout().writeStreamingAll(io, result.stdout);
     if (result.stderr.len > 0) try std.Io.File.stderr().writeStreamingAll(io, result.stderr);
-    if (result.term != .exited or result.term.exited != 0) std.process.exit(2);
+    return result.term == .exited and result.term.exited == 0;
 }
 
 test "parseOptions accepts audit, head, and offline flags" {
@@ -632,9 +627,10 @@ fn testSetupMirror(
     tmp: *std.testing.TmpDir,
     tmp_path: []const u8,
     sub_name: []const u8,
-    env: *const std.process.Environ.Map,
+    env: *std.process.Environ.Map,
     out: anytype,
 ) !struct { mirror: []u8, sha: []u8 } {
+    try isolateConfig(env);
     const mirror = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, sub_name });
     errdefer std.testing.allocator.free(mirror);
     try tmp.dir.createDir(std.testing.io, sub_name, .default_dir);
@@ -701,6 +697,16 @@ test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cac
         checkout.path,
         fixture.sha,
     ));
+
+    try testRunGit(&env, &out.writer, &.{
+        "git", "-C", checkout.path, "update-index", "--assume-unchanged", "a.zig",
+    });
+    const cached = try tmp.dir.openDir(std.testing.io, checkout.path, .{});
+    defer cached.close(std.testing.io);
+    try cached.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "changed\n" });
+    const verify = isVerifiedCleanCheckout;
+    const a = std.testing.allocator;
+    try std.testing.expect(!try verify(a, std.testing.io, &env, checkout.path, fixture.sha));
 
     // Non-empty corrupt cache directory must fail cleanly without double-free.
     const corrupt_dest = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "corrupt" });
