@@ -10,19 +10,27 @@ fn row(source: Support, x: usize) []const ?u32 {
 
 fn checkRows(source: Support, table: d.context.SupportTable, touched: ?[]u8, limits: *Limits) !void {
     const messages = table.answers.len / source.columns;
+    // Every message must be reached. With one per row no other row
+    // can supply an answer at a missing column, even after relabeling.
+    const bijective = messages == table.labels.len;
     for (table.labels, 0..) |label, x| {
         if (label >= messages) return invalid;
         var supported = false;
+        var extra = false;
         try limits.charge(source.columns);
         for (row(source, x), 0..) |answer, y| {
             try limits.pollScan(y);
-            if (answer == null) continue;
             const index = @as(usize, label) * source.columns + y;
+            if (answer == null) {
+                if (bijective and table.answers[index] != null) extra = true;
+                continue;
+            }
             if (table.answers[index] != answer) return invalid;
             if (touched) |marks| marks[index] = 1;
             supported = true;
         }
         if (!supported) return error.InvalidSupport;
+        if (extra) return invalid;
     }
 }
 
@@ -75,9 +83,20 @@ fn checkPath(source: Support, order: d.context.Order, witness: d.context.Witness
     if (a == b) return invalid;
 }
 
-/// Prove leastness on the actual labels before requesting decoder storage.
-/// Only fixed-cost scans may remain when this returns.
-pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits) !void {
+fn checkLeast(source: Support, labels: []align(1) const u32, messages: usize, order: d.context.Order, limits: *Limits) !void {
+    for (labels, 0..) |label, x| {
+        if (label >= messages) return invalid;
+        for (labels[0..x], 0..) |other, y| {
+            try limits.charge(1);
+            if (label != other and try forced(source, order, x, y, limits)) return invalid;
+        }
+    }
+    try limits.charge(0);
+}
+
+const Pending = enum { none, pairs };
+
+fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits, comptime supplied: bool) !Pending {
     try limits.charge(1);
     const w = source.columns;
     if (w == 0 or source.answers.len % w != 0 or cells == 0 or cells > source.answers.len or cells % w != 0)
@@ -86,6 +105,7 @@ pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, orde
     if (labels.len != rows) return invalid;
     if (cells > limits.max_frontier_bytes) return error.Exhausted;
     const decoder = @as(u128, source.answers.len) + 2 * @as(u128, cells);
+    var pending: Pending = .none;
     if (path_len) |len| {
         if (len < 3 or len > rows or cells == w) return invalid;
         // Each edge scans all columns. The endpoint conflict adds one pair.
@@ -94,17 +114,25 @@ pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, orde
     } else if (cells > w) {
         const pairs = @as(u128, rows) * (rows - 1) / 2;
         if (pairs > limits.max_pairs or decoder + pairs > limits.max_work) return error.Exhausted;
-        for (labels, 0..) |label, x| {
-            if (label >= cells / w) return invalid;
-            for (labels[0..x], 0..) |other, y| {
-                try limits.charge(1);
-                if (label != other and try forced(source, order, x, y, limits)) return invalid;
-            }
+        // Check a supplied decoder first if every possible column probe
+        // fits. Otherwise price the actual proof before any allocation.
+        if (supplied and decoder + pairs * (1 + @as(u128, w)) <= limits.max_work) {
+            pending = .pairs;
+        } else {
+            try checkLeast(source, labels, cells / w, order, limits);
         }
     }
     // For one message, decoder validity alone proves leastness.
     if (decoder > limits.max_work) return error.Exhausted;
     try limits.charge(cells);
+    return pending;
+}
+
+/// The compiler only has labels at this point. Finish the variable-cost
+/// proof before it allocates and emits the decoder.
+pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits) !void {
+    const pending = try fund(source, labels, cells, order, path_len, limits, false);
+    std.debug.assert(pending == .none);
 }
 
 fn checkDimensions(source: Support, table: d.context.SupportTable, result: d.context.SupportResult) !void {
@@ -140,6 +168,7 @@ pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.Suppor
     try checkDimensions(source, table, result);
     try checkRows(source, table, null, limits);
     const len = if (result == .no_least) result.no_least.path.len else null;
-    try prepare(source, table.labels, table.answers.len, order, len, limits);
+    const pending = try fund(source, table.labels, table.answers.len, order, len, limits, true);
     try finish(alloc, source, table, order, result, limits);
+    if (pending == .pairs) try checkLeast(source, table.labels, table.answers.len / source.columns, order, limits);
 }

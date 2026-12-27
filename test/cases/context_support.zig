@@ -415,6 +415,36 @@ test "§10.3 check dimensions and every supplied row before comparing any pairs"
         const empty = p.law.context.Support{ .columns = 2, .answers = &.{ 0, 1, 0, 2, null, null } };
         limits = scan;
         try reject(error.InvalidSupport, verify(fail.allocator(), empty, table, order, .least, &limits));
+
+        const sparse = p.law.context.Support{ .columns = 2, .answers = &.{ null, 1, 0, 2, 0, 3 } };
+        wrong.labels = &.{ 2, 0, 1 };
+        wrong.answers = &.{ 0, 2, 0, 3, 42, 1 };
+        limits = scan;
+        try reject(error.InvalidCertificate, verify(fail.allocator(), sparse, wrong, order, .least, &limits));
     }
     try expect(!fail.has_induced_failure);
+}
+
+test "§10.3 shared messages accept only answers supplied by a peer" {
+    const source = p.law.context.Support{ .columns = 2, .answers = &.{ null, 0, 42, 0, null, 1 } };
+    var table = d.context.SupportTable{ .columns = 2, .labels = &.{ 1, 1, 0 }, .answers = &.{ null, 1, 42, 0 } };
+    for ([_]Order{ .payload, .joint }) |order| {
+        // 22 units for the scans, 3 pairs, 4 probes out of a possible 6.
+        for ([_]u64{ 29, 30, 31 }) |budget| {
+            var limits = d.DerivationLimits{ .max_work = budget };
+            try verify(alloc, source, table, order, .least, &limits);
+            try equal(budget - 29, limits.max_work);
+        }
+        var limits = d.DerivationLimits{ .max_work = 28 };
+        var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        try reject(error.Exhausted, verify(fail.allocator(), source, table, order, .least, &limits));
+        try expect(!fail.has_induced_failure);
+
+        const original = table.answers;
+        defer table.answers = original;
+        table.answers = &.{ 42, 1, 42, 0 };
+        limits = .{ .max_work = 31 };
+        try reject(error.InvalidCertificate, verify(alloc, source, table, order, .least, &limits));
+        try expect(31 - limits.max_work <= 22);
+    }
 }
