@@ -4,7 +4,7 @@ This contract applies to all tracked Zig code in Praxis, including implementatio
 tests, demos, and build tools. It adapts
 [TigerBeetle TigerStyle at `ba8d4b3`](https://github.com/tigerbeetle/tigerbeetle/blob/ba8d4b347cbb29057fd52243d2909b7a830f9336/docs/TIGER_STYLE.md)
 and the
-[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/bff97169c78e9b13b7152763806a6e2a575b45e5/docs/engineering/TIGER_STYLE.md)
+[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/60e112f78c5de71958a288cbe4f723ca73116153/docs/engineering/TIGER_STYLE.md)
 to Praxis's bounded finite derivations, zero-dependency Zig toolchain, and
 offline-verifiable proofs. Safety, performance, and developer experience are the
 priorities, in that order.
@@ -43,7 +43,7 @@ priorities, in that order.
 ## Mechanical gate
 
 `tools/tiger_style.zig` runs the pinned `skills-zig` native auditor
-(`bff97169c78e9b13b7152763806a6e2a575b45e5`) outside `build.zig.zon`. It runs
+(`60e112f78c5de71958a288cbe4f723ca73116153`) outside `build.zig.zon`. It runs
 the auditor's self-tests and executes `audit-commit --head HEAD --forbid-global-capabilities`
 over raw Git blobs of every tracked `.zig` file in a clean commit.
 
