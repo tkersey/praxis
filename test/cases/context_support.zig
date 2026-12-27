@@ -223,29 +223,6 @@ test "§3.4 every edge on a long obstruction path is individually feasible" {
     }
 }
 
-const ExpireOnFree = struct {
-    signal: std.atomic.Value(bool) = .init(false),
-
-    fn allocator(self: *ExpireOnFree) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{
-            .alloc = acquire,
-            .resize = std.mem.Allocator.noResize,
-            .remap = std.mem.Allocator.noRemap,
-            .free = release,
-        } };
-    }
-
-    fn acquire(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        return alloc.rawAlloc(len, alignment, ra);
-    }
-
-    fn release(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *ExpireOnFree = @ptrCast(@alignCast(ctx));
-        alloc.rawFree(bytes, alignment, ra);
-        self.signal.store(true, .monotonic);
-    }
-};
-
 test "§10.3 verification observes expiration during scratch release even for wide rows" {
     var cells: [4097]?u32 = @splat(null);
     for ([_]usize{ 1, 255, 256, 257, 4097 }) |width| {
@@ -255,7 +232,7 @@ test "§10.3 verification observes expiration during scratch release even for wi
         var budget = d.DerivationLimits{};
         var solution = try compile(alloc, source, .joint, &budget);
         defer solution.deinit();
-        var timer = ExpireOnFree{};
+        var timer = @import("oracle").ExpireOnFree{};
         var limits = d.DerivationLimits{ .expired = &timer.signal };
         try reject(error.Exhausted, verify(timer.allocator(), source, solution.table, .joint, solution.result, &limits));
         try expect(timer.signal.load(.monotonic));

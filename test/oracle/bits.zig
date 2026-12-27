@@ -363,3 +363,28 @@ test "scoped histories use the first choice and the first subsequent perform" {
     try equal(6, scoped(handlers, true, true, history[0..4]).output);
     try equal(3, scoped(handlers, false, false, history[0..4]).output);
 }
+
+/// Set a deadline at the observable boundary between scratch release
+/// and publication of a verified answer.
+pub const ExpireOnFree = struct {
+    signal: std.atomic.Value(bool) = .init(false),
+
+    pub fn allocator(self: *ExpireOnFree) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = acquire,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = release,
+        } };
+    }
+
+    fn acquire(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return std.testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn release(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *ExpireOnFree = @ptrCast(@alignCast(ctx));
+        std.testing.allocator.rawFree(bytes, alignment, ra);
+        self.signal.store(true, .monotonic);
+    }
+};

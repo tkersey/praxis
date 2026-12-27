@@ -170,6 +170,18 @@ The `.payload` order compares messages alone. The `.joint` order compares the me
 
 Input storage may be released after compilation. The solution owns the row labels, the decoder entries and any conflict path. The caller must preserve the authorized column source until decode. A message and column that no row supports produce `UnreachableInput` at the API boundary. That error supplies no additional observation inside the model.
 
+### Retain just enough to refine an old observation
+
+Pass `compiler.context.compileRefinement` the old and target observations of every reachable history. The encoder must have access to both observations at save time, except where the old observation alone already determines the target. The compiler checks the distinct pairs and assigns labels in increasing target order **within each old class**. A label has meaning only with that old class and that table.
+
+For the once-only choice between A and B, 13 of the 16 old classes already determine the result of permitting the sequence. The other three each admit two targets. The reachable joint image has 19 pairs. Reusing labels 0 and 1 across the three splits suffices because the decoder also retains the old class.
+
+- Call `table.save(old, target)` before losing the supplementary observation. A singleton returns null. If the observation was withdrawn, `save(old, null)` succeeds only for a singleton.
+- Keep the label with the old class. After discarding the histories, call `table.resolve(old, label)`. A split with no label returns `MissingSupport`. An extra label on a singleton is invalid.
+- The solution owns the image and may outlive the input pairs. Release it with `deinit` after the last use of its table.
+
+This computes the supplement relative to the given complete support. If the encoder can see only a projection, use the side-information problem above. The tests derive both observations from the same 4,096 histories and check every observation bit independently.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.
