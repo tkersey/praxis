@@ -390,7 +390,7 @@ test "§10.3 equal message counts can require different proof work before alloca
     }
 }
 
-test "§10.3 reject malformed dimensions before comparing any row pairs" {
+test "§10.3 check dimensions and every supplied row before comparing any pairs" {
     const source = p.law.context.Support{ .columns = 2, .answers = &.{ 0, 1, 0, 2, 0, 3 } };
     const table = d.context.SupportTable{ .columns = 2, .labels = &.{ 0, 1, 2 }, .answers = source.answers };
     var control = d.DerivationLimits{};
@@ -401,6 +401,20 @@ test "§10.3 reject malformed dimensions before comparing any row pairs" {
         wrong.columns = columns;
         var limits = d.DerivationLimits{ .max_work = source.answers.len + 2, .max_pairs = 0 };
         try reject(error.InvalidCertificate, verify(fail.allocator(), source, wrong, .payload, .least, &limits));
+    }
+    for ([_]Order{ .payload, .joint }) |order| {
+        const scan = d.DerivationLimits{ .max_work = source.answers.len + 1, .max_pairs = 0 };
+        var limits = scan;
+        var wrong = table;
+        wrong.labels = &.{ 0, 1, 3 };
+        try reject(error.InvalidCertificate, verify(fail.allocator(), source, wrong, order, .least, &limits));
+        wrong = table;
+        wrong.answers = &.{ 0, 1, 0, 2, 0, null };
+        limits = scan;
+        try reject(error.InvalidCertificate, verify(fail.allocator(), source, wrong, order, .least, &limits));
+        const empty = p.law.context.Support{ .columns = 2, .answers = &.{ 0, 1, 0, 2, null, null } };
+        limits = scan;
+        try reject(error.InvalidSupport, verify(fail.allocator(), empty, table, order, .least, &limits));
     }
     try expect(!fail.has_induced_failure);
 }

@@ -17,7 +17,7 @@ pub const compiler = struct {
         const std = @import("std");
         const Allocator = std.mem.Allocator;
         pub fn verifySupport(alloc: Allocator, source: law.context.Support, table: data.context.SupportTable, order: law.context.Order, result: data.context.SupportResult, limits: *data.DerivationLimits) !void {
-            try source.validate(limits);
+            try source.validateDimensions(limits);
             try @import("simulation").support.verify(alloc, source, table, order, result, limits);
         }
 

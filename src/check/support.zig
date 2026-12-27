@@ -8,25 +8,31 @@ fn row(source: Support, x: usize) []const ?u32 {
     return source.answers[x * source.columns ..][0..source.columns];
 }
 
+fn checkRows(source: Support, table: d.context.SupportTable, touched: ?[]u8, limits: *Limits) !void {
+    const messages = table.answers.len / source.columns;
+    for (table.labels, 0..) |label, x| {
+        if (label >= messages) return invalid;
+        var supported = false;
+        try limits.charge(source.columns);
+        for (row(source, x), 0..) |answer, y| {
+            try limits.pollScan(y);
+            if (answer == null) continue;
+            const index = @as(usize, label) * source.columns + y;
+            if (table.answers[index] != answer) return invalid;
+            if (touched) |marks| marks[index] = 1;
+            supported = true;
+        }
+        if (!supported) return error.InvalidSupport;
+    }
+}
+
 fn checkDecoder(source: Support, table: d.context.SupportTable, touched: []u8, limits: *Limits) !void {
     const messages = table.answers.len / source.columns;
     for (touched, 0..) |*cell, i| {
         try limits.pollScan(i);
         cell.* = 0;
     }
-    for (table.labels, 0..) |label, x| {
-        if (label >= messages) return invalid;
-        var supported = false;
-        for (row(source, x), 0..) |answer, y| {
-            try limits.charge(1);
-            if (answer == null) continue;
-            const index = @as(usize, label) * source.columns + y;
-            if (table.answers[index] != answer) return invalid;
-            touched[index] = 1;
-            supported = true;
-        }
-        if (!supported) return invalid;
-    }
+    try checkRows(source, table, touched, limits);
     for (0..messages) |message| {
         var reachable = false;
         for (0..source.columns) |y| {
@@ -104,6 +110,8 @@ pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, orde
 fn checkDimensions(source: Support, table: d.context.SupportTable, result: d.context.SupportResult) !void {
     const rows = table.labels.len;
     if (source.columns == 0 or table.columns != source.columns or rows != source.answers.len / source.columns) return invalid;
+    const cells = table.answers.len;
+    if (cells == 0 or cells > source.answers.len or cells % source.columns != 0) return invalid;
     if (result == .no_least) {
         const w = result.no_least;
         if (w.rows != rows or w.column >= source.columns or w.path.len < 3 or w.path.len > rows) return invalid;
@@ -127,8 +135,10 @@ pub fn finish(alloc: std.mem.Allocator, source: Support, table: d.context.Suppor
 }
 
 pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
-    // A supplied table is already available before the first pair probe.
+    // Use the source validation pass to check every supplied assignment.
+    // Only after this can it be worth proving the partition is least.
     try checkDimensions(source, table, result);
+    try checkRows(source, table, null, limits);
     const len = if (result == .no_least) result.no_least.path.len else null;
     try prepare(source, table.labels, table.answers.len, order, len, limits);
     try finish(alloc, source, table, order, result, limits);
