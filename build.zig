@@ -109,6 +109,7 @@ pub fn build(b: *Build) void {
         .{ context, "context_refinement" },
         .{ context, "context_choice" },
         .{ context, "context_coordination" },
+        .{ context, "context_routes" },
         .{ context, "context_word" },
     };
     var paths: [suites.len][]const u8 = undefined;
