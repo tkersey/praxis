@@ -186,3 +186,22 @@ pub const Late = struct {
         return .{ .plan = plan, .cut = try run.restore(plan.checked(), bytes) };
     }
 };
+
+pub const JoinIdentity = struct { identity: check.Identity };
+
+pub const JoinedPlan = struct {
+    plan: *const LatePlan,
+    index: *const JoinIndex,
+
+    pub fn deinit(self: JoinedPlan) void {
+        self.index.deinit();
+        self.plan.deinit();
+    }
+};
+
+pub fn admitLateJoin(alloc: Allocator, bytes: []const u8, expected: JoinIdentity, limits: check.Limits, budget: *Limits) !JoinedPlan {
+    try budget.charge(0);
+    const plan = try admitLate(alloc, bytes, expected.identity, limits);
+    errdefer plan.deinit();
+    return .{ .plan = plan, .index = try plan.prepareJoin(alloc, budget) };
+}

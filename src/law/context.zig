@@ -27,9 +27,17 @@ pub const Late = struct {
     }
 
     pub fn binding(self: Late) ![32]u8 {
+        return self.bind("Praxis/LateMatch/1");
+    }
+
+    pub fn joinBinding(self: Late) ![32]u8 {
+        return self.bind("Praxis/LateJoin/1");
+    }
+
+    fn bind(self: Late, comptime domain: []const u8) ![32]u8 {
         try self.validate();
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("Praxis/LateMatch/1\x00");
+        hash.update(domain ++ "\x00");
         hash.update(&.{ 2, 2, 0, 0, 0, self.controls });
         var count: [4]u8 = undefined;
         std.mem.writeInt(u32, &count, @intCast(self.tables.len), .little);

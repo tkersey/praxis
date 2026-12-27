@@ -104,6 +104,7 @@ pub fn build(b: *Build) void {
         .{ context, "context_issue" },
         .{ context, "context_stream" },
         .{ context, "context_join" },
+        .{ context, "context_action" },
         .{ context, "context_choice" },
         .{ context, "context_coordination" },
     };
