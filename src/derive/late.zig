@@ -183,11 +183,8 @@ pub fn lower(alloc: Allocator, source: Source, limits: *d.DerivationLimits, peak
         const raw = try discover(&workspace, source, limits, peak);
         defer workspace.release(raw.states);
         defer workspace.release(raw.edges);
-        const frontier = limits.max_frontier_bytes;
-        defer limits.max_frontier_bytes = frontier;
-        limits.max_frontier_bytes -= std.mem.sliceAsBytes(raw.states).len + std.mem.sliceAsBytes(raw.edges).len;
-        const reduced = try quotient.minimizeFor(workspace.allocator(), raw, limits, if (join) .intermediate else .output);
-        peak.* = @max(peak.*, frontier - limits.max_frontier_bytes + reduced.frontier_bytes);
+        const reduced = try quotient.minimizeFor(workspace.allocator(), raw, limits, if (join) .intermediate else .staged_input);
+        peak.* = @max(peak.*, reduced.frontier_bytes);
         break :blk reduced;
     };
     workspace.finish(&result);

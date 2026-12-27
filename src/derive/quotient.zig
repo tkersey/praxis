@@ -150,20 +150,28 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
     return minimizeFor(alloc, raw, work, .output);
 }
 
-/// An intermediate machine shares the frontier with its input until verification finishes.
-pub fn minimizeFor(alloc: Allocator, raw: d.Machine, work: *Limits, comptime destination: enum { output, intermediate }) Error!Result {
+const Storage = enum { output, staged_input, intermediate };
+
+/// Ordinary output borrows the input. A staged input counts against the
+/// frontier. An intermediate keeps both graphs live through verification.
+pub fn minimizeFor(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Storage) Error!Result {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
-    var result = try refine(workspace.allocator(), raw, work, destination == .intermediate);
+    var result = try refine(workspace.allocator(), raw, work, storage);
     workspace.finish(&result);
     return result;
 }
 
-fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime intermediate: bool) Error!Result {
+fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Storage) Error!Result {
     try start(raw, work);
     const n = raw.states.len;
+    const stride = @sizeOf(d.State) + @as(usize, raw.action_count) * @sizeOf(d.Edge);
+    if (storage != .output and n > work.max_frontier_bytes / stride) return error.Exhausted;
+    const held = if (storage == .output) 0 else n * stride;
+    const available = work.max_frontier_bytes - held;
     const row_scratch = 3 * @sizeOf(u32);
-    if (n > work.max_frontier_bytes / row_scratch) return error.Exhausted;
+    if (n > available / row_scratch) return error.Exhausted;
+    if (storage == .intermediate and available < stride) return error.Exhausted;
     const round_bytes = @sizeOf(Round) + n * @sizeOf(u32);
     const max_rounds = @min(n, work.max_proof_bytes / round_bytes);
     if (max_rounds == 0) return error.Exhausted;
@@ -198,16 +206,15 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime intermediate
         len += 1;
         signatures.previous = classes;
     }
-    if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
     const final = rounds[len - 1];
     const edge_count = @as(usize, final.count) * raw.action_count;
     var peak = n * row_scratch;
-    if (intermediate) {
-        const stride = @sizeOf(d.State) + @as(usize, raw.action_count) * @sizeOf(d.Edge);
-        if (final.count > work.max_frontier_bytes / stride) return error.Exhausted;
+    if (storage == .intermediate) {
+        if (final.count > available / stride) return error.Exhausted;
         // The signature scratch has already been released.
         peak = @max(peak, final.count * stride);
     }
+    if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
     try work.charge(2 * @as(u64, n) + raw.edges.len);
     try work.charge(2 * @as(u64, edge_count) + raw.edges.len);
     const states = try alloc.alloc(d.State, final.count);
@@ -233,7 +240,7 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime intermediate
         .classes = final.classes,
         .rounds = rounds[0..len],
         .round_capacity = rounds.len,
-        .frontier_bytes = peak,
+        .frontier_bytes = held + peak,
     };
 }
 

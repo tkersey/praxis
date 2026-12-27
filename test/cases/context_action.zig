@@ -209,6 +209,28 @@ test "§7.3 every two-control table admits the promised operation across every s
 const expanded = p.law.context.Late{ .tables = &.{ 59, 1, 17, 16, 5, 179 } };
 
 test "§10.3 the raw graph overlaps the online candidate before discovering a finer join" {
+    // Direct callers have the same overlap, even for one self-loop.
+    const states = try alloc.alloc(p.data.State, 1);
+    defer alloc.free(states);
+    const edges = try alloc.alloc(p.data.Edge, 1);
+    defer alloc.free(edges);
+    states[0] = .{ .sort = 0, .view = 0 };
+    edges[0] = .{ .output = 0, .target = 0 };
+    const raw = p.data.Machine{ .states = states, .edges = edges, .action_count = 1 };
+    for ([_]usize{ 28, 31 }) |limit| {
+        var short = p.data.DerivationLimits{ .max_frontier_bytes = limit };
+        var none = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        try reject(error.Exhausted, p.quotient.minimizeFor(none.allocator(), raw, &short, .intermediate));
+        try std.testing.expect(!none.has_induced_failure);
+    }
+    var both = p.data.DerivationLimits{ .max_frontier_bytes = 32 };
+    var reduced = try p.quotient.minimizeFor(alloc, raw, &both, .intermediate);
+    defer reduced.deinit();
+    try equal(32, reduced.frontier_bytes);
+    var borrowed = try p.quotient.minimize(alloc, raw, .{ .max_frontier_bytes = 12 });
+    defer borrowed.deinit();
+    try equal(12, borrowed.frontier_bytes);
+
     const compile = p.compiler.context.compileLateJoin;
     // 16 raw rows and 6 online rows, each with two letters and six selectors.
     const overlap = 22 * (@sizeOf(p.data.State) + 8 * @sizeOf(p.data.Edge));
