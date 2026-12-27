@@ -6,7 +6,7 @@ const Workspace = @import("workspace.zig");
 pub const Solution = struct {
     allocator: std.mem.Allocator,
     table: d.context.Refinement,
-    storage: ?[]u8 = null,
+    storage: ?[]const u8 = null,
 
     pub fn deinit(self: *Solution) void {
         if (self.storage) |bytes| self.allocator.free(bytes) else self.allocator.free(self.table.image);

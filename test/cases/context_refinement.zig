@@ -150,6 +150,11 @@ fn load(a: std.mem.Allocator) !void {
     var result = try compile(a, &small, &limits);
     defer result.deinit();
     try equal(3, result.table.image.len);
+    // The fixed allocator retains the same checked image through both views.
+    if (result.storage) |bytes| {
+        try expect(@TypeOf(bytes) == []const u8);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(result.table.image), bytes);
+    }
     try reject(error.InvalidLabel, result.table.resolve(0, 0));
 }
 
