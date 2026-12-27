@@ -53,7 +53,6 @@ fn forced(source: Support, order: d.context.Order, left: usize, right: usize, li
 
 fn checkPath(source: Support, order: d.context.Order, witness: d.context.Witness, seen: []u8, limits: *Limits) !void {
     const path = witness.path;
-    if (witness.rows != seen.len or witness.column >= source.columns or path.len < 3 or path.len > seen.len) return invalid;
     try limits.charge(seen.len);
     for (seen, 0..) |*cell, i| {
         try limits.pollScan(i);
@@ -77,15 +76,36 @@ pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.Suppor
     const rows = source.answers.len / columns;
     if (table.labels.len != rows or table.columns != columns) return invalid;
     if (table.answers.len == 0 or table.answers.len > source.answers.len or table.answers.len % columns != 0) return invalid;
-    const bytes = @max(rows, table.answers.len);
+    const cells = table.answers.len;
+    const messages = cells / columns;
+    const bytes = if (result == .least) cells else @max(rows, cells);
     if (bytes > limits.max_frontier_bytes) return error.Exhausted;
-    try limits.charge(table.answers.len);
+    // Bound the mandatory scans before asking for scratch. Keep incremental
+    // charges below so short-circuiting at a conflict pays only for its prefix.
+    const n: u128 = rows;
+    const proof: u128 = switch (result) {
+        .least => if (messages == 1) 0 else blk: {
+            // Every message must occur. The fewest unequal pairs occur when
+            // all but one message have a single row. Each probes at least once.
+            const unequal = (messages - 1) * (2 * n - messages) / 2;
+            break :blk n * (n - 1) / 2 + unequal;
+        },
+        .no_least => |witness| blk: {
+            const len = witness.path.len;
+            if (witness.rows != rows or witness.column >= columns or len < 3 or len > rows) return invalid;
+            // Every valid edge agrees throughout its shared support.
+            break :blk n + len + (len - 1) * columns;
+        },
+    };
+    if (proof + source.answers.len + 2 * @as(u128, cells) > limits.max_work) return error.Exhausted;
+    try limits.charge(cells);
     {
         const scratch = try alloc.alloc(u8, bytes);
         defer alloc.free(scratch);
         try checkDecoder(source, table, scratch[0..table.answers.len], limits);
         switch (result) {
-            .least => for (table.labels, 0..) |label, x| {
+            // A checked single message already merges every pair.
+            .least => if (messages > 1) for (table.labels, 0..) |label, x| {
                 for (table.labels[0..x], 0..) |other, y| {
                     try limits.charge(1);
                     if (label != other and try forced(source, order, x, y, limits)) return invalid;

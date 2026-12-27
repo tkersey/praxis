@@ -262,3 +262,57 @@ test "§10.3 insufficient first work and frontier fail before requesting storage
     try reject(error.Exhausted, compile(fail.allocator(), example, .payload, &limits));
     try expect(!fail.has_induced_failure);
 }
+
+test "§10.3 each support stage must fund its scans before requesting storage" {
+    // The three-row case needs labels, traversal, decoder, path and finally
+    // independent checking. Stop short before each allocation in turn.
+    for ([_]u64{ 10, 10, 42, 48, 78 }, 0..) |work, index| {
+        var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        var limits = d.DerivationLimits{ .max_work = work };
+        try reject(error.Exhausted, compile(fail.allocator(), example, .payload, &limits));
+        try expect(!fail.has_induced_failure);
+    }
+    var exact = d.DerivationLimits{ .max_work = 79 };
+    var solution = try compile(alloc, example, .payload, &exact);
+    defer solution.deinit();
+    try equal(0, exact.max_work);
+    var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var short = d.DerivationLimits{ .max_work = 31 };
+    try reject(error.Exhausted, verify(fail.allocator(), example, solution.table, .payload, solution.result, &short));
+    try expect(!fail.has_induced_failure);
+}
+
+test "§3.4 one checked message needs no witness storage or pair comparisons" {
+    const cells: [1024]?u32 = @splat(42);
+    const source = p.law.context.Support{ .columns = 1, .answers = &cells };
+    var labels: [1024]u32 = @splat(0);
+    const table = d.context.SupportTable{ .columns = 1, .labels = &labels, .answers = &.{42} };
+    for ([_]Order{ .payload, .joint }) |order| {
+        var limits = d.DerivationLimits{ .max_work = 2052, .max_frontier_bytes = 1 };
+        try verify(alloc, source, table, order, .least, &limits);
+        try equal(0, limits.max_work);
+        limits = .{ .max_work = 2051 };
+        try reject(error.Exhausted, verify(alloc, source, table, order, .least, &limits));
+        limits = .{ .max_frontier_bytes = 0 };
+        try reject(error.Exhausted, verify(alloc, source, table, order, .least, &limits));
+        labels[1023] = 1;
+        defer labels[1023] = 0;
+        limits = .{};
+        try reject(error.InvalidCertificate, verify(alloc, source, table, order, .least, &limits));
+    }
+}
+
+test "§10.3 checking a conflict pays for the distinguishing prefix" {
+    var cells = [_]?u32{ 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+    const source = p.law.context.Support{ .columns = 5, .answers = &cells };
+    const table = d.context.SupportTable{ .columns = 5, .labels = &.{ 0, 1 }, .answers = &cells };
+    var limits = d.DerivationLimits{ .max_work = 44 };
+    try verify(alloc, source, table, .payload, .least, &limits);
+    try equal(0, limits.max_work);
+    std.mem.swap(?u32, &cells[5], &cells[9]);
+    limits = .{ .max_work = 47 };
+    try reject(error.Exhausted, verify(alloc, source, table, .payload, .least, &limits));
+    limits = .{ .max_work = 48 };
+    try verify(alloc, source, table, .payload, .least, &limits);
+    try equal(0, limits.max_work);
+}

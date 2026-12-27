@@ -64,7 +64,6 @@ fn partition(alloc: Allocator, source: Source, order: Order, labels: []align(1) 
         var pos: usize = 0;
         while (pos < len) : (pos += 1) {
             const x = queue[pos];
-            try limits.charge(n);
             for (labels, 0..) |*label, y| {
                 try limits.pollScan(y);
                 if (label.* != unseen) continue;
@@ -111,7 +110,11 @@ fn partition(alloc: Allocator, source: Source, order: Order, labels: []align(1) 
 pub fn build(alloc: Allocator, source: Source, order: Order, limits: *Limits) !Solution {
     const n = source.answers.len / source.columns;
     if (n > limits.max_frontier_bytes / (2 * @sizeOf(u32)) or source.columns > limits.max_frontier_bytes) return error.Exhausted;
+    // Every row is queued exactly once and scans all n labels. The first
+    // dequeue compares every other row, even if it discovers no neighbors.
     try limits.charge(n);
+    try limits.charge(@as(u64, n) * n);
+    if (limits.max_work < source.answers.len - source.columns) return error.Exhausted;
     const labels = try alloc.alignedAlloc(u32, .@"1", n);
     errdefer alloc.free(labels);
     const choice = try partition(alloc, source, order, labels, limits);
@@ -120,14 +123,17 @@ pub fn build(alloc: Allocator, source: Source, order: Order, limits: *Limits) !S
     // The independent decoder check needs one scratch byte per cell.
     if (cells > limits.max_frontier_bytes) return error.Exhausted;
     if (choice == .path and choice.path.len > limits.max_proof_bytes / @sizeOf(u32)) return error.Exhausted;
+    // Fund both outputs together before either allocation.
     try limits.charge(cells);
+    if (choice == .path) try limits.charge(@as(u64, n) + choice.path.len);
+    try limits.charge(source.answers.len);
     const answers = try alloc.alignedAlloc(?u32, .@"1", cells);
     errdefer alloc.free(answers);
     var result: d.context.SupportResult = .least;
     errdefer if (result == .no_least) alloc.free(result.no_least.path);
     if (choice == .path) {
         const len = choice.path.len;
-        try limits.charge(@as(u64, n) + len);
+        try limits.charge(0);
         const path = try alloc.alignedAlloc(u32, .@"1", len);
         result = .{ .no_least = .{ .path = path, .column = choice.path.column, .rows = n } };
         for (path, 0..) |*row, i| {
@@ -146,7 +152,6 @@ pub fn build(alloc: Allocator, source: Source, order: Order, limits: *Limits) !S
         answer.* = null;
     }
     for (labels, 0..) |label, x| {
-        try limits.charge(source.columns);
         const row = source.answers[x * source.columns ..][0..source.columns];
         for (row, 0..) |value, y| {
             try limits.pollScan(y);
