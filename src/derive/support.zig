@@ -107,14 +107,32 @@ fn partition(alloc: Allocator, source: Source, order: Order, labels: []align(1) 
     return .{ .labels = count };
 }
 
+// After label initialization and the n full queue scans, either result must
+// still pay for partitioning, writing both outputs and checking them.
+fn minimumWork(n: u128, w: u128, pairs: u128, limits: *const Limits) u128 {
+    // For m components every pair is visited, and the n-m tree edges are
+    // revisited. Each additional message saves w but adds 3w in decoder
+    // work alone. The minimum occurs at m = 1.
+    const least = pairs * (w + 1) + (3 * n + 2) * w + 1;
+    if (n < 3 or w < 2 or limits.max_proof_bytes < 3 * @sizeOf(u32) or
+        (n - 1) * w > limits.max_frontier_bytes) return least;
+
+    // An obstruction needs at least n+1 row comparisons. If the first
+    // dequeue discovers everyone, the conflict must be between nonroots.
+    // Otherwise the queue makes at least n comparisons before rechecking.
+    // The earliest conflict scans one label and gives a three-row path.
+    const obstruction = 6 * n * w + 4 * n + 8;
+    return @min(least, obstruction);
+}
+
 pub fn build(alloc: Allocator, source: Source, order: Order, limits: *Limits) !Solution {
     const n = source.answers.len / source.columns;
-    if (n > limits.max_frontier_bytes / (2 * @sizeOf(u32)) or source.columns > limits.max_frontier_bytes) return error.Exhausted;
-    // Every row is queued exactly once and scans all n labels. The first
-    // dequeue compares every other row, even if it discovers no neighbors.
+    const pairs = @as(u64, n) * (n - 1) / 2;
+    if (pairs > limits.max_pairs or n > limits.max_frontier_bytes / (2 * @sizeOf(u32)) or
+        source.columns > limits.max_frontier_bytes) return error.Exhausted;
     try limits.charge(n);
     try limits.charge(@as(u64, n) * n);
-    if (limits.max_work < source.answers.len - source.columns) return error.Exhausted;
+    if (minimumWork(n, source.columns, pairs, limits) > limits.max_work) return error.Exhausted;
     const labels = try alloc.alignedAlloc(u32, .@"1", n);
     errdefer alloc.free(labels);
     const choice = try partition(alloc, source, order, labels, limits);
@@ -127,6 +145,8 @@ pub fn build(alloc: Allocator, source: Source, order: Order, limits: *Limits) !S
     try limits.charge(cells);
     if (choice == .path) try limits.charge(@as(u64, n) + choice.path.len);
     try limits.charge(source.answers.len);
+    const check = try source.checkCost(cells, if (choice == .path) choice.path.len else null);
+    if (check.work > limits.max_work) return error.Exhausted;
     const answers = try alloc.alignedAlloc(?u32, .@"1", cells);
     errdefer alloc.free(answers);
     var result: d.context.SupportResult = .least;

@@ -316,3 +316,50 @@ test "§10.3 checking a conflict pays for the distinguishing prefix" {
     try verify(alloc, source, table, .payload, .least, &limits);
     try equal(0, limits.max_work);
 }
+
+test "§10.3 only the pairs needed by the submitted proof count toward verification" {
+    const cells: [1449]?u32 = @splat(42);
+    const labels: [1449]u32 = @splat(0);
+    const source = p.law.context.Support{ .columns = 1, .answers = &cells };
+    const table = d.context.SupportTable{ .columns = 1, .labels = &labels, .answers = &.{42} };
+    var limits = d.DerivationLimits{ .max_pairs = 0, .max_frontier_bytes = 1, .max_work = 2902 };
+    try verify(alloc, source, table, .joint, .least, &limits);
+    try equal(0, limits.max_work);
+
+    const split = p.law.context.Support{ .columns = 1, .answers = &.{ 0, 1 } };
+    for ([_]u64{ 10, 10, 23 }, 0..) |work, index| {
+        var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+        limits = .{ .max_work = work };
+        try reject(error.Exhausted, compile(fail.allocator(), split, .payload, &limits));
+        try expect(!fail.has_induced_failure);
+    }
+    limits = .{ .max_pairs = 1, .max_work = 24 };
+    var solution = try compile(alloc, split, .payload, &limits);
+    defer solution.deinit();
+    try equal(0, limits.max_work);
+    limits = .{ .max_pairs = 0 };
+    try reject(error.Exhausted, verify(alloc, split, solution.table, .payload, .least, &limits));
+}
+
+test "§10.3 the shortest obstruction can cost less than any completed least table" {
+    var cells: [20]?u32 = @splat(0);
+    cells[2] = 1;
+    for (2..10) |i| cells[2 * i] = null;
+    const source = p.law.context.Support{ .columns = 2, .answers = &cells };
+    for ([_]Order{ .joint, .payload }) |order| {
+        var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var limits = d.DerivationLimits{ .max_work = 298 };
+        try reject(error.Exhausted, compile(fail.allocator(), source, order, &limits));
+        try expect(!fail.has_induced_failure);
+        limits = .{ .max_work = 299, .max_pairs = 45 };
+        var solution = try compile(alloc, source, order, &limits);
+        defer solution.deinit();
+        try equal(0, limits.max_work);
+        try equal(3, solution.result.no_least.path.len);
+        limits = .{ .max_pairs = 2 };
+        try reject(error.Exhausted, verify(fail.allocator(), source, solution.table, order, solution.result, &limits));
+        try expect(!fail.has_induced_failure);
+        limits = .{ .max_pairs = 3 };
+        try verify(alloc, source, solution.table, order, solution.result, &limits);
+    }
+}

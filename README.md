@@ -164,6 +164,8 @@ const answer = try solution.table.decode(message, 1);
 
 The row order is A, B, C. Merging A with B works, and merging B with C works. Merging all three would give conflicting answers at column 1. The result is `.no_least`. The table still executes a sufficient encoding. Its witness identifies the conflicting column and the path. Each `witness.encode(step, row)` gives a feasible encoding merging just the pair at that step. These witness encodings use their own message numbers. Use only `table.encode` with `table.decode`. Replacing the null with zero makes a least encoding possible.
 
+`max_pairs` bounds the distinct row pairs available to each operation. Compilation reserves the full set of unordered pairs. Standalone verification of a least table needs that set only when the table has more than one message. Checking a conflict path counts its adjacent pairs and the conflicting pair at the endpoints.
+
 The `.payload` order compares messages alone. The `.joint` order compares the message together with the column over reachable worlds. The checker verifies all supported answers and the absence of extra decoder entries. It also verifies the requested order's leastness or the entire obstruction. These claims apply to one deterministic exchange with this fixed support.
 
 Input storage may be released after compilation. The solution owns the row labels, the decoder entries and any conflict path. The caller must preserve the authorized column source until decode. A message and column that no row supports produce `UnreachableInput` at the API boundary. That error supplies no additional observation inside the model.
