@@ -59,6 +59,7 @@ test "§7.3 both prepend maps commute with every push and ordered regrouping pre
     for (&tables, 0..) |*table, i| table.* = @intCast(i);
     const plan = try compile(&tables);
     defer plan.deinit();
+    try expectNoStorage(plan, 0);
     var budget: p.data.DerivationLimits = .{};
     const index = try plan.prepareJoin(alloc, &budget);
     defer index.deinit();
@@ -201,10 +202,19 @@ fn prepare(a: std.mem.Allocator, plan: *const p.run.context.LatePlan) !void {
     try equal(4, index.maxLength());
 }
 
+fn expectNoStorage(plan: *const p.run.context.LatePlan, work: u64) !void {
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var limits = Limits{ .max_work = work };
+    try reject(error.Exhausted, plan.prepareJoin(failing.allocator(), &limits));
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
 test "§10.3 index allocation, expiration and exact work limits leave the input usable" {
     const plan = try pure(&.{ 1, 2 });
     defer plan.deinit();
     const state = try append(Late.initial(plan), "a");
+    // Nine parent entries and two initial transitions precede the traversal.
+    for (0..9 + 2) |work| try expectNoStorage(plan, work);
     try std.testing.checkAllAllocationFailures(alloc, prepare, .{plan});
     var memory: [1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(memory[1..]);

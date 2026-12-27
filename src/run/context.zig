@@ -26,7 +26,7 @@ const Index = struct {
         const words = std.mem.bytesAsSlice(u32, temp);
         const queue = words[0..n];
         const prepend = std.mem.bytesAsSlice([2]u32, temp[n * @sizeOf(u32) ..]);
-        try budget.charge(n + 2);
+        try budget.charge(0);
         const unseen = std.math.maxInt(u32);
         @memset(self.parent, unseen);
         self.parent[0] = 0;
@@ -83,7 +83,6 @@ pub const LatePlan = opaque {
     }
 
     pub fn prepareJoin(self: *const LatePlan, alloc: Allocator, budget: *Limits) !*const JoinIndex {
-        try budget.charge(0);
         const m = self.checked().machine();
         const n = m.states.len - 1;
         const header = @sizeOf(Index) + @alignOf(Index) - 1;
@@ -91,6 +90,8 @@ pub const LatePlan = opaque {
         if (n > budget.max_states or n > budget.max_edges / 2 or
             n > budget.max_frontier_bytes / (3 * @sizeOf(u32)) or bytes > budget.max_proof_bytes)
             return error.Exhausted;
+        // Reserve the parent initialization and both root pushes before either allocation.
+        try budget.charge(n + 2);
         const storage = try alloc.alloc(u8, @intCast(bytes));
         errdefer alloc.free(storage);
         const offset = std.mem.alignPointerOffset(storage.ptr, @alignOf(Index)).?;
