@@ -25,7 +25,7 @@ const Repo = struct {
             "-c", "core.ignoreCase=false",
         };
         const argv = try mem.concat(self.arena, Text, &.{ &prefix, args });
-        if (self.measurement) |m| return process.run(self.arena, self.io, m.scratch, .{
+        if (self.measurement != null) return process.run(self.arena, self.io, .{
             .argv = argv,
             .env = &self.env,
             .cwd = .{ .dir = self.root },
@@ -111,6 +111,7 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
     const copy = if (snapshot) |dest| try Dir.cwd().openDir(io, dest, .{}) else null;
     defer if (copy) |dir| dir.close(io);
     const destination = if (copy) |dir| try dir.realPathFileAlloc(io, ".", arena) else null;
+    const max_file = if (copy != null) (try std.posix.getrlimit(.FSIZE)).cur else 0;
     // Staged deletion plus intent-to-add of a tracked empty file has the
     // same stage-zero entry as the original. Check both content and intent.
     if ((try repo.git(&.{ "diff-index", "--cached", "--ita-invisible-in-index", "--name-only", commit, "--" })).len != 0)
@@ -136,7 +137,10 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
         if (stat.kind != .file) return error.PathMismatch;
         const staged = try std.fmt.allocPrint(arena, "{s} {s} 0\t{s}", .{ mode, oid, path });
         if (!mem.eql(u8, staged, index.next() orelse return error.IndexMismatch)) return error.IndexMismatch;
-        if (copy) |dir| try root.copyFile(path, dir, path, io, .{ .replace = false });
+        if (copy) |dir| {
+            if (stat.size > max_file) return error.FileTooBig;
+            try root.copyFile(path, dir, path, io, .{ .replace = false });
+        }
         try blobs.put(arena, path, oid);
     }
     if (index.next() != null) return error.IndexMismatch;

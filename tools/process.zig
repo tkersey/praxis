@@ -37,8 +37,7 @@ pub fn finish() !void {
     if (endDeferral() != null) return error.Interrupted;
 }
 
-// An unlinked Git log can outlive scratch. Leave it on disk until cleanup.
-var failure: ?struct { git: ?Text, status: Child.Term, log: ?Io.File } = null;
+var failure: ?struct { git: ?Text, status: Child.Term, log: Text } = null;
 
 // The private worker pipe carries either a successful report or a diagnostic
 // (exit 2). Only the launcher can block on an external reader after cleanup.
@@ -71,14 +70,17 @@ fn ignoreBackgroundStop() void {
     posix.sigaction(.TTOU, &.{ .handler = .{ .handler = SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
 }
 
+// Let a failed snapshot write report EFBIG and unwind. A caught disposition
+// resets on exec, so command failures stay visible in the child status.
+fn fileLimit(_: SIG) callconv(.c) void {}
+
 pub fn diagnose(io: Io, err: anyerror) u8 {
     const sig = endDeferral();
-    defer if (failure) |f| if (f.log) |log| log.close(io);
     if (sig) |s| {
         // A worker can still acknowledge cancellation after launcher loss.
         var detail: [448]u8 = undefined;
         var msg = Io.Writer.fixed(&detail);
-        writeFailure(io, &msg, err, true) catch return stopped(s, msg.buffered());
+        writeFailure(&msg, err, true) catch return stopped(s, msg.buffered());
         _ = stopped(s, msg.buffered());
         return if (parent == null) 1 else cancelled;
     }
@@ -88,7 +90,7 @@ pub fn diagnose(io: Io, err: anyerror) u8 {
     }
     var buf: [1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buf);
-    writeFailure(io, &out.interface, err, false) catch return 1;
+    writeFailure(&out.interface, err, false) catch return 1;
     return diagnostic;
 }
 
@@ -105,22 +107,13 @@ pub fn describe(status: Child.Term, buf: *[64]u8) Text {
     } catch unreachable;
 }
 
-fn writeFailure(io: Io, out: *Io.Writer, err: anyerror, stopping: bool) !void {
+fn writeFailure(out: *Io.Writer, err: anyerror, stopping: bool) !void {
     if (failure) |f| {
         var buf: [64]u8 = undefined;
         if (f.git) |name| {
             try out.print("git {s} {s}: ", .{ name, describe(f.status, &buf) });
-            const log = f.log.?;
-            if (stopping) {
-                // A helper acknowledges shutdown at the end of the log.
-                var tail: [320]u8 = undefined;
-                const offset = (try log.length(io)) -| tail.len;
-                const n = try log.readPositionalAll(io, &tail, offset);
-                try out.writeAll(tail[0..n]);
-            } else {
-                var reader = log.reader(io, &.{});
-                _ = try reader.interface.streamRemaining(out);
-            }
+            // A helper acknowledges shutdown at the end of the log.
+            try out.writeAll(if (stopping) f.log[f.log.len -| 320..] else f.log);
         } else switch (f.status) {
             .exited => |code| try out.print("Benchmark stopped: {d}\n", .{code}),
             else => |status| try out.print("Benchmark stopped: {s}\n", .{describe(status, &buf)}),
@@ -174,9 +167,15 @@ pub fn begin(init: std.process.Init) !?u8 {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--worker")) {
         parent = try std.fmt.parseInt(posix.pid_t, args[2], 10);
+        posix.sigaction(.XFSZ, &.{ .handler = .{ .handler = fileLimit }, .mask = mask, .flags = 0 }, null);
         // Only this single-command worker can inherit orphaned helpers.
-        if (@import("builtin").os.tag == .linux)
+        if (@import("builtin").os.tag == .linux) {
             _ = try posix.prctl(.SET_CHILD_SUBREAPER, .{ 1, 0, 0, 0 });
+        } else {
+            // Establish that group membership is observable before starting work.
+            var members: [2]posix.pid_t = undefined;
+            if (groupMembers(getpgrp(), &members) <= 0) return error.GroupUnavailable;
+        }
         // The driver inherits live stderr in a separate process group.
         // TOSTOP on the controlling terminal must not suspend its writes.
         ignoreBackgroundStop();
@@ -220,7 +219,11 @@ pub fn begin(init: std.process.Init) !?u8 {
     if (status == .exited and status.exited == cancelled) return 1;
     const bytes = report.reader(0).buffered();
     const failed_report = status == .exited and status.exited == diagnostic;
-    if (endDeferral()) |sig| return stopped(sig, if (failed_report) bytes else "");
+    if (endDeferral()) |sig| {
+        if (!failed_report) return stopped(sig, "");
+        if (bytes.len <= 448) return stopped(sig, bytes);
+        return stopped(sig, &(bytes[0..96].* ++ bytes[bytes.len - 352 ..][0..352].*));
+    }
     if (failed_report) {
         try Io.File.stderr().writeStreamingAll(io, bytes);
         return 1;
@@ -250,39 +253,121 @@ fn send(pid: posix.pid_t, sig: SIG) !void {
     };
 }
 
-fn observe(io: Io, pid: posix.pid_t) !void {
-    var stopping: ?Io.Timestamp = null;
-    var delay_ms: u32 = 1;
-    while (true) {
-        var info: posix.siginfo_t = undefined;
-        info.signo = @fromBackingInt(0);
-        switch (posix.errno(waitid(1, pid, &info, wait_flags))) {
-            // Darwin also reports stops. Only CLD_EXITED, CLD_KILLED
-            // and CLD_DUMPED mean the group leader has died.
-            .SUCCESS => if (info.signo == .CHLD and info.code >= 1 and info.code <= 3) break,
-            .INTR => continue,
-            else => |err| return posix.unexpectedErrno(err),
+const Text = []const u8;
+
+// File capture can silently lose a Git warning at a write limit.
+const Capture = struct {
+    arena: std.mem.Allocator,
+    git: bool,
+    fds: [2]posix.pollfd,
+    out: std.ArrayList(u8) = .empty,
+    log: std.ArrayList(u8) = .empty,
+    overflow: bool = false,
+
+    fn take(file: *?Io.File) posix.pollfd {
+        const fd = if (file.*) |f| f.handle else -1;
+        file.* = null; // Child.wait must not discard queued bytes.
+        return .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
+    }
+
+    fn close(self: *Capture) void {
+        for (self.fds) |fd| if (fd.fd >= 0) {
+            _ = std.c.close(fd.fd);
+        };
+    }
+
+    fn pending(self: *const Capture) bool {
+        return self.fds[0].fd >= 0 or self.fds[1].fd >= 0;
+    }
+
+    // Give each channel one read, even on hangup. A flood on either
+    // channel must leave time for cancellation and waitid.
+    fn drain(self: *Capture, timeout: i32) !void {
+        if (try posix.poll(&self.fds, timeout) == 0) {
+            if (timeout == 0) return error.IncompleteCommandOutput;
+            return;
         }
+        for (&self.fds, 0..) |*fd, i| {
+            if (fd.fd < 0 or fd.revents == 0) continue;
+            var buf: [16384]u8 = undefined;
+            const n = std.c.read(fd.fd, &buf, buf.len);
+            switch (posix.errno(n)) {
+                .SUCCESS => {},
+                .INTR, .AGAIN => continue,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+            if (n == 0) {
+                _ = std.c.close(fd.fd);
+                fd.fd = -1;
+                continue;
+            }
+            const bytes = buf[0..@intCast(n)];
+            if (i == 1) {
+                try self.log.appendSlice(self.arena, bytes);
+            } else if (!self.git and (self.overflow or bytes.len + self.out.items.len > 1 << 20)) {
+                self.overflow = true;
+            } else try self.out.appendSlice(self.arena, bytes);
+        }
+    }
+};
+
+fn dead(pid: posix.pid_t) !bool {
+    var info: posix.siginfo_t = undefined;
+    info.signo = @fromBackingInt(0);
+    return switch (posix.errno(waitid(1, pid, &info, wait_flags))) {
+        // Darwin also reports stops. Only exit, kill and dump are terminal.
+        .SUCCESS => info.signo == .CHLD and info.code >= 1 and info.code <= 3,
+        .INTR => false,
+        else => |err| posix.unexpectedErrno(err),
+    };
+}
+
+fn observe(io: Io, pid: posix.pid_t, capture: *Capture) !void {
+    var stopping: ?Io.Timestamp = null;
+    var delay_ms: i32 = 1;
+    while (true) {
         if (stopping) |started| {
             if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) break;
         } else if (reason() != null) {
             try send(-pid, .TERM);
             stopping = .now(io, .awake);
         }
-        try io.sleep(.fromMilliseconds(delay_ms), .awake);
+        // During grace a helper can still be writing its TERM acknowledgment.
+        if (try dead(pid) and (stopping == null or !capture.pending())) break;
+        try capture.drain(delay_ms);
         delay_ms = @min(20, delay_ms * 2);
     }
 }
 
-fn wait(io: Io, child: *Child) !Child.Term {
+extern "c" fn getpgrp() posix.pid_t;
+extern "c" fn proc_listpgrppids(group: posix.pid_t, members: *[2]posix.pid_t, bytes: c_int) c_int;
+
+fn groupMembers(pid: posix.pid_t, members: *[2]posix.pid_t) c_int {
+    return proc_listpgrppids(pid, members, @sizeOf([2]posix.pid_t));
+}
+
+// Darwin counts zombies. Keep the leader unreaped until it is the only
+// member. No operation can then observe an unrelated recycled group.
+fn waitDarwin(io: Io, pid: posix.pid_t) !void {
+    var members: [2]posix.pid_t = undefined;
+    while (true) {
+        if (try dead(pid)) {
+            const count = groupMembers(pid, &members);
+            if (count == 1 and members[0] == pid) return;
+            if (count == 2) try send(-pid, .KILL);
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
     const pid = child.id.?;
-    const observed = observe(io, pid);
-    // Signal while the leader still pins its PID, including on errors.
+    const observed = observe(io, pid, capture);
     const killed = send(-pid, .KILL);
+    if (@import("builtin").os.tag == .macos) try waitDarwin(io, pid);
     const status = try child.wait(io);
     if (@import("builtin").os.tag == .linux) {
-        // Subreaping closes the gap between requesting death and the
-        // kernel actually releasing descendants' open files.
+        // Reap adopted children before removing scratch.
         while (true) {
             const rc = std.c.waitpid(-1, null, 0);
             switch (posix.errno(rc)) {
@@ -291,33 +376,11 @@ fn wait(io: Io, child: *Child) !Child.Term {
                 else => |err| return posix.unexpectedErrno(err),
             }
         }
-    } else {
-        // Darwin reaps orphans itself. Observe group absence without
-        // sending any further signal to a potentially reused PID.
-        while (true) {
-            posix.kill(-pid, @fromBackingInt(0)) catch |err| switch (err) {
-                error.ProcessNotFound => break,
-                error.PermissionDenied => {},
-                else => return err,
-            };
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
     }
     try killed;
     try observed;
+    while (capture.pending()) try capture.drain(0);
     return status;
-}
-
-const Text = []const u8;
-
-// Unlink before spawn. A descendant retaining the descriptor cannot keep
-// the parent waiting for EOF after the group leader exits.
-fn capture(arena: std.mem.Allocator, io: Io, scratch: Text, name: Text) !Io.File {
-    const path = try std.fs.path.join(arena, &.{ scratch, name });
-    const output = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .read = true });
-    errdefer output.close(io);
-    try Io.Dir.deleteFileAbsolute(io, path);
-    return output;
 }
 
 pub const Command = struct {
@@ -326,37 +389,35 @@ pub const Command = struct {
     env: *const std.process.Environ.Map,
 };
 
-// Every benchmark command, including both Git scans, belongs to the
-// worker. Zig streams diagnostics live. Git warnings invalidate a scan.
-pub fn run(arena: std.mem.Allocator, io: Io, scratch: Text, cmd: Command, git: ?Text) !Text {
+// Zig streams diagnostics live. Git warnings invalidate a scan.
+pub fn run(arena: std.mem.Allocator, io: Io, cmd: Command, git: ?Text) !Text {
     try interrupted();
-    const output = try capture(arena, io, scratch, "stdout");
-    defer output.close(io);
-    var log = if (git != null) try capture(arena, io, scratch, "stderr") else null;
-    defer if (log) |file| file.close(io);
     var driver = try std.process.spawn(io, .{
         .argv = cmd.argv,
         .environ_map = cmd.env,
         .cwd = cmd.cwd,
         .pgid = 0,
         .stdin = .ignore,
-        .stdout = .{ .file = output },
-        .stderr = if (log) |file| .{ .file = file } else .inherit,
+        .stdout = .pipe,
+        .stderr = if (git != null) .pipe else .inherit,
     });
     defer driver.kill(io);
-    const status = try wait(io, &driver);
-    // A failed command's stdout is never a sample. Even a successful
-    // Git command can warn that it skipped an unreadable directory.
-    if (!status.success() or reason() != null or (log != null and try log.?.length(io) != 0)) {
-        failure = .{ .git = git, .status = status, .log = log };
-        log = null;
+    var capture: Capture = .{
+        .arena = arena,
+        .git = git != null,
+        .fds = .{ Capture.take(&driver.stdout), Capture.take(&driver.stderr) },
+    };
+    defer capture.close();
+    const status = try wait(io, &driver, &capture);
+    if (!status.success() or reason() != null or capture.log.items.len != 0) {
+        failure = .{ .git = git, .status = status, .log = capture.log.items };
         try interrupted();
         return if (git != null) error.GitFailed else error.BuildFailed;
     }
-    var reader = output.reader(io, &.{});
-    return reader.interface.allocRemaining(arena, if (git == null) .limited(1 << 20) else .unlimited);
+    if (capture.overflow) return error.StreamTooLong;
+    return capture.out.items;
 }
 
 pub fn zig(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, cwd: Text, argv: []const Text) !Text {
-    return run(arena, io, env.get("TMPDIR").?, .{ .env = env, .cwd = .{ .path = cwd }, .argv = argv }, null);
+    return run(arena, io, .{ .env = env, .cwd = .{ .path = cwd }, .argv = argv }, null);
 }

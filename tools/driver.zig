@@ -51,9 +51,20 @@ pub fn main(init: std.process.Init) !u8 {
         return wait(io, env.get("PRAXIS_GIT_CALLS").?);
     }
     if (eql(u8, std.fs.path.basename(args[0]), "git")) {
+        if (eql(u8, mode, "warning")) {
+            var limit = try posix.getrlimit(.FSIZE);
+            limit.cur = 0;
+            try posix.setrlimit(.FSIZE, limit);
+            posix.sigaction(.XFSZ, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+            // Git can exit successfully even if writing its warning failed.
+            const warning = "skipped directory\n";
+            _ = std.c.write(2, warning, warning.len);
+            return 0;
+        }
         if (eql(u8, mode, "diagnostic")) {
             const log = std.Io.File.stderr();
             try log.writeStreamingAll(io, "driver ready\n");
+            try largeOutput(io, .stdout());
             try largeOutput(io, log);
             try log.writeStreamingAll(io, "end of diagnostic\n");
             return 1;

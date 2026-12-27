@@ -542,8 +542,8 @@
         "observation": "A streamed answer completes only its intended port. Failed, incomplete and unsupported replies and unoffered calls yield unavailable. The port stays parked with its original checkpoint and the sibling stays unchanged.",
         "fixture": "test/protean/workspace_projection_tests.zig",
         "command": "zig build check-native-owner-adaptive -Doptimize=safe",
-        "praxis": "A pending Boolean reply is bound to one session.",
-        "gap": "Separate an unavailable instrument from the original pending judgment and allow another choice."
+        "praxis": "The session checks the supplied owner handle and any requested revision. Two sessions can accept the same Boolean reply.",
+        "gap": "Bind a delegated answer to its intended port. Keep the original judgment pending when the instrument is unavailable and allow another choice."
       },
       {
         "id": "protean-projection-recovery",

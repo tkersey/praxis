@@ -140,6 +140,7 @@ test "private measurement releases its build, workers and scratch on every failu
     try run(&repo, "git", .INT, "Benchmark stopped: SIGINT");
     try std.testing.expectEqualStrings("G", try tmp.dir.readFileAlloc(io, "calls", a, .unlimited));
     _ = repo.env.swapRemove("PRAXIS_GIT_CALLS");
+    try run(&repo, "warning", null, "git rev-parse exited with code 0: skipped directory");
     // Git's stderr is captured. Its first byte reaches us only when the
     // command is gone and the CLI is delivering more than a pipe can hold.
     try run(&repo, "diagnostic", null, "driver ready");
