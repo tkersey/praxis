@@ -25,20 +25,19 @@ const Repo = struct {
             "-c", "core.ignoreCase=false",
         };
         const argv = try mem.concat(self.arena, Text, &.{ &prefix, args });
-        const result = if (self.measurement) |m| try process.run(self.arena, self.io, m.scratch, .{
+        if (self.measurement) |m| return process.run(self.arena, self.io, m.scratch, .{
             .argv = argv,
             .env = &self.env,
             .cwd = .{ .dir = self.root },
-        }, .git) else try std.process.run(self.arena, self.io, .{
+        }, args[0]);
+        const result = try std.process.run(self.arena, self.io, .{
             .argv = argv,
             .environ_map = &self.env,
             .cwd = .{ .dir = self.root },
         });
         // Git can succeed after warning that it skipped an unreadable directory.
         if (!result.term.success() or result.stderr.len != 0) {
-            if (self.measurement != null)
-                process.failed(args[0], result.term, result.stderr)
-            else if (!@import("builtin").is_test) {
+            if (!@import("builtin").is_test) {
                 var buf: [64]u8 = undefined;
                 std.debug.print("git {s} {s}: {s}", .{ args[0], process.describe(result.term, &buf), result.stderr });
             }

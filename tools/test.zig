@@ -61,6 +61,10 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
     if (std.mem.eql(u8, mode, "diagnostic")) {
         try expect(contains(log, "end of diagnostic") == (signal == null));
     } else if (signal != null) try expect(contains(log, "driver received TERM"));
+    if (std.mem.eql(u8, mode, "git")) {
+        try expect(log.len <= 512);
+        try expect(contains(log, "git rev-parse "));
+    }
     if (std.mem.eql(u8, mode, "closed") or std.mem.eql(u8, mode, "open")) {
         try expect(contains(log, "worker ready") and !contains(log, "worker escaped"));
     }
@@ -120,7 +124,9 @@ test "private measurement releases its build, workers and scratch on every failu
     try repo.env.put("ZIG_LOCAL_PKG_DIR", cache);
     try run(&repo, "exit", null, "Benchmark stopped: 73");
     try run(&repo, "empty", null, "driver ready");
-    if (@import("builtin").os.tag == .linux) try run(&repo, "realtime", null, "Benchmark stopped: signal 34");
+    try run(&repo, "oversize", null, "StreamTooLong");
+    try run(&repo, "oversize-failure", null, "Benchmark stopped: 73");
+    if (@import("builtin").os.tag == .linux) try run(&repo, "realtime", null, "Benchmark stopped: signal 40");
     for ([_]posix.SIG{ .HUP, .INT, .QUIT, .TERM, .KILL }) |signal| {
         const reason = if (signal == .KILL) "driver received TERM" else try std.fmt.allocPrint(a, "Benchmark stopped: SIG{t}", .{signal});
         try run(&repo, "wait", signal, reason);

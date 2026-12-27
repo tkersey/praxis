@@ -3,6 +3,27 @@ const Map = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 
+// A single APFS directory can have distinct real paths through /System/Volumes/Data.
+pub fn identity(dir: std.Io.Dir, path: Text) ![3]u64 {
+    const z = try std.posix.toPosixPath(path);
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        switch (linux.errno(linux.statx(dir.handle, &z, 0, .{ .INO = true }, &st))) {
+            .SUCCESS => if (!st.mask.INO) return error.StatFailed,
+            .NOENT => return error.FileNotFound,
+            else => return error.StatFailed,
+        }
+        return .{ st.dev_major, st.dev_minor, st.ino };
+    }
+    var st: std.c.Stat = undefined;
+    switch (std.c.errno(std.c.fstatat(dir.handle, &z, &st, 0))) {
+        .SUCCESS => return .{ 0, @as(u32, @bitCast(st.dev)), st.ino },
+        .NOENT => return error.FileNotFound,
+        else => return error.StatFailed,
+    }
+}
+
 // Preserve symlink/.. traversal after the child changes working directory.
 fn anchored(arena: Allocator, cwd: Text, path: Text) !Text {
     if (std.fs.path.isAbsolute(path)) return path;
@@ -11,6 +32,11 @@ fn anchored(arena: Allocator, cwd: Text, path: Text) !Text {
 }
 
 pub const Tool = struct { exe: Text, env: Map };
+
+fn executable(io: std.Io, file: Text) !bool {
+    try std.Io.Dir.accessAbsolute(io, file, .{ .execute = true });
+    return (try std.Io.Dir.cwd().statFile(io, file, .{})).kind == .file;
+}
 
 // Select before changing directories. Never reparse a rewritten PATH.
 pub fn select(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Tool {
@@ -38,11 +64,19 @@ pub fn select(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Tool {
         if (std.mem.findScalar(u8, path, ':') == null) try paths.append(arena, path);
         if (exe != null) continue;
         const file = try std.fs.path.join(arena, &.{ path, name });
-        std.Io.Dir.accessAbsolute(io, file, .{ .execute = true }) catch |err| switch (err) {
-            error.FileNotFound, error.PermissionDenied, error.AccessDenied => continue,
+        const usable = executable(io, file) catch |err| switch (err) {
+            error.FileNotFound,
+            error.NotDir,
+            error.PermissionDenied,
+            error.AccessDenied,
+            error.SymLinkLoop,
+            error.NameTooLong,
+            error.BadPathName,
+            error.FileBusy,
+            => continue,
             else => return err,
         };
-        if ((try std.Io.Dir.cwd().statFile(io, file, .{})).kind == .file) exe = file;
+        if (usable) exe = file;
     }
     try clean.put("PATH", if (paths.items.len == 0) "/dev/null" else try std.mem.join(arena, ":", paths.items));
     return .{ .exe = exe orelse return error.ExecutableNotFound, .env = clean };

@@ -3,6 +3,7 @@ const mem = std.mem;
 const io = std.testing.io;
 const alloc = std.testing.allocator;
 const Text = []const u8;
+const identity = @import("environment.zig").identity;
 
 fn among(name: Text, list: []const Text) bool {
     for (list) |entry| if (mem.eql(u8, entry, name)) return true;
@@ -11,7 +12,7 @@ fn among(name: Text, list: []const Text) bool {
 
 fn allowed(path: Text, name: Text) bool {
     if (among(name, &.{ "std", "builtin" })) return true;
-    if (mem.eql(u8, path, "tools/check.zig")) return mem.eql(u8, name, "suite_list");
+    if (mem.eql(u8, path, "tools/check.zig")) return among(name, &.{ "suite_list", "environment.zig" });
     if (mem.eql(u8, path, "tools/fixture.zig") and mem.eql(u8, name, "test_paths")) return true;
     if (mem.startsWith(u8, path, "test/consumer/") and mem.endsWith(u8, path, "recover.zig"))
         return among(name, &.{ "praxis_data", "check", "run" });
@@ -76,15 +77,13 @@ const outputs = [_]Text{ layout.local, layout.global, layout.bin };
 // Resolve both sides in the invocation directory. An install destination can
 // appear while the audit runs, even if it was absent at build configuration.
 fn output(parent: std.Io.Dir, name: Text) !bool {
-    var a: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const actual = a[0..try parent.realPathFile(io, name, &a)];
+    const actual = try identity(parent, name);
     for (outputs) |path| {
-        const n = std.Io.Dir.cwd().realPathFile(io, path, &b) catch |err| switch (err) {
+        const configured = identity(.cwd(), path) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
-        if (mem.eql(u8, actual, b[0..n])) return true;
+        if (mem.eql(u64, &actual, &configured)) return true;
     }
     return false;
 }
@@ -97,19 +96,17 @@ fn outputLink(dir: std.Io.Dir, name: Text) !bool {
     const no_follow = std.Io.Dir.StatFileOptions{ .follow_symlinks = false };
     const link = try dir.statFile(io, name, no_follow);
     const cwd = std.Io.Dir.cwd();
+    const parent = try identity(dir, ".");
     for (outputs) |path| {
-        var ancestor = std.fs.path.dirname(path);
-        while (ancestor) |part| : (ancestor = std.fs.path.dirname(part)) {
+        var component: ?Text = mem.trimEnd(u8, path, "/");
+        while (component) |part| : (component = std.fs.path.dirname(part)) {
             const candidate = cwd.statFile(io, part, no_follow) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
             };
             if (candidate.kind != .sym_link or candidate.inode != link.inode) continue;
-            const a = try dir.realPathFileAlloc(io, ".", alloc);
-            defer alloc.free(a);
-            const b = try cwd.realPathFileAlloc(io, std.fs.path.dirname(part) orelse ".", alloc);
-            defer alloc.free(b);
-            if (mem.eql(u8, a, b)) return true;
+            const configured = try identity(cwd, std.fs.path.dirname(part) orelse ".");
+            if (mem.eql(u64, &parent, &configured)) return true;
         }
     }
     return false;
@@ -120,6 +117,7 @@ test "every Zig source respects its layer and case files match registered suites
     defer source_dir.close(io);
     const suites = layout.suites;
     var seen: [suites.len]bool = @splat(false);
+    if (try output(source_dir, ".")) return error.OutputOverlapsSource;
     for ([_]Text{ "test/oracle/bits.zig", "test/consumer/main.zig", "test/fixtures/boolean-v1.jsonl" }) |required| {
         if ((try source_dir.statFile(io, required, .{})).size == 0) return error.EmptyFixture;
     }
@@ -130,7 +128,6 @@ test "every Zig source respects its layer and case files match registered suites
         var walker = try dir.walkSelectively(alloc);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
-            if (entry.kind == .sym_link and try outputLink(entry.dir, entry.basename)) continue;
             if ((entry.kind == .directory or entry.kind == .sym_link) and try output(entry.dir, entry.basename)) {
                 // A source layer cannot become an opaque cache by passing
                 // its directory to --cache-dir.
@@ -143,11 +140,18 @@ test "every Zig source respects its layer and case files match registered suites
                 }
                 continue;
             }
+            if (entry.kind == .sym_link) {
+                if (try outputLink(entry.dir, entry.basename)) continue;
+                std.debug.print("Unexpected source or fixture: {s}/{s}\n", .{ root, entry.path });
+                return error.UnexpectedFile;
+            }
             if (entry.kind == .directory) {
                 if (!among(entry.basename, &.{ ".zig-cache", "zig-out" })) try walker.enter(io, entry);
                 continue;
             }
             if (!mem.endsWith(u8, entry.basename, ".zig")) {
+                if (entry.kind == .file and entry.basename[0] == '.' and
+                    among(std.fs.path.extension(entry.basename), &.{ ".swp", ".swo", ".swn" })) continue;
                 if (among(std.fs.path.extension(entry.basename), &.{ ".json", ".jsonl", ".zon" }) or
                     mem.eql(u8, entry.basename, ".DS_Store")) continue;
                 std.debug.print("Unexpected source or fixture: {s}/{s}\n", .{ root, entry.path });

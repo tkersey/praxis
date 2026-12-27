@@ -45,14 +45,16 @@ pub fn main(init: std.process.Init) !u8 {
     const parent = posix.getppid();
     if (parent <= 1) return error.MissingParent;
     _ = std.c.alarm(10);
-    if (eql(u8, args[1], "git-worker"))
+    if (eql(u8, args[1], "git-worker")) {
+        // A long prefix must not displace the shutdown acknowledgment.
+        try largeOutput(io, .stderr());
         return wait(io, env.get("PRAXIS_GIT_CALLS").?);
+    }
     if (eql(u8, std.fs.path.basename(args[0]), "git")) {
         if (eql(u8, mode, "diagnostic")) {
             const log = std.Io.File.stderr();
             try log.writeStreamingAll(io, "driver ready\n");
-            const block: [8192]u8 = @splat('x');
-            for (0..256) |_| try log.writeStreamingAll(io, &block);
+            try largeOutput(io, log);
             try log.writeStreamingAll(io, "end of diagnostic\n");
             return 1;
         }
@@ -90,8 +92,13 @@ pub fn main(init: std.process.Init) !u8 {
     if (eql(u8, mode, "wait")) return wait(io, null);
     std.debug.print("driver ready\n", .{});
     if (eql(u8, mode, "exit")) return 73;
+    if (eql(u8, mode, "oversize") or eql(u8, mode, "oversize-failure")) {
+        try largeOutput(io, .stdout());
+        return if (eql(u8, mode, "oversize")) 0 else 73;
+    }
     if (@import("builtin").os.tag == .linux and eql(u8, mode, "realtime")) {
-        const sig: posix.SIG = @fromBackingInt(34);
+        // musl reserves 32–34. Use a real-time signal above that range.
+        const sig: posix.SIG = @fromBackingInt(40);
         posix.sigaction(sig, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
         var mask = posix.sigemptyset();
         posix.sigaddset(&mask, sig);
@@ -106,4 +113,9 @@ pub fn main(init: std.process.Init) !u8 {
     });
     _ = try child.wait(io);
     return 3;
+}
+
+fn largeOutput(io: std.Io, file: std.Io.File) !void {
+    const block: [8192]u8 = @splat('x');
+    for (0..256) |_| try file.writeStreamingAll(io, &block);
 }

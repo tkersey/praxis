@@ -12,27 +12,14 @@ const sources = [_]Text{
 };
 pub const inputs = [_]Text{ ".zigversion", "build.zig", "build.zig.zon", workload.manifest } ++ sources;
 
-fn identity(path: [:0]const u8) ![3]u64 {
-    if (@import("builtin").os.tag == .linux) {
-        const linux = std.os.linux;
-        var st: linux.Statx = undefined;
-        if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &st)) != .SUCCESS or
-            !st.mask.INO) return error.StatFailed;
-        return .{ st.dev_major, st.dev_minor, st.ino };
-    }
-    var st: std.c.Stat = undefined;
-    if (std.c.stat(path, &st) != 0) return error.StatFailed;
-    return .{ 0, @as(u32, @bitCast(st.dev)), st.ino };
-}
-
 // Lexical containment misses aliases on a case-insensitive volume. Compare each
 // ancestor to the source before creating any directory, even a cache.
 fn temporary(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Text {
     const parent = try Dir.cwd().realPathFileAlloc(io, env.get("TMPDIR") orelse "/tmp", arena);
     var here: Text = parent;
-    const root = try identity(".");
+    const root = try environment.identity(.cwd(), ".");
     while (true) {
-        const ancestor = try identity(try arena.dupeSentinel(u8, here, 0));
+        const ancestor = try environment.identity(.cwd(), here);
         if (std.mem.eql(u64, &root, &ancestor)) return error.TemporaryDirectoryInsideCheckout;
         here = std.fs.path.dirname(here) orelse break;
     }

@@ -37,17 +37,13 @@ pub fn finish() !void {
     if (endDeferral() != null) return error.Interrupted;
 }
 
-// Keep the first failing command's evidence in the measurement arena.
-// Diagnostic writes must never stand between cancellation and cleanup.
-var failure: ?struct { git: ?Text, status: Child.Term, stderr: Text } = null;
-
-pub fn failed(git: ?Text, status: Child.Term, stderr: Text) void {
-    if (parent != null) failure = .{ .git = git, .status = status, .stderr = stderr };
-}
+// An unlinked Git log can outlive scratch. Leave it on disk until cleanup.
+var failure: ?struct { git: ?Text, status: Child.Term, log: ?Io.File } = null;
 
 // The private worker pipe carries either a successful report or a diagnostic
 // (exit 2). Only the launcher can block on an external reader after cleanup.
 const diagnostic = 2;
+const cancelled = 3;
 
 // The caller already asked to stop. Try one small diagnostic on a
 // receptive sink, including the driver's acknowledgment when available.
@@ -58,6 +54,14 @@ fn stopped(sig: SIG, detail: Text) u8 {
     if ((posix.poll(&fds, 0) catch 0) != 0 and fds[0].revents & posix.POLL.OUT != 0) {
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "Benchmark stopped: SIG{t}\n{s}", .{ sig, detail[0..@min(448, detail.len)] }) catch unreachable;
+        // Another writer can fill the pipe after poll. Bound this last
+        // attempt without changing the caller's shared descriptor flags.
+        // endDeferral has already made cancel exit immediately.
+        posix.sigaction(.ALRM, &.{ .handler = .{ .handler = cancel }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, .ALRM);
+        posix.sigprocmask(SIG.UNBLOCK, &mask, null);
+        _ = std.c.alarm(1);
         _ = std.c.write(2, msg.ptr, msg.len);
     }
     return 1;
@@ -69,14 +73,22 @@ fn ignoreBackgroundStop() void {
 
 pub fn diagnose(io: Io, err: anyerror) u8 {
     const sig = endDeferral();
+    defer if (failure) |f| if (f.log) |log| log.close(io);
+    if (sig) |s| {
+        // A worker can still acknowledge cancellation after launcher loss.
+        var detail: [448]u8 = undefined;
+        var msg = Io.Writer.fixed(&detail);
+        writeFailure(io, &msg, err, true) catch return stopped(s, msg.buffered());
+        _ = stopped(s, msg.buffered());
+        return if (parent == null) 1 else cancelled;
+    }
     if (parent == null) {
-        if (sig) |s| return stopped(s, "");
         std.debug.print("error: {s}\n", .{@errorName(err)});
         return 1;
     }
     var buf: [1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buf);
-    writeFailure(&out.interface, err) catch return 1;
+    writeFailure(io, &out.interface, err, false) catch return 1;
     return diagnostic;
 }
 
@@ -93,18 +105,29 @@ pub fn describe(status: Child.Term, buf: *[64]u8) Text {
     } catch unreachable;
 }
 
-fn writeFailure(out: *Io.Writer, err: anyerror) !void {
+fn writeFailure(io: Io, out: *Io.Writer, err: anyerror, stopping: bool) !void {
     if (failure) |f| {
         var buf: [64]u8 = undefined;
         if (f.git) |name| {
-            try out.print("git {s} {s}: {s}", .{ name, describe(f.status, &buf), f.stderr });
+            try out.print("git {s} {s}: ", .{ name, describe(f.status, &buf) });
+            const log = f.log.?;
+            if (stopping) {
+                // A helper acknowledges shutdown at the end of the log.
+                var tail: [320]u8 = undefined;
+                const offset = (try log.length(io)) -| tail.len;
+                const n = try log.readPositionalAll(io, &tail, offset);
+                try out.writeAll(tail[0..n]);
+            } else {
+                var reader = log.reader(io, &.{});
+                _ = try reader.interface.streamRemaining(out);
+            }
         } else switch (f.status) {
             .exited => |code| try out.print("Benchmark stopped: {d}\n", .{code}),
             else => |status| try out.print("Benchmark stopped: {s}\n", .{describe(status, &buf)}),
         }
     }
     try out.print("error: {s}\n", .{@errorName(err)});
-    try out.flush();
+    if (!stopping) try out.flush();
 }
 
 // Reserve closed stdin and stderr before spawn allocates its pipe. Neither
@@ -151,6 +174,9 @@ pub fn begin(init: std.process.Init) !?u8 {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--worker")) {
         parent = try std.fmt.parseInt(posix.pid_t, args[2], 10);
+        // Only this single-command worker can inherit orphaned helpers.
+        if (@import("builtin").os.tag == .linux)
+            _ = try posix.prctl(.SET_CHILD_SUBREAPER, .{ 1, 0, 0, 0 });
         // The driver inherits live stderr in a separate process group.
         // TOSTOP on the controlling terminal must not suspend its writes.
         ignoreBackgroundStop();
@@ -191,6 +217,7 @@ pub fn begin(init: std.process.Init) !?u8 {
     }
     try report.checkAnyError();
     const status = try worker.wait(io);
+    if (status == .exited and status.exited == cancelled) return 1;
     const bytes = report.reader(0).buffered();
     const failed_report = status == .exited and status.exited == diagnostic;
     if (endDeferral()) |sig| return stopped(sig, if (failed_report) bytes else "");
@@ -223,8 +250,7 @@ fn send(pid: posix.pid_t, sig: SIG) !void {
     };
 }
 
-fn wait(io: Io, child: *Child) !Child.Term {
-    const pid = child.id.?;
+fn observe(io: Io, pid: posix.pid_t) !void {
     var stopping: ?Io.Timestamp = null;
     var delay_ms: u32 = 1;
     while (true) {
@@ -246,8 +272,40 @@ fn wait(io: Io, child: *Child) !Child.Term {
         try io.sleep(.fromMilliseconds(delay_ms), .awake);
         delay_ms = @min(20, delay_ms * 2);
     }
-    try send(-pid, .KILL);
-    return child.wait(io);
+}
+
+fn wait(io: Io, child: *Child) !Child.Term {
+    const pid = child.id.?;
+    const observed = observe(io, pid);
+    // Signal while the leader still pins its PID, including on errors.
+    const killed = send(-pid, .KILL);
+    const status = try child.wait(io);
+    if (@import("builtin").os.tag == .linux) {
+        // Subreaping closes the gap between requesting death and the
+        // kernel actually releasing descendants' open files.
+        while (true) {
+            const rc = std.c.waitpid(-1, null, 0);
+            switch (posix.errno(rc)) {
+                .SUCCESS, .INTR => continue,
+                .CHILD => break,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+        }
+    } else {
+        // Darwin reaps orphans itself. Observe group absence without
+        // sending any further signal to a potentially reused PID.
+        while (true) {
+            posix.kill(-pid, @fromBackingInt(0)) catch |err| switch (err) {
+                error.ProcessNotFound => break,
+                error.PermissionDenied => {},
+                else => return err,
+            };
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+    try killed;
+    try observed;
+    return status;
 }
 
 const Text = []const u8;
@@ -270,11 +328,11 @@ pub const Command = struct {
 
 // Every benchmark command, including both Git scans, belongs to the
 // worker. Zig streams diagnostics live. Git warnings invalidate a scan.
-pub fn run(arena: std.mem.Allocator, io: Io, scratch: Text, cmd: Command, tool: enum { git, zig }) !std.process.RunResult {
+pub fn run(arena: std.mem.Allocator, io: Io, scratch: Text, cmd: Command, git: ?Text) !Text {
     try interrupted();
     const output = try capture(arena, io, scratch, "stdout");
     defer output.close(io);
-    const log = if (tool == .git) try capture(arena, io, scratch, "stderr") else null;
+    var log = if (git != null) try capture(arena, io, scratch, "stderr") else null;
     defer if (log) |file| file.close(io);
     var driver = try std.process.spawn(io, .{
         .argv = cmd.argv,
@@ -286,27 +344,19 @@ pub fn run(arena: std.mem.Allocator, io: Io, scratch: Text, cmd: Command, tool: 
         .stderr = if (log) |file| .{ .file = file } else .inherit,
     });
     defer driver.kill(io);
-    errdefer if (driver.id) |pid| send(-pid, .KILL) catch {};
     const status = try wait(io, &driver);
-    const stderr: []u8 = if (log) |file| blk: {
-        var reader = file.reader(io, &.{});
-        break :blk try reader.interface.allocRemaining(arena, .unlimited);
-    } else &.{};
-    errdefer if (stderr.len != 0) failed(cmd.argv[0], status, stderr);
-    try interrupted();
+    // A failed command's stdout is never a sample. Even a successful
+    // Git command can warn that it skipped an unreadable directory.
+    if (!status.success() or reason() != null or (log != null and try log.?.length(io) != 0)) {
+        failure = .{ .git = git, .status = status, .log = log };
+        log = null;
+        try interrupted();
+        return if (git != null) error.GitFailed else error.BuildFailed;
+    }
     var reader = output.reader(io, &.{});
-    return .{
-        .term = status,
-        .stdout = try reader.interface.allocRemaining(arena, if (tool == .zig) .limited(1 << 20) else .unlimited),
-        .stderr = stderr,
-    };
+    return reader.interface.allocRemaining(arena, if (git == null) .limited(1 << 20) else .unlimited);
 }
 
 pub fn zig(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, cwd: Text, argv: []const Text) !Text {
-    const result = try run(arena, io, env.get("TMPDIR").?, .{ .env = env, .cwd = .{ .path = cwd }, .argv = argv }, .zig);
-    if (!result.term.success()) {
-        failed(null, result.term, result.stderr);
-        return error.BuildFailed;
-    }
-    return result.stdout;
+    return run(arena, io, env.get("TMPDIR").?, .{ .env = env, .cwd = .{ .path = cwd }, .argv = argv }, null);
 }

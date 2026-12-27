@@ -97,7 +97,7 @@ pub fn build(b: *Build) void {
         .check = true,
     });
     audit_step.dependOn(&fmt.step);
-    const audit_root = b.createModule(.{ .root_source_file = b.path("tools/check.zig"), .target = b.graph.host, .optimize = optimize });
+    const audit_root = hostModule(b, "tools/check.zig", optimize);
     const audit = b.addRunArtifact(b.addTest(.{ .root_module = audit_root }));
     audit.has_side_effects = true;
     audit_step.dependOn(&audit.step);
