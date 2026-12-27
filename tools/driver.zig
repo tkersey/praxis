@@ -1,0 +1,66 @@
+//! Stand in for Zig to observe where a benchmark runs and stop it mid-build.
+const std = @import("std");
+const posix = std.posix;
+const eql = std.mem.eql;
+
+fn stopped(_: posix.SIG) callconv(.c) void {
+    const msg = "driver received TERM\n";
+    _ = std.c.write(2, msg, msg.len);
+    std.c._exit(1);
+}
+
+fn under(parent: []const u8, path: []const u8) !void {
+    if (path.len <= parent.len or !std.mem.startsWith(u8, path, parent) or path[parent.len] != '/')
+        return error.OutsideScratch;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const io = init.io;
+    const alloc = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(alloc);
+    const env = init.environ_map;
+    const mode = env.get("PRAXIS_TEST") orelse return error.NoFixture;
+    const parent = posix.getppid();
+    if (parent <= 1) return error.MissingParent;
+    _ = std.c.alarm(10);
+    if (eql(u8, args[1], "worker")) {
+        // This pipe keeps the harness listening after the driver has died.
+        std.debug.print("worker ready\n", .{});
+        try posix.kill(parent, .TERM);
+        try std.Io.sleep(io, .fromSeconds(3), .awake);
+        std.debug.print("worker escaped\n", .{});
+        return 1;
+    }
+    const dir = std.Io.Dir.cwd();
+    const tmp = env.get("TMPDIR").?;
+    try under(env.get("PRAXIS_SCRATCH").?, tmp);
+    try under(tmp, try std.process.currentPathAlloc(io, alloc));
+    const global = env.get("ZIG_GLOBAL_CACHE_DIR").?;
+    const local = env.get("ZIG_LOCAL_CACHE_DIR").?;
+    try under(tmp, global);
+    try under(tmp, local);
+    if (eql(u8, global, local) or env.get("ZIG_LOCAL_PKG_DIR") != null) return error.SharedCache;
+    try dir.createDirPath(io, global);
+    try dir.createDirPath(io, local);
+    if (dir.access(io, "ignored.zig", .{})) |_| return error.IgnoredInput else |err| if (err != error.FileNotFound) return err;
+    if (eql(u8, args[1], "version")) {
+        try std.Io.File.stdout().writeStreamingAll(io, try dir.readFileAlloc(io, ".zigversion", alloc, .limited(100)));
+        return 0;
+    }
+    if (!eql(u8, args[1], "build")) return error.BadCommand;
+    if (eql(u8, mode, "wait")) {
+        posix.sigaction(.TERM, &.{ .handler = .{ .handler = stopped }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        std.debug.print("driver ready\n", .{});
+        try std.Io.sleep(io, .fromSeconds(5), .awake);
+        return 2;
+    }
+    std.debug.print("driver ready\n", .{});
+    if (eql(u8, mode, "exit")) return 73;
+    if (eql(u8, mode, "empty")) return 0;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try std.process.executablePathAlloc(io, alloc), "worker" },
+        .stdout = if (eql(u8, mode, "closed")) .ignore else .inherit,
+    });
+    _ = try child.wait(io);
+    return 3;
+}

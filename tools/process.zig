@@ -1,0 +1,137 @@
+const std = @import("std");
+const Io = std.Io;
+const posix = std.posix;
+const SIG = posix.SIG;
+const Child = std.process.Child;
+
+var signal = std.atomic.Value(u32).init(0);
+var parent: ?posix.pid_t = null;
+
+fn cancel(sig: SIG) callconv(.c) void {
+    _ = signal.cmpxchgStrong(0, @backingInt(sig), .monotonic, .monotonic);
+}
+
+fn reason() ?SIG {
+    if (parent) |expected| if (std.c.getppid() != expected) cancel(.HUP);
+    const raw = signal.load(.monotonic);
+    return if (raw == 0) null else @fromBackingInt(raw);
+}
+
+pub fn interrupted() !void {
+    if (reason()) |sig| {
+        std.debug.print("Benchmark stopped: SIG{t}\n", .{sig});
+        return error.Interrupted;
+    }
+}
+
+/// The worker owns both scratch and the build. Even if the invoking process
+/// dies without running any handlers, its worker can still clean up.
+pub fn begin(init: std.process.Init) !bool {
+    const mask = posix.sigemptyset();
+    posix.sigaction(.CHLD, &.{ .handler = .{ .handler = SIG.DFL }, .mask = mask, .flags = 0 }, null);
+    // A launcher can leave these signals blocked across exec. The driver
+    // must also be able to receive TERM during its graceful shutdown.
+    var managed = mask;
+    for ([_]SIG{ .HUP, .INT, .QUIT, .TERM }) |sig| {
+        posix.sigaction(sig, &.{ .handler = .{ .handler = cancel }, .mask = mask, .flags = 0 }, null);
+        posix.sigaddset(&managed, sig);
+    }
+    posix.sigprocmask(SIG.UNBLOCK, &managed, null);
+
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--worker")) {
+        parent = try std.fmt.parseInt(posix.pid_t, args[2], 10);
+        try interrupted();
+        return true;
+    }
+    if (args.len != 1) return error.UnexpectedArgument;
+    const exe = try std.process.executablePathAlloc(init.io, arena);
+    const id = try std.fmt.allocPrint(arena, "{d}", .{std.c.getpid()});
+    var worker = try std.process.spawn(init.io, .{ .argv = &.{ exe, "--worker", id } });
+    defer worker.kill(init.io);
+    const status = try wait(init.io, &worker, false);
+    if (!status.success()) return error.MeasurementFailed;
+    try interrupted();
+    return false;
+}
+
+// POSIX waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT) observes death
+// without releasing the group leader's PID. This keeps the group address
+// ours until every remaining worker is signaled, even if it closed stdout.
+extern "c" fn waitid(kind: c_int, id: posix.pid_t, info: *posix.siginfo_t, flags: c_int) c_int;
+const wait_flags = switch (@import("builtin").os.tag) {
+    .macos => 4 | posix.W.NOHANG | 0x20,
+    .linux => posix.W.EXITED | posix.W.NOHANG | posix.W.NOWAIT,
+    else => @compileError("benchmark process groups require macOS or Linux"),
+};
+
+fn send(pid: posix.pid_t, sig: SIG) !void {
+    posix.kill(pid, sig) catch |err| switch (err) {
+        error.ProcessNotFound => {},
+        // On Darwin, a group containing only the unreaped driver has
+        // no live target. The same call succeeds with a worker present.
+        error.PermissionDenied => if (pid > 0 or @import("builtin").os.tag != .macos) return err,
+        else => return err,
+    };
+}
+
+fn wait(io: Io, child: *Child, group: bool) !Child.Term {
+    const pid = child.id.?;
+    var stopping: ?Io.Timestamp = null;
+    while (true) {
+        var info: posix.siginfo_t = undefined;
+        info.signo = @fromBackingInt(0);
+        switch (posix.errno(waitid(1, pid, &info, wait_flags))) {
+            .SUCCESS => if (info.signo == .CHLD) break,
+            .INTR => continue,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+        if (stopping) |started| {
+            if (group and started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) break;
+        } else if (reason()) |sig| {
+            if (group) try send(-pid, .TERM) else try send(pid, sig);
+            stopping = .now(io, .awake);
+        }
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    if (group) try send(-pid, .KILL);
+    return child.wait(io);
+}
+
+pub fn run(
+    arena: std.mem.Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+    argv: []const []const u8,
+) ![]const u8 {
+    try interrupted();
+    // An unlinked file avoids waiting for EOF from a surviving descendant.
+    const path = try std.fs.path.join(arena, &.{ env.get("TMPDIR").?, "stdout" });
+    const output = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .read = true });
+    defer output.close(io);
+    try Io.Dir.deleteFileAbsolute(io, path);
+    var driver = try std.process.spawn(io, .{
+        .argv = argv,
+        .environ_map = env,
+        .cwd = .{ .path = cwd },
+        .pgid = 0,
+        .stdin = .ignore,
+        .stdout = .{ .file = output },
+    });
+    defer driver.kill(io);
+    errdefer if (driver.id) |pid| send(-pid, .KILL) catch {};
+    const status = try wait(io, &driver, true);
+    try interrupted();
+    if (!status.success()) {
+        switch (status) {
+            .exited => |code| std.debug.print("Benchmark stopped: {d}\n", .{code}),
+            .signal => |sig| std.debug.print("Benchmark stopped: SIG{t}\n", .{sig}),
+            else => std.debug.print("Benchmark stopped: {f}\n", .{status}),
+        }
+        return error.BuildFailed;
+    }
+    var reader = output.reader(io, &.{});
+    return reader.interface.allocRemaining(arena, .limited(1 << 20));
+}

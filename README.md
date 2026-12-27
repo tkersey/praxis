@@ -2,9 +2,11 @@
 
 An executable first slice of open computation in Zig 0.17.1. A caller can ask which components fit, choose one later, and resume with a reply that was unknown when the question was asked. The repository starts with a bounded Boolean language and a separate experiment with streams of arbitrary length.
 
+All first-party work in this implementation plan uses Zig, including build logic, test drivers, independent oracles and benchmarks. Prefer the standard library and the Zig build system. Use Git for repository evidence and Wasmtime for WASI execution. Any additional dependency needs a demonstrated requirement. Keep upstream commands and fixture names as data. Run those programs with their own toolchains in their own checkouts.
+
 ## Try it
 
-Use the exact compiler in `.zigversion`. No package downloads, credentials or external services are needed.
+Use the exact compiler in `.zigversion` and Git 2.36 or newer. The host tools target 64-bit x86 and Arm Linux and macOS with the system C library. WASI replay also needs Wasmtime (CI pins 52.0.1). Once installed, these checks run offline.
 
 ```sh
 zig build demo
@@ -13,7 +15,7 @@ zig build bench
 zig build wasm test-wasm
 ```
 
-The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Node with WASI preview 1. The native tests use `cmp` to compare the recorded inventory. Both `check` and `test` use Zig’s tokenizer to check import direction, including multiline imports, and compare case files with the registered suites.
+The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Wasmtime with only the generated fixture directory preopened. The native tests use Zig’s build system to compare the recorded inventory. Both `check` and `test` use Zig’s tokenizer to check import direction, including multiline imports, and compare case files with the registered suites.
 
 ## One program, four contracts
 
@@ -297,23 +299,23 @@ Use each stream session from one caller at a time. All stream types in the modul
 
 Run `zig build test` for all local controls. The build checks the files in `test/cases` against its suite registry. Each control in the assumptions file names its fixture directly. The measurement manifest identifies the generator by the exact build command at the recorded commit.
 
-Run `node tools/reference.mjs` to check the inventory alone. To verify the exact commits and fixture paths, supply four clean checkouts in this order.
+From the repository root, run `zig build tools` followed by `zig-out/bin/praxis-reference` to check the inventory alone. To verify the exact commits and fixture paths, supply four clean checkouts in this order.
 
 ```sh
-node tools/reference.mjs "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UPDATED"
+zig-out/bin/praxis-reference "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UPDATED"
 ```
 
-Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. Git diagnostics abort verification because an unreadable directory can otherwise appear clean. The scan matches paths and ignore patterns case-sensitively on every volume. A file that Git can open as `.gitignore` must have that exact spelling. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `node --test test/reference/*.test.mjs` to exercise these checks in a temporary repository.
+Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. Git diagnostics abort verification because an unreadable directory can otherwise appear clean. The scan matches paths and ignore patterns case-sensitively on every volume. A file that Git can open as `.gitignore` must have that exact spelling. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `zig build test-tools` to exercise these checks in a temporary repository.
 
 Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Kosmos needs `KOSMOS_PACKAGES` set to the install prefix produced by `zig build prefetch-recovery -p "$KOSMOS_PACKAGES"`. For each Protean checkout use its documented native setup with the matching archives and SQLite. Its package inventory includes permissions. Use a fresh package directory with the normal 022 creation mask. For the runtime retention comparison, set `PROTEAN_PREVIOUS_RUNTIME` to the absolute path of a different, compatible prior executable. Keep reference builds outside the Praxis build graph.
 
 ### Capture a benchmark sample
 
-From a clean Git checkout run `node tools/measure.mjs`. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The script copies only verified tracked files to a temporary directory and builds there with a fresh Zig local cache. An ignored file cannot supply a missing import. The JSON report includes the host, build filesystem, source commit and tree, toolchain, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout. If the host cannot report CPU details, those fields are null and the sample cannot establish CPU comparability.
+From a clean Git checkout run `zig build tools`, then `zig-out/bin/praxis-measure`. The verifier compares its compiled sources with the verified snapshot before launching Zig. Rebuild the tools after switching revisions. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The tool copies only verified tracked files to a temporary directory and builds there with a fresh Zig local cache. An ignored file cannot supply a missing import. The JSON report includes the host, build filesystem, source commit and tree, toolchain, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout. If the host cannot report CPU details, those fields are null and the sample cannot establish CPU comparability.
 
-Relative tool paths use the directory from which you invoke Node. Set `ZIG_GLOBAL_CACHE_DIR` to an existing directory outside the checkout to reuse a specific cache. A missing directory or one inside the checkout gets a temporary replacement. With no override, Zig uses its usual global cache. On POSIX the build runs in its own process group so an interruption or failed driver can stop its workers before the temporary directory is removed.
+Relative tool paths use the repository root where you run the tool. Choose a temporary directory outside the checkout with `TMPDIR`. Each build starts with private local and global Zig caches and ignores the caller’s package directory override. This adds a cold build before the executable starts timing its phases. On POSIX the build runs in its own process group so an interruption or failed driver can stop its workers before the temporary directory is removed.
 
-After timing, the script scans the original word once per classifier. It checks the family dimensions, first answer and total accepted across the round-robin trials. Two wrong answers can cancel in that total. The independent context tests compare individual selectors.
+After timing, the verifier scans the original word once per classifier. It checks the family dimensions, first answer and total accepted across the round-robin trials. Two wrong answers can cancel in that total. The independent context tests compare individual selectors.
 
 The [measurement manifest](test/reference/measurement.v1.json) separates this single diagnostic run from paired performance comparisons and the future task scale sweep. To compare two implementations, retain raw samples, failures, peak working sets and the cold and warm phases separately.
 

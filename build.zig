@@ -12,6 +12,46 @@ fn runTests(b: *Build, suite: *Build.Step, root: *Build.Module) void {
     suite.dependOn(&run.step);
 }
 
+fn hostModule(b: *Build, path: []const u8, mode: std.builtin.OptimizeMode) *Build.Module {
+    return b.createModule(.{ .root_source_file = b.path(path), .target = b.graph.host, .optimize = mode, .link_libc = true });
+}
+
+fn tooling(b: *Build, mode: std.builtin.OptimizeMode) *Build.Step {
+    const tools = b.step("tools", "Install the offline reference and measurement tools");
+    const reference = b.addExecutable(.{ .name = "praxis-reference", .root_module = hostModule(b, "tools/reference.zig", mode) });
+    const measure = b.addExecutable(.{ .name = "praxis-measure", .root_module = hostModule(b, "tools/measure.zig", mode) });
+    for ([_]*Build.Step.Compile{ reference, measure }) |exe| tools.dependOn(&b.addInstallArtifact(exe, .{}).step);
+
+    const tests = b.step("test-tools", "Check fixture provenance, isolated builds and benchmark answers");
+    const inventory = b.addRunArtifact(reference);
+    inventory.has_side_effects = true;
+    inventory.setCwd(b.path("."));
+    tests.dependOn(&inventory.step);
+    const driver = b.addExecutable(.{ .name = "test-driver", .root_module = hostModule(b, "tools/driver.zig", mode) });
+    const paths = b.addOptions();
+    paths.addOptionPath("measure", measure.getEmittedBin());
+    paths.addOptionPath("driver", driver.getEmittedBin());
+    const probe = hostModule(b, "tools/test.zig", mode);
+    probe.addOptions("test_paths", paths);
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = probe }));
+    run.has_side_effects = true;
+    run.setCwd(b.path("."));
+    tests.dependOn(&run.step);
+    return tests;
+}
+
+// The host may receive an absolute cache path. The guest sees only the
+// file name inside the preopened directory, regardless of the cache root.
+const Input = struct {
+    file: Build.LazyPath,
+    name: []const u8,
+
+    fn output(run: *Build.Step.Run, name: []const u8, group: ?*Build.Step.WriteFile) Input {
+        const file = run.addOutputFileArg2(name, .{});
+        return .{ .file = if (group) |dir| dir.addCopyFile(file, name) else file, .name = name };
+    }
+};
+
 pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -60,6 +100,7 @@ pub fn build(b: *Build) void {
     consumer.addImport("praxis_data", data);
     runTests(b, audit_step, consumer);
     const all = b.step("test", "Run deterministic offline tests");
+    all.dependOn(tooling(b, optimize));
     all.dependOn(&audit.step);
     const kernel = b.step("test-kernel", "Check finite completion");
     const boundary = b.step("test-boundary", "Check open terms and decoders");
@@ -138,13 +179,11 @@ pub fn build(b: *Build) void {
     bench.dependOn(&measure.step);
     const inventory = b.addRunArtifact(producer);
     inventory.addArg("--measure");
-    const compare = b.addSystemCommand(&.{"cmp"});
-    compare.addFileArg(b.path("test/fixtures/boolean-v1.jsonl"));
-    compare.addFileArg(inventory.captureStdOut(.{}));
-    lineage.dependOn(&compare.step);
+    inventory.expectStdOutEqual(@embedFile("test/fixtures/boolean-v1.jsonl"));
+    lineage.dependOn(&inventory.step);
     const produce = b.addRunArtifact(producer);
     produce.has_side_effects = true;
-    const saved = produce.addOutputFileArg2("snapshot", .{});
+    const saved = Input.output(produce, "snapshot", null);
     protocol.dependOn(demo);
 
     const bench_context = b.step("bench-context", "Measure issued classifier plans and detached updates");
@@ -161,7 +200,7 @@ pub fn build(b: *Build) void {
     late_driver.addImport("praxis", lib);
     const late_produce = b.addRunArtifact(b.addExecutable(.{ .name = "praxis-late", .root_module = late_driver }));
     late_produce.has_side_effects = true;
-    const prefixes = late_produce.addOutputFileArg2("prefixes", .{});
+    const prefixes = Input.output(late_produce, "prefixes", null);
     audit_step.dependOn(late_demo);
     context.dependOn(late_demo);
 
@@ -175,21 +214,21 @@ pub fn build(b: *Build) void {
     left.addArg("a");
     right.addArg("b");
     const files = b.addWriteFiles();
-    const chunks = [_]Build.LazyPath{
-        files.addCopyFile(left.addOutputFileArg2("left.cut", .{}), "left.cut"),
-        files.addCopyFile(right.addOutputFileArg2("right.cut", .{}), "right.cut"),
-        files.addCopyFile(left.addOutputFileArg2("runtime", .{}), "runtime"),
+    const chunks = [_]Input{
+        Input.output(left, "left.cut", files),
+        Input.output(right, "right.cut", files),
+        Input.output(left, "runtime", files),
     };
 
     const wasm = b.step("wasm", "Build the standalone recovery programs for WASI");
-    const test_wasm = b.step("test-wasm", "Replay the native fixtures in WASI with Node");
-    const late_wasm = b.step("test-context-wasm", "Replay the late classifier in WASI with Node");
+    const test_wasm = b.step("test-wasm", "Replay the native fixtures with Wasmtime");
+    const late_wasm = b.step("test-context-wasm", "Replay the late classifier with Wasmtime");
     test_wasm.dependOn(late_wasm);
     const wasi_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const Recovery = struct {
         name: []const u8,
         path: []const u8,
-        inputs: []const Build.LazyPath,
+        inputs: []const Input,
         native_step: *Build.Step,
         wasi_step: *Build.Step,
     };
@@ -206,15 +245,18 @@ pub fn build(b: *Build) void {
             isolated.addImport("run", run);
         }
         const recover = b.addRunArtifact(b.addExecutable(.{ .name = fixture.name, .root_module = native }));
-        for (fixture.inputs) |input| recover.addFileArg(input);
+        for (fixture.inputs) |input| recover.addFileArg(input.file);
         fixture.native_step.dependOn(&recover.step);
         const wasi = b.addExecutable(.{ .name = fixture.name, .root_module = guest });
         const artifact = b.addInstallArtifact(wasi, .{});
         wasm.dependOn(&artifact.step);
-        const replay = b.addSystemCommand(&.{"node"});
-        replay.addFileArg(b.path("tools/recover.mjs"));
-        replay.addArtifactArg(wasi);
-        for (fixture.inputs) |input| replay.addFileArg(input);
+        const replay = b.addSystemCommand(&.{ "wasmtime", "run", "--dir", "." });
+        replay.setCwd(fixture.inputs[0].file.dirname());
+        replay.addFileArg2(wasi.getEmittedBin(), .{ .make_absolute = true });
+        for (fixture.inputs) |input| {
+            replay.addFileInput(input.file);
+            replay.addArg(input.name);
+        }
         fixture.wasi_step.dependOn(&replay.step);
     }
     all.dependOn(audit_step);

@@ -11,6 +11,8 @@ fn among(name: Text, list: []const Text) bool {
 
 fn allowed(path: Text, name: Text) bool {
     if (among(name, &.{ "std", "builtin" })) return true;
+    if (mem.eql(u8, path, "tools/check.zig")) return mem.eql(u8, name, "suite_list");
+    if (mem.eql(u8, path, "tools/test.zig") and mem.eql(u8, name, "test_paths")) return true;
     if (mem.startsWith(u8, path, "test/consumer/") and mem.endsWith(u8, path, "recover.zig"))
         return among(name, &.{ "praxis_data", "check", "run" });
     if (mem.endsWith(u8, name, ".zig") and mem.findAny(u8, name, "/\\") == null) return true;
@@ -37,6 +39,7 @@ fn imports(path: Text, source: [:0]const u8) !void {
             else => continue,
         }
         const builtin = source[token.loc.start..token.loc.end];
+        if (mem.eql(u8, path, "tools/measure.zig") and mem.eql(u8, builtin, "@embedFile")) continue;
         if (among(builtin, &.{ "@cImport", "@embedFile" })) return error.ForbiddenBuiltin;
         if (!mem.eql(u8, builtin, "@import")) continue;
         if (tokens.next().tag != .l_paren) return error.InvalidImport;
@@ -74,13 +77,19 @@ test "every Zig source respects its layer and case files match registered suites
     for ([_]Text{ "test/oracle/bits.zig", "test/consumer/main.zig", "test/fixtures/boolean-v1.jsonl" }) |required| {
         if ((try cwd.statFile(io, required, .{})).size == 0) return error.EmptyFixture;
     }
-    for ([_]Text{ "src", "test", "apps" }) |root| {
+    for ([_]Text{ "src", "test", "apps", "tools" }) |root| {
         var dir = try cwd.openDir(io, root, .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walk(alloc);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
-            if (!mem.endsWith(u8, entry.basename, ".zig")) continue;
+            if (entry.kind == .directory) continue;
+            if (!mem.endsWith(u8, entry.basename, ".zig")) {
+                if (among(std.fs.path.extension(entry.basename), &.{ ".json", ".jsonl", ".zon" }) or
+                    mem.eql(u8, entry.basename, ".DS_Store")) continue;
+                std.debug.print("Unexpected source or fixture: {s}/{s}\n", .{ root, entry.path });
+                return error.UnexpectedFile;
+            }
             const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, entry.path });
             defer alloc.free(path);
             mem.replaceScalar(u8, path, std.fs.path.sep, '/');

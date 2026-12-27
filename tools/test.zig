@@ -1,0 +1,126 @@
+const std = @import("std");
+const paths = @import("test_paths");
+const Repo = @import("fixture.zig");
+const posix = std.posix;
+const io = std.testing.io;
+const expect = std.testing.expect;
+const Dir = std.Io.Dir;
+const Text = []const u8;
+
+fn contains(s: Text, word: Text) bool {
+    return std.mem.find(u8, s, word) != null;
+}
+
+// Drive the compiled CLI. Trigger interruptions only once the driver is ready.
+// The driver's stderr stays open even if a surviving worker closes stdout.
+fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
+    try repo.env.put("PRAXIS_TEST", mode);
+    const options: std.process.SpawnOptions = .{
+        .argv = &.{try Dir.cwd().realPathFileAlloc(io, paths.measure, repo.arena)},
+        .cwd = .{ .dir = repo.dir },
+        .environ_map = &repo.env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    };
+    // A launcher can leave both the interruption and shutdown signals blocked.
+    var cli = if (signal == .HUP) masked: {
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, .HUP);
+        posix.sigaddset(&mask, .TERM);
+        var old: posix.sigset_t = undefined;
+        posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
+        defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
+        break :masked try std.process.spawn(io, options);
+    } else try std.process.spawn(io, options);
+    defer cli.kill(io);
+    var buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var streams: std.Io.File.MultiReader = undefined;
+    streams.init(repo.arena, io, buffer.toStreams(), &.{ cli.stdout.?, cli.stderr.? });
+    defer streams.deinit();
+    const deadline: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(20) }) };
+    var pending = signal;
+    const err = streams.reader(1);
+    while (streams.fill(256, deadline)) |_| {
+        if (pending != null and contains(err.buffered(), "driver ready")) {
+            try posix.kill(cli.id.?, pending.?);
+            pending = null;
+        }
+    } else |e| if (e != error.EndOfStream) return e;
+    try streams.checkAnyError();
+    const term = try cli.wait(io);
+    const log = err.buffered();
+    errdefer std.debug.print("mode={s} signal={?t} {f}\n{s}\n", .{ mode, signal, term, log });
+    try expect(streams.reader(0).buffered().len == 0);
+    try expect(pending == null and contains(log, evidence));
+    if (signal == .KILL) {
+        try expect(term == .signal and term.signal == .KILL);
+    } else try expect(term == .exited and term.exited != 0);
+    if (signal != null) try expect(contains(log, "driver received TERM"));
+    if (std.mem.eql(u8, mode, "closed") or std.mem.eql(u8, mode, "open")) {
+        try expect(contains(log, "worker ready") and !contains(log, "worker escaped"));
+    }
+    var scratch = try Dir.cwd().openDir(io, repo.env.get("PRAXIS_SCRATCH").?, .{ .iterate = true });
+    defer scratch.close(io);
+    var it = scratch.iterate();
+    try expect(try it.next(io) == null);
+}
+
+test "private measurement releases its build, workers and scratch on every failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var repo = try Repo.init(a, tmp.dir);
+    defer repo.dir.close(io);
+    try repo.dir.createDirPath(io, "tools");
+    try repo.dir.createDirPath(io, "test/reference");
+    for (@import("measure.zig").inputs) |file| {
+        try Dir.cwd().copyFile(file, repo.dir, file, io, .{});
+    }
+    try repo.git(&.{ "add", "." });
+    try repo.commit();
+    try repo.dir.createDirPath(io, ".git/info");
+    try repo.dir.writeFile(io, .{ .sub_path = ".git/info/exclude", .data = "ignored.zig\n" });
+    try repo.dir.writeFile(io, .{ .sub_path = "ignored.zig", .data = "" });
+
+    // The caller chooses the compiler. Cancelling current/.. lexically loses it.
+    try tmp.dir.createDirPath(io, "bin/lib");
+    try tmp.dir.symLink(io, "bin/lib", "current", .{});
+    try tmp.dir.symLink(io, try Dir.cwd().realPathFileAlloc(io, paths.driver, a), "bin/zig", .{});
+    try repo.env.put("PATH", try std.mem.concat(a, u8, &.{ "../current/..:", repo.env.get("PATH").? }));
+    try tmp.dir.createDirPath(io, "scratch");
+    const scratch = try tmp.dir.realPathFileAlloc(io, "scratch", a);
+    try repo.env.put("PRAXIS_SCRATCH", scratch);
+    try repo.dir.createDirPath(io, ".git/cache");
+    const cache = try repo.dir.realPathFileAlloc(io, ".git/cache", a);
+    const alias = try std.mem.concat(a, u8, &.{ "/System/Volumes/Data", cache });
+    const inside = if (Dir.accessAbsolute(io, alias, .{})) |_| alias else |_| cache;
+    try repo.env.put("TMPDIR", inside);
+    try run(&repo, "exit", null, "TemporaryDirectoryInsideCheckout");
+    try repo.env.put("TMPDIR", scratch);
+    try repo.env.put("ZIG_GLOBAL_CACHE_DIR", "zig-cache");
+    try run(&repo, "exit", null, "Benchmark stopped: 73");
+    try std.testing.expectError(error.FileNotFound, repo.dir.access(io, "zig-cache", .{}));
+    try repo.env.put("ZIG_GLOBAL_CACHE_DIR", inside);
+    try repo.env.put("ZIG_LOCAL_CACHE_DIR", cache);
+    try repo.env.put("ZIG_LOCAL_PKG_DIR", cache);
+    try run(&repo, "exit", null, "Benchmark stopped: 73");
+    try run(&repo, "empty", null, "driver ready");
+    for ([_]posix.SIG{ .HUP, .INT, .QUIT, .TERM, .KILL }) |signal| {
+        const reason = if (signal == .KILL) "driver received TERM" else try std.fmt.allocPrint(a, "Benchmark stopped: SIG{t}", .{signal});
+        try run(&repo, "wait", signal, reason);
+    }
+    for ([_]Text{ "open", "closed" }) |mode| try run(&repo, mode, null, "Benchmark stopped: SIGTERM");
+    try repo.dir.writeFile(io, .{ .sub_path = "tools/process.zig", .data = "// different process runner\n" });
+    try repo.git(&.{ "add", "tools/process.zig" });
+    try repo.commit();
+    try run(&repo, "exit", null, "RebuildMeasurementTool");
+}
+
+comptime {
+    _ = @import("reference.zig");
+    _ = @import("checkout_test.zig");
+    _ = @import("machine.zig");
+}
