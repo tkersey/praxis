@@ -45,11 +45,15 @@ fn emit(workspace: *Workspace, online: d.Machine, limits: *d.DerivationLimits) !
     const n = online.states.len - 1;
     const actions: usize = online.action_count;
     const capacity = @min(std.math.maxInt(u32), limits.max_states, limits.max_edges / actions);
-    // An incompatible prepend splits at least one open class. Both
-    // machines also need the terminal row.
-    if (capacity <= online.states.len or n > limits.max_frontier_bytes / @sizeOf(u32)) return error.Exhausted;
+    if (capacity == 0 or n > limits.max_frontier_bytes / @sizeOf(u32)) return error.Exhausted;
     const width = n * @sizeOf(u32);
-    var product = try Product.init(workspace, limits, limits.max_frontier_bytes - width, width, capacity - 1);
+    const available = limits.max_frontier_bytes - width;
+    const stride = @sizeOf(d.State) + actions * @sizeOf(d.Edge);
+    const max_open = try Product.openCapacity(available, width, stride, capacity - 1);
+    // Evaluation at the initial state covers all n online rows. Failed
+    // prepend compatibility forces at least two maps over one such row.
+    if (max_open <= n) return error.Exhausted;
+    var product = try Product.init(workspace, limits, available, width, max_open);
     defer product.deinit();
     try limits.charge(n);
     const next = try workspace.temporary(u32, n);
@@ -58,7 +62,6 @@ fn emit(workspace: *Workspace, online: d.Machine, limits: *d.DerivationLimits) !
 
     const terminal = product.len;
     const count: usize = terminal + 1;
-    const stride = @sizeOf(d.State) + actions * @sizeOf(d.Edge);
     if (count > product.available / stride) return error.Exhausted;
     try limits.charge(count * (actions + 1));
     const alloc = workspace.allocator();

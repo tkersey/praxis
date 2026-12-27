@@ -27,9 +27,32 @@ pub const Product = struct {
     blocks: [32]Block = @splat(.{}),
     len: u32 = 0,
 
-    pub fn init(scratch: *Workspace, limits: *d.DerivationLimits, available: usize, width: usize, max_open: usize) !Product {
+    fn bucketCount(available: usize, width: usize) !usize {
         if (width > available / (4 * @sizeOf(u32))) return error.Exhausted;
-        const buckets = width * 4;
+        return width * 4;
+    }
+
+    /// Discovery keeps whole blocks (1, 2, 4, ...) while emitting the
+    /// graph. Only live rows and a terminal need space in the graph.
+    pub fn openCapacity(available: usize, width: usize, output_stride: usize, ceiling: usize) !usize {
+        const buckets = try bucketCount(available, width);
+        const remaining = available - buckets * @sizeOf(u32);
+        const stride = @sizeOf(Row) + width;
+        var slots: usize = 1;
+        var best: usize = 0;
+        // A block slot costs at least sizeof(Row), so doubling the
+        // number that fits cannot overflow usize.
+        while (slots <= remaining / stride) : (slots = 2 * slots + 1) {
+            const rows = (remaining - slots * stride) / output_stride;
+            const open = rows -| 1;
+            best = @max(best, @min(slots, open));
+            if (best >= ceiling or open <= slots) break;
+        }
+        return @min(best, ceiling);
+    }
+
+    pub fn init(scratch: *Workspace, limits: *d.DerivationLimits, available: usize, width: usize, max_open: usize) !Product {
+        const buckets = try bucketCount(available, width);
         try limits.charge(buckets);
         const heads = try scratch.temporary(u32, buckets);
         @memset(heads, none);

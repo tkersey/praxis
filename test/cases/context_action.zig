@@ -299,3 +299,24 @@ test "§10.3 admission checks the five-row join index before requesting decoded 
     defer joined.deinit();
     try equal(0, at.max_work);
 }
+
+test "§10.3 refinement reserves whole blocks and only the emitted graph rows" {
+    const compile = p.compiler.context.compileLateJoin;
+    // Four online classes, five maps in blocks of 1 + 2 + 4 slots.
+    // Both graphs include their own terminal. The probe map and
+    // four buckets per byte remain live until emission finishes.
+    const width = 4 * @sizeOf(u32);
+    const stride = @sizeOf(p.data.State) + 3 * @sizeOf(p.data.Edge);
+    const frontier = (5 + 6) * stride + 7 * (width + 3 * @sizeOf(u32)) + width * (1 + 4 * @sizeOf(u32));
+    var buffer: [640]u8 align(8) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    var short = p.data.DerivationLimits{ .max_frontier_bytes = frontier - 1 };
+    try reject(error.Exhausted, compile(fixed.allocator(), source, &short));
+    try equal(0, fixed.end_index);
+    try equal(frontier - 1, short.max_frontier_bytes);
+    var exact = p.data.DerivationLimits{ .max_frontier_bytes = frontier };
+    var image = try compile(alloc, source, &exact);
+    defer image.deinit();
+    try equal(frontier, image.report.frontier_bytes);
+    try equal(6, image.report.states);
+}
