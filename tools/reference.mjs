@@ -17,6 +17,9 @@ const assumptions = manifest("assumptions")
 const comparison = manifest("comparison")
 assert.equal(assumptions.zig, read(".zigversion").trim())
 assert.equal(assumptions.profile, workload.profile)
+for (const key of ["inputs", "observers", "identity", "ownership", "limits", "effects"]) {
+  assert(typeof assumptions[key] === "string" && assumptions[key].trim(), key)
+}
 assert(Object.keys(assumptions.controls).length)
 for (const [fixture, check] of Object.entries(assumptions.controls)) {
   assert.match(fixture, /^test\/cases\/[a-z0-9_]+\.zig$/)

@@ -7,3 +7,5 @@ export const workload = JSON.parse(readFileSync(new URL("../" + manifest, import
 assert.equal(workload.version, 1)
 assert.equal(workload.profile, "finite")
 assert.equal(workload.generator, command.join(" "), "benchmark generator")
+assert.equal(workload.seed, null, "the generator uses no seed")
+assert.equal(workload.concurrency, 1, "benchmark concurrency")

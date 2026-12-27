@@ -194,7 +194,7 @@
     {
       "id": "kosmos-capture-cleanup",
       "caller": "Cancellation caller",
-      "observation": "A captured running cleanup parks its exit once. Restoring a duplicate live exit fails. Cancelling the two-yield case at the first yield suppresses the second.",
+      "observation": "A captured running cleanup parks its exit once. Restoring a duplicate live exit fails. Both yielded and deferred_yield normally yield twice. Cancellation at the first yield stops yielded after one yield, while deferred_yield still yields twice. Both finish cancelled.",
       "fixture": "src/direct/cleanup_tests.zig",
       "command": "zig build --system \"$KOSMOS_PACKAGES\" check-direct -Ddirect-group=fixed",
       "praxis": "Absent.",
@@ -365,7 +365,7 @@
     {
       "id": "kosmos-descendant-holds",
       "caller": "Runtime settlement owner",
-      "observation": "A held descendant stays pending until authorized release. An ancestor mismatch can discard dependent work. Repeated settlement must preserve the prior disposition.",
+      "observation": "A held descendant waits for release or rejection. An incomplete verdict returns discarded. A later mismatch on that key returns orphaned and fences once. Duplicates return settled. After agreement, an ancestor mismatch can still return discarded and reject dependent work. If fencing throws, the hold remains pending until a successful retry returns discarded. Repeating that verdict returns settled.",
       "fixture": "test/current/ancestry_model.mjs",
       "command": "node test/current/ancestry_model.mjs",
       "praxis": "A single local owner faces 512 proposal races.",

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -36,7 +36,27 @@ test("the reported commit describes the supplied directory and its actual inputs
   assert(!readdirSync(snapshot).includes("out"))
   assert.throws(() => checkout(nested, ["input"]), /checkout root/)
   assert.throws(() => checkout(cwd, ["out/missing"]), /untracked input/)
+  git("config", "core.untrackedCache", "keep")
+  git("update-index", "--untracked-cache")
+  git("status", "--porcelain")
+  const index = () => readFileSync(join(cwd, ".git/index"))
+  const before = index()
+  assert.deepEqual(check(), expected)
+  assert.deepEqual(index(), before)
+
+  git("config", "core.ignorecase", "true")
+  renameSync(file, join(cwd, "Input"))
+  assert.throws(check)
+  renameSync(join(cwd, "Input"), file)
   for (const flag of ["assume-unchanged", "skip-worktree"]) {
+    const extra = join(cwd, "extra")
+    writeFileSync(extra, "pending")
+    git("add", "--intent-to-add", "extra")
+    git("update-index", "--" + flag, "extra")
+    assert.throws(check)
+    git("update-index", "--no-" + flag, "extra")
+    git("restore", "--staged", "extra")
+    rmSync(extra)
     git("update-index", "--" + flag, "input")
     writeFileSync(file, "modified")
     assert.equal(git("status", "--porcelain"), "")
@@ -58,4 +78,7 @@ test("the reported commit describes the supplied directory and its actual inputs
     if (previous === undefined) delete process.env.GIT_WORK_TREE
     else process.env.GIT_WORK_TREE = previous
   }
+  git("-c", "tag.gpgSign=false", "tag", "raw-tree", "HEAD^{tree}")
+  git("symbolic-ref", "HEAD", "refs/tags/raw-tree")
+  assert.throws(check)
 })

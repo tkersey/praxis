@@ -40,8 +40,12 @@ const families = new Map([
 const inputs = [".zigversion", "build.zig", "build.zig.zon", "tools/measure.mjs", "tools/checkout.mjs",
   "tools/workload.mjs", manifest]
 const [program, ...args] = command
-const { ZIG_LOCAL_CACHE_DIR, ...env } = process.env
+// Keep the selected toolchain when moving the build to a private directory.
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^ZIG_LOCAL_CACHE_DIR$/i.test(key)))
 if (env.PATH !== undefined) env.PATH = env.PATH.split(delimiter).map(dir => resolve(cwd, dir)).join(delimiter)
+for (const key of ["ZIG_LIB_DIR", "ZIG_GLOBAL_CACHE_DIR", "ZIG_LIBC", "ZIG_LOCAL_PKG_DIR"]) {
+  if (env[key]) env[key] = resolve(cwd, env[key])
+}
 const zig = execFileSync(program, ["version"], { cwd, env, encoding: "utf8" }).trim()
 assert.equal(zig, readFileSync(cwd + ".zigversion", "utf8").trim())
 const processors = cpus()
@@ -60,19 +64,19 @@ const environment = {
 // Build with just the verified files and a fresh local cache.
 async function measure() {
   const group = process.platform !== "win32"
+  const signals = group ? ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] : ["SIGINT", "SIGTERM"]
   let child, interrupted
   function cancel(signal) {
-    interrupted = signal
+    interrupted ??= signal
     if (!child?.pid) return
     try {
-      if (group) process.kill(-child.pid, signal)
-      else child.kill(signal)
+      if (group) process.kill(-child.pid, "SIGTERM")
+      else child.kill()
     } catch (error) {
       if (error.code !== "ESRCH") throw error
     }
   }
-  process.on("SIGINT", cancel)
-  process.on("SIGTERM", cancel)
+  for (const signal of signals) process.on(signal, cancel)
   let snapshot
   try {
     snapshot = mkdtempSync(join(tmpdir(), "praxis-measure-"))
@@ -88,8 +92,7 @@ async function measure() {
     return { start, source, samples }
   } finally {
     if (snapshot) rmSync(snapshot, { recursive: true, force: true })
-    process.off("SIGINT", cancel)
-    process.off("SIGTERM", cancel)
+    for (const signal of signals) process.off(signal, cancel)
   }
 }
 
@@ -98,6 +101,7 @@ assert.deepEqual(checkout(cwd, inputs), source)
 assert.deepEqual(workload.order, [...families.keys()])
 assert.deepEqual(samples.map(row => row.family), workload.order)
 const history = workload.history
+assert.deepEqual(Object.keys(history).sort(), ["padding_letter", "prefix", "pushes", "restore_finish_trials", "selector_order"])
 assert.equal(history.selector_order, "round_robin_from_zero")
 const word = history.prefix.padEnd(history.pushes, history.padding_letter)
 assert.equal(word.length, history.pushes)
@@ -106,6 +110,7 @@ for (const row of samples) {
   assert.equal(row.version, workload.version)
   assert.equal(row.zig, zig)
   assert.equal(row.mode, "safe")
+  assert.deepEqual(Object.keys(row).filter(key => key.endsWith("_ns")).sort(), Object.keys(workload.phases).sort())
   for (const [key, value] of Object.entries(history)) assert.equal(row[key], value, key)
   const [controls, tables] = families.get(row.family)
   assert.equal(row.program, "Praxis/LateMatch/1", "program")

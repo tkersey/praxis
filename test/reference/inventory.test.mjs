@@ -33,5 +33,9 @@ test("named pins, controls and generator describe the commands actually used", t
     controls["test/cases/context_routes.zig"] = { suite: "test-boundary" }
   }, /context_routes/)
   reject("measurement", data => { data.generator = "apps/demo.zig" }, /benchmark generator/)
+  reject("measurement", data => { data.seed = 1 }, /seed/)
+  reject("measurement", data => { data.concurrency = 2 }, /concurrency/)
+  reject("assumptions", data => { delete data.observers }, /observers/)
+  reject("assumptions", data => { data.effects = {} }, /effects/)
   assert.equal(check().status, 0)
 })

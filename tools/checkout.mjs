@@ -1,44 +1,53 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { constants, copyFileSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { constants, copyFileSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 
 // Git must answer for this checkout, even when invoked from another Git command.
 export function checkout(directory, required, snapshot) {
   const cwd = realpathSync(directory)
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
+  const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   const git = (...args) => {
-    const result = spawnSync("git", ["--no-replace-objects", ...args], { cwd, env, encoding: "utf8" })
+    const result = spawnSync("git", ["--no-replace-objects", "--no-optional-locks", ...args], { cwd, env })
     if (result.error) throw result.error
     // Status can return success and empty stdout after skipping an unreadable directory.
-    assert(result.status === 0 && !result.stderr, result.stderr || "Git failed")
-    return result.stdout.replace(/\n$/, "")
+    assert(result.status === 0 && !result.stderr.length, result.stderr.toString() || "Git failed")
+    return utf8.decode(result.stdout).replace(/\n$/, "")
   }
   const root = statSync(git("rev-parse", "--show-toplevel"), { bigint: true })
   const supplied = statSync(cwd, { bigint: true })
   assert(root.dev === supplied.dev && root.ino === supplied.ino, "expected checkout root")
-  const commit = git("rev-parse", "HEAD")
+  const commit = git("rev-parse", "--verify", "HEAD^{commit}")
   const tree = git("rev-parse", commit + "^{tree}")
   assert.equal(git("-c", "core.untrackedCache=false", "-c", "core.fsmonitor=false",
     "status", "--porcelain", "-z", "--untracked-files=all"), "", "expected clean checkout")
 
-  // The index can omit local edits. Compare actual files to the committed tree.
+  // Porcelain can hide intent-to-add entries and local edits. Compare both
+  // the staged inventory and the actual directory entries with the commit.
+  const index = git("ls-files", "--stage", "-z").split("\0")
+  const directories = new Map()
   const blobs = new Map()
   for (const entry of git("ls-tree", "-rtz", tree).split("\0")) {
     if (!entry) continue
     const tab = entry.indexOf("\t")
     const path = entry.slice(tab + 1)
     const [mode, kind, oid] = entry.slice(0, tab).split(" ")
+    const parent = dirname(path)
+    if (!directories.has(parent)) directories.set(parent, new Set(readdirSync(join(cwd, parent))))
+    assert(directories.get(parent).has(basename(path)), "missing exact path " + path)
     const stat = lstatSync(join(cwd, path))
     if (kind === "tree") {
       assert(stat.isDirectory(), path)
       if (snapshot) mkdirSync(join(snapshot, path))
     } else {
       assert(kind === "blob" && stat.isFile(), path)
+      assert.equal(index[blobs.size], mode + " " + oid + " 0\t" + path, "index mismatch " + path)
       assert.equal(stat.mode & 0o100 ? "100755" : "100644", mode, path)
       blobs.set(path, oid)
     }
   }
+  assert.equal(index.length, blobs.size + 1, "unexpected index entries")
   for (const path of required) assert(blobs.has(path), "untracked input " + path)
   const paths = [...blobs.keys()]
   for (let i = 0; i < paths.length; i += 128) {
