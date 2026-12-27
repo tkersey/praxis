@@ -102,11 +102,29 @@
     {
       "id": "horos-borrow",
       "caller": "Component consumer",
-      "observation": "Local admission accepts assumed borrow contracts. Linking accepts the honest return dependency and rejects an omitted dependency, including substituted handler and constructor functions.",
+      "observation": "Local admission accepts assumed borrow contracts. Linking accepts the honest return dependency and rejects an omitted dependency, including substituted handler and constructor functions. A cell write requires both its source and the guarantee that the value outlives its owner. Omitting either fails admission.",
       "fixture": "src/data/component_tests.zig",
-      "command": "zig test src/data/contract_tests.zig --test-filter 'public linker proves imported borrow promises' --test-filter 'imported handler and constructor functions cannot substitute'",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'public linker proves imported borrow promises' --test-filter 'imported handler and constructor functions cannot substitute' --test-filter 'component guarantees bind cell writes'",
       "praxis": "Absent for imported borrow contracts.",
       "gap": "Recheck return provenance, cell writes and lifetime bounds against the selected implementations."
+    },
+    {
+      "id": "horos-activation-flow",
+      "caller": "Compiler computing live slots",
+      "observation": "Reading a slot initialized on only one incoming path fails with UnavailableSlot. An unread integer can die while an unused linear resumption stays live for disposal.",
+      "fixture": "src/data/activation_flow_tests.zig",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'partially initialized join' --test-filter 'retains required disposition'",
+      "praxis": "Finite partitions distinguish histories by future answers.",
+      "gap": "Check definite availability at joins independently of outstanding disposal obligations."
+    },
+    {
+      "id": "horos-capture-bound",
+      "caller": "Component author suspending across an operation",
+      "observation": "The original u64 argument remains live across the operation. Both precise and conservative checks accept its capture and reject a bound that excludes it with InvalidOwnership.",
+      "fixture": "src/data/evidence_forwarding_tests.zig",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'unsafe retained capture'",
+      "praxis": "Absent for typed captures.",
+      "gap": "Check every retained value against the selected resumption’s capture bound, including under uncertain provenance."
     },
     {
       "id": "horos-relevance",
@@ -282,6 +300,15 @@
       "gap": "Distinguish compatible guest reconstruction from exact interpreter progress under approval and custody checks."
     },
     {
+      "id": "kosmos-authored-root",
+      "caller": "Operator approving an interpreter",
+      "observation": "The authored root needs its own approval and fuel. A request for five steps reaches the packaged interpreter’s one-step checkpoint, distinct from its five-step checkpoint. Both agree at completion.",
+      "fixture": "src/semantic_root_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-semantic-driver",
+      "praxis": "The finite executor has a fixed interpretation.",
+      "gap": "Vary the approved interpreter while holding the guest fixed and compare intermediate cuts and completion."
+    },
+    {
       "id": "kosmos-realization-switch",
       "caller": "Publication owner",
       "observation": "Rejection retains the old binding. Uncertainty blocks drive and transfer until resolution. Commitment advances the outer revision, preserves guest revision and retires old receipts.",
@@ -395,11 +422,20 @@
       {
         "id": "protean-profile-choice",
         "caller": "Guest selecting an inference profile",
-        "observation": "Stale revisions, unknown profiles and unsupported effort leave state intact. Supported effort updates can keep the epoch and model changes retain skills.",
+        "observation": "A supported change yields a proposal. The current choice yields an unchanged result. Stale revisions, unknown profiles and unsupported effort are rejected without mutation. Supported effort updates can keep the epoch and model changes retain skills.",
         "fixture": "test/protean/adaptive_controls.zig",
         "command": "zig build check-native-owner-adaptive -Doptimize=safe",
         "praxis": "A local Boolean session checks revision preconditions.",
         "gap": "Check profile support, unchanged proposals and preparation failure before publishing a change."
+      },
+      {
+        "id": "protean-stream-failure",
+        "caller": "Guest accounting for an interrupted model reply",
+        "observation": "Failed and incomplete streams retain distinct failure kinds and seven output tokens. Each records one model call, no work calls and no replayable output.",
+        "fixture": "test/protean/adaptive_recovery.zig",
+        "command": "zig build check-native-owner-adaptive -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Preserve partial usage without publishing an answer or scheduling work from it."
       },
       {
         "id": "protean-skill-history",
@@ -420,9 +456,18 @@
         "gap": "Bind tool definitions and selection limits to the transmitted request and check each reply."
       },
       {
+        "id": "protean-tool-permission",
+        "caller": "Guest selecting a visible program action",
+        "observation": "With build disabled, construction returns Unauthorized. Permission to run still leaves another task’s program unavailable.",
+        "fixture": "test/protean/adaptive_native_peer.mjs",
+        "command": "zig build protean protean-image -Doptimize=safe && node test/protean/native_adaptive.mjs zig-out/bin/protean zig-out/protean/adaptive/application.json zig-out/protean/adaptive/program.bpi3 controls",
+        "praxis": "A port checks a finite permission mask.",
+        "gap": "Check action permission and task ownership independently of what the caller can name."
+      },
+      {
         "id": "protean-participants",
         "caller": "Author of a reusable participant",
-        "observation": "Single and repeated demand return 33 and 59 across restoration. Admission rejects an exclusive resource hidden in reusable work.",
+        "observation": "Single and repeated demand return 33 and 59 across restoration. Admission rejects an exclusive resource hidden in reusable work. Speculative assessment succeeds until the imported participant carries completion authority.",
         "fixture": "test/protean/recursive_participant.zig",
         "command": "zig build check-native-owner-tasks -Doptimize=safe",
         "praxis": "A stream generator preserves two ordered calls.",
@@ -440,7 +485,7 @@
       {
         "id": "protean-construction",
         "caller": "Guest constructing a program",
-        "observation": "Structured GCD source runs on multiple inputs. Checked consumer composition publishes a new program and rejects false evidence.",
+        "observation": "Structured GCD source runs on multiple inputs. Checked consumer composition publishes a new program and rejects false evidence. Even an unused forbidden bridge fails admission. Exposed captures return 11 and 29. A constructor added by the wrapper cannot repair an invalid source reference.",
         "fixture": "test/protean/workspace_programs.zig",
         "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
         "praxis": "The compiler derives a finite runtime from a Boolean term.",
@@ -465,6 +510,42 @@
         "gap": "Run several children, replay admissions and vary which work or message wakes the controller."
       },
       {
+        "id": "protean-collection",
+        "caller": "Controller collecting child results",
+        "observation": "Equal result bytes have distinct value identities. Collection returns completed, cancelled, unavailable, yielded, completed and completed in caller order, including a repeated child.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=retention -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Preserve provenance, repetitions and explicit non-results without repeating child work."
+      },
+      {
+        "id": "protean-lossless-observer",
+        "caller": "Observer attaching to a cached turn",
+        "observation": "A failing lossless observer drops the cached turn and leaves the execution revision unchanged. A one-step observer then limits progress to one guest step.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Prevent cached progress from skipping a required observation and distinguish blocking delivery from sampling."
+      },
+      {
+        "id": "protean-snapshot-expansion",
+        "caller": "Task revisiting partial evidence",
+        "observation": "The preview omits a rare exception. Expanding the original source reveals it. Another task cannot expand the same reference.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "The finite classifier can answer a late selector without retaining the input word.",
+        "gap": "Retain recoverable source and bind expansion to the task that acquired it."
+      },
+      {
+        "id": "protean-delegated-answer",
+        "caller": "Controller delegating one answer",
+        "observation": "A streamed answer completes only its intended port. Failed, incomplete and unsupported replies and unoffered calls yield unavailable. The port stays parked with its original checkpoint and the sibling stays unchanged.",
+        "fixture": "test/protean/workspace_projection_tests.zig",
+        "command": "zig build check-native-owner-adaptive -Doptimize=safe",
+        "praxis": "A pending Boolean reply is bound to one session.",
+        "gap": "Separate an unavailable instrument from the original pending judgment and allow another choice."
+      },
+      {
         "id": "protean-projection-recovery",
         "caller": "Guest selecting a projected view",
         "observation": "A late amendment can invalidate preparation after selection. The rejection survives archive recovery without charging an inference dispatch.",
@@ -483,6 +564,24 @@
         "gap": "Exercise conversion and epoch checks with a suspended predecessor and outstanding cleanup."
       },
       {
+        "id": "protean-controller-trial",
+        "caller": "Controller evaluating a candidate",
+        "observation": "A synthetic trial leaves the controller and its epoch unchanged. Duplicate responses are rejected. Changing live inference permission or substituting another trial’s view invalidates the archive.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Bind each trial to its own evidence and permitted effects without installing the candidate."
+      },
+      {
+        "id": "protean-controller-succession",
+        "caller": "Controller moving while a child is frozen",
+        "observation": "The controller can move before the child’s offer. Delayed controls follow the next executor and retain prior exact reports. Abort and refusal preserve cancellation and shutdown obligations.",
+        "fixture": "test/protean/workspace_runtime.zig",
+        "command": "zig build check-workspace-runtime -Druntime-workspace-group=succession -Doptimize=safe",
+        "praxis": "Local handoff retires an old handle.",
+        "gap": "Route outstanding controls and cleanup when controller and child move separately."
+      },
+      {
         "id": "protean-placement",
         "caller": "Operator moving a task between peers",
         "observation": "Acceptance preserves the checkpoint, fences the source and replays after destination restart. Withdrawal cannot reverse acceptance and a refused return leaves the destination in control.",
@@ -492,6 +591,24 @@
         "gap": "Reconcile signed peer decisions, lost acknowledgements and source fences across processes."
       },
       {
+        "id": "protean-controller-mobility",
+        "caller": "Operator recovering and moving an investigation",
+        "observation": "After a process kill the reconstructed controller reopens at the same question and reads its active source. Transfer blocks source resume. The destination resumes at epoch 2 and finishes the existing child’s cleanup.",
+        "fixture": "test/protean/adaptive_native_peer.mjs",
+        "command": "zig build check-native-runtime -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Run restart, transfer and cleanup on one continuing investigation."
+      },
+      {
+        "id": "protean-runtime-retention",
+        "caller": "Operator installing a new executable",
+        "observation": "After installation the retained original executable reopens the old task with its original question and profile. The report takes three scripted requests in total.",
+        "fixture": "test/protean/workspace_runtime_retention.mjs",
+        "command": "zig build check-workspace-runtime-retention -Dprevious-runtime=\"${PROTEAN_PREVIOUS_RUNTIME:?set the absolute path to a compatible distinct prior executable}\" -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Keep the old executable and task namespace usable independently of the new installation."
+      },
+      {
         "id": "protean-runtime-exposure",
         "caller": "Owner admitting a transferred computation",
         "observation": "Suspect marks, execution fences and holds survive transfer. A destination with a covering fence treats the received exposure as suspect.",
@@ -499,6 +616,24 @@
         "command": "zig build check-native-owner-realization -Doptimize=safe",
         "praxis": "Finite admission checks a runtime against an expected identity.",
         "gap": "Track unchecked execution and enforce holds when a runtime or owner changes."
+      },
+      {
+        "id": "protean-promotion",
+        "caller": "Owner qualifying a runtime",
+        "observation": "A fence or suspect mark vetoes an otherwise eligible artifact. Probation for a pair whose executor was never observed cannot qualify it.",
+        "fixture": "test/protean/native_promotion.zig",
+        "command": "zig build check-native-owner-realization -Doptimize=safe",
+        "praxis": "Finite runtime identity is checked at admission.",
+        "gap": "Require observed execution of the candidate and recheck holds before promotion."
+      },
+      {
+        "id": "protean-authored-guard",
+        "caller": "Owner comparing alternate execution",
+        "observation": "Guarding authored work with a packaged candidate fails with IncompatibleRuntime. The authored root agrees with ordinary execution on at least one segment and the final result.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Check root compatibility before comparing segments under the reference executor’s custody."
       },
       {
         "id": "protean-dispatch-custody",

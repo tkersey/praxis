@@ -1,18 +1,12 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import { checkout } from "../../tools/checkout.mjs"
+import { repository } from "./fixture.mjs"
 
 test("the reported commit describes the supplied directory and its actual inputs", t => {
-  const cwd = mkdtempSync(join(tmpdir(), "praxis-checkout-"))
-  t.after(() => rmSync(cwd, { recursive: true, force: true }))
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
-  const git = (...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim()
-  git("init", "--template=", "-q")
-  git("config", "core.autocrlf", "false")
+  const { cwd, git, commit } = repository(t)
   const file = join(cwd, "input")
   writeFileSync(file, "original")
   writeFileSync(join(cwd, ".gitignore"), "out/\n")
@@ -22,8 +16,7 @@ test("the reported commit describes the supplied directory and its actual inputs
   writeFileSync(join(cwd, ".git/info/exclude"), "src/local.zig\n")
   writeFileSync(join(cwd, "src/local.zig"), "pub const local = true;")
   git("add", "input", ".gitignore", "src/main.zig")
-  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Fixture")
+  commit()
   const expected = { commit: git("rev-parse", "HEAD"), tree: git("rev-parse", "HEAD^{tree}") }
   const check = () => checkout(cwd, ["input"])
   assert.deepEqual(check(), expected)
@@ -71,6 +64,22 @@ test("the reported commit describes the supplied directory and its actual inputs
   renameSync(local, variant)
   assert.throws(check, /clean checkout/)
   renameSync(variant, local)
+  assert.deepEqual(check(), expected)
+  // On insensitive volumes the rule can hide both itself and the extra file.
+  for (const name of ["src", "new/sub"]) {
+    const dir = join(cwd, name)
+    mkdirSync(dir, { recursive: true })
+    const extra = join(dir, "other.zig")
+    const rules = join(dir, ".GITIGNORE")
+    writeFileSync(extra, "extra")
+    writeFileSync(rules, "*\n")
+    assert.throws(check, /clean checkout/)
+    rmSync(rules)
+    assert.throws(check, /clean checkout/)
+    rmSync(extra)
+    assert.deepEqual(check(), expected)
+  }
+  writeFileSync(join(nested, ".GITIGNORE"), "*\n")
   assert.deepEqual(check(), expected)
   for (const flag of ["assume-unchanged", "skip-worktree"]) {
     const extra = join(cwd, "extra")

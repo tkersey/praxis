@@ -2,11 +2,11 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdtempSync, readFileSync, rmSync, statfsSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statfsSync } from "node:fs"
 import { cpus, totalmem, release, platform, tmpdir } from "node:os"
-import { delimiter, join, resolve } from "node:path"
+import { join, sep } from "node:path"
 import { fileURLToPath } from "node:url"
-import { checkout } from "./checkout.mjs"
+import { checkout, fromCaller, toolEnvironment } from "./checkout.mjs"
 import { command, manifest, workload } from "./workload.mjs"
 
 const cwd = fileURLToPath(new URL("../", import.meta.url))
@@ -38,13 +38,24 @@ const families = new Map([
 ])
 
 const inputs = [".zigversion", "build.zig", "build.zig.zon", "tools/measure.mjs", "tools/checkout.mjs",
-  "tools/workload.mjs", manifest]
+  "tools/workload.mjs", "tools/build-group.mjs", manifest]
 const [program, ...args] = command
-// Keep the selected toolchain when moving the build to a private directory.
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^ZIG_LOCAL_CACHE_DIR$/i.test(key)))
-if (env.PATH !== undefined) env.PATH = env.PATH.split(delimiter).map(dir => resolve(cwd, dir)).join(delimiter)
-for (const key of ["ZIG_LIB_DIR", "ZIG_GLOBAL_CACHE_DIR", "ZIG_LIBC", "ZIG_LOCAL_PKG_DIR"]) {
-  if (env[key]) env[key] = resolve(cwd, env[key])
+const env = toolEnvironment()
+for (const key of Object.keys(env)) if (/^ZIG_LOCAL_CACHE_DIR$/i.test(key)) delete env[key]
+for (const key of ["ZIG_LIB_DIR", "ZIG_LIBC", "ZIG_LOCAL_PKG_DIR"]) {
+  if (env[key]) env[key] = fromCaller(env[key])
+}
+
+// Only reuse an explicit writable cache if it already exists outside the source.
+function globalCache(scratch) {
+  if (!env.ZIG_GLOBAL_CACHE_DIR) return join(scratch, "global-cache")
+  try {
+    const cache = realpathSync.native(fromCaller(env.ZIG_GLOBAL_CACHE_DIR))
+    if (!(cache + sep).startsWith(realpathSync.native(cwd) + sep)) return cache
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error
+  }
+  return join(scratch, "global-cache")
 }
 const zig = execFileSync(program, ["version"], { cwd, env, encoding: "utf8" }).trim()
 assert.equal(zig, readFileSync(cwd + ".zigversion", "utf8").trim())
@@ -65,33 +76,35 @@ const environment = {
 async function measure() {
   const group = process.platform !== "win32"
   const signals = group ? ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM"] : ["SIGINT", "SIGTERM"]
-  let child, interrupted
+  let child, interrupted, failure
   function cancel(signal) {
     interrupted ??= signal
-    if (!child?.pid) return
-    try {
-      if (group) process.kill(-child.pid, "SIGTERM")
-      else child.kill()
-    } catch (error) {
-      if (error.code !== "ESRCH") throw error
-    }
+    child?.kill()
   }
   for (const signal of signals) process.on(signal, cancel)
-  let snapshot
+  let scratch
   try {
-    snapshot = mkdtempSync(join(tmpdir(), "praxis-measure-"))
+    scratch = mkdtempSync(join(tmpdir(), "praxis-measure-"))
+    const snapshot = join(scratch, "source")
+    mkdirSync(snapshot)
+    if (env.ZIG_GLOBAL_CACHE_DIR !== undefined) env.ZIG_GLOBAL_CACHE_DIR = globalCache(scratch)
     const source = checkout(cwd, inputs, snapshot)
     environment.filesystem_type = statfsSync(snapshot).type
     const start = new Date().toISOString()
-    child = spawn(program, args, { cwd: snapshot, env, detached: group, stdio: ["ignore", "pipe", "inherit"] })
+    const options = { cwd: snapshot, env, stdio: ["ignore", "pipe", "inherit"] }
+    if (group) {
+      options.stdio.push("ipc")
+      child = spawn(process.execPath, ["tools/build-group.mjs"], { ...options, detached: true })
+      child.on("message", reason => { failure = reason })
+    } else child = spawn(program, args, options)
     let output = ""
     child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk })
     const [code, signal] = await once(child, "close")
-    if (interrupted || code !== 0) throw new Error("Benchmark stopped: " + (interrupted ?? signal ?? code))
+    if (interrupted || code !== 0) throw new Error("Benchmark stopped: " + (interrupted ?? failure ?? signal ?? code))
     const samples = output.trim().split("\n").map(line => JSON.parse(line))
     return { start, source, samples }
   } finally {
-    if (snapshot) rmSync(snapshot, { recursive: true, force: true })
+    if (scratch) rmSync(scratch, { recursive: true, force: true })
     for (const signal of signals) process.off(signal, cancel)
   }
 }
