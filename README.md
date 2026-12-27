@@ -58,7 +58,25 @@ The family is fixed before input. The selector is an ordinal supplied once at th
 
 Use one to 256 ordered table IDs, including duplicates. For `m = controls` (1 or 2, default 2), digit `m * letter + control` in base `2 * m`, least significant first, specifies the next control by its remainder modulo `m` and a match by its quotient. Start in control zero. Only the oldest-first identity generator is admitted. `compileLate` borrows the inputs during compilation, debits the supplied work budget even on failure, and returns owned finite profile-1 bytes. It explores reachable tuples, minimizes them and independently checks every edge and the distinguishing future of each class. An inconclusive search returns `Exhausted`.
 
-The custodian supplies a trusted late-program identity to admission. The plan owns its decoded data and must outlive its states. Use `state.freeze(&buffer)` with `p.run.cut_size` bytes and `p.run.context.Late.restore(plan, bytes)` to resume. Give the modeled caller only push and finish. Zig fields and serialized cuts are inspectable by the custodian and copies are inert independent trials. Live ownership and joining separately ingested chunks are outside this example.
+The custodian supplies a trusted late-program identity to admission. The plan owns its decoded data and must outlive its states. Use `state.freeze(&buffer)` with `p.run.cut_size` bytes and `p.run.context.Late.restore(plan, bytes)` to resume. Give the modeled caller only push and finish. Zig fields and serialized cuts are inspectable by the custodian and copies are inert independent trials. A live settlement right needs a separate owner.
+
+### Join independent streams in order
+
+`zig build demo-context` runs two workers and passes their saved chunks and one shared program to a fresh consumer. It joins in both orders, appends `b` and selects table 193. The `abb` trial succeeds and the `bab` trial fails. `zig build test-context-wasm` repeats the recovery in WASI.
+
+```zig
+const index = try plan.prepareJoin(allocator, &limits);
+defer index.deinit();
+const scratch = try allocator.alloc(u8, index.maxLength());
+defer allocator.free(scratch);
+var joined = try left.join(right, index, scratch);
+try joined.push(.b);
+const accepted = try joined.finish(193);
+```
+
+The index proves that prepending either letter respects every reachable push. It owns a shortest predecessor tree for the program identity. The full family needs at most 17 bytes of scratch. Joining reads both chunks without changing them, replays a representative of the right chunk and returns a state borrowing the left plan. Both inputs must be open and come from identical programs. Separate admissions of the same image work.
+
+A summary adequate for sequential processing can lose information needed for join. With table 59 alone, `a` and `b` reach the same class, yet prepending `b` makes their answers differ. In that case `prepareJoin` returns `JoinUnsupported` and sequential use remains available.
 
 
 The baseline is commit `b7d794d8071c5d8852baf9aa0f7f9a620d120857`, also the tree merged in `5209a47`. With Zig 0.17.1 on `aarch64-macos.27.4...27.4-none` in Debug, `zig build bench` produced the versioned inventory above, SHA-256 `1db38d6199928667050e27309fcf72d78512c56b8097b78d929e5221c790615f`.

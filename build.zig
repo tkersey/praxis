@@ -94,6 +94,7 @@ pub fn build(b: *Build) void {
         .{ context, "context_late" },
         .{ context, "context_issue" },
         .{ context, "context_stream" },
+        .{ context, "context_join" },
         .{ context, "context_choice" },
         .{ context, "context_coordination" },
     };
@@ -141,7 +142,7 @@ pub fn build(b: *Build) void {
     samples.has_side_effects = true;
     bench_context.dependOn(&samples.step);
 
-    const late_demo = b.step("demo-context", "Choose a classifier after resuming in a second process");
+    const late_demo = b.step("demo-context", "Choose a classifier after recovering or joining independent streams");
     const late_driver = b.createModule(.{ .root_source_file = b.path("apps/late.zig"), .target = target, .optimize = optimize });
     late_driver.addImport("praxis", lib);
     const late_produce = b.addRunArtifact(b.addExecutable(.{ .name = "praxis-late", .root_module = late_driver }));
@@ -149,6 +150,22 @@ pub fn build(b: *Build) void {
     const prefixes = late_produce.addOutputFileArg2("prefixes", .{});
     audit_step.dependOn(late_demo);
     context.dependOn(late_demo);
+
+    const chunk = b.createModule(.{ .root_source_file = b.path("apps/join.zig"), .target = target, .optimize = optimize });
+    chunk.addImport("praxis", lib);
+    const worker = b.addExecutable(.{ .name = "praxis-chunk", .root_module = chunk });
+    const left = b.addRunArtifact(worker);
+    const right = b.addRunArtifact(worker);
+    left.has_side_effects = true;
+    right.has_side_effects = true;
+    left.addArg("a");
+    right.addArg("b");
+    const files = b.addWriteFiles();
+    const chunks = [_]Build.LazyPath{
+        files.addCopyFile(left.addOutputFileArg2("left.cut", .{}), "left.cut"),
+        files.addCopyFile(right.addOutputFileArg2("right.cut", .{}), "right.cut"),
+        files.addCopyFile(left.addOutputFileArg2("runtime", .{}), "runtime"),
+    };
 
     const wasm = b.step("wasm", "Build the standalone recovery programs for WASI");
     const test_wasm = b.step("test-wasm", "Replay the native fixtures in WASI with Node");
@@ -158,13 +175,14 @@ pub fn build(b: *Build) void {
     const Recovery = struct {
         name: []const u8,
         path: []const u8,
-        snapshot: Build.LazyPath,
+        inputs: []const Build.LazyPath,
         native_step: *Build.Step,
         wasi_step: *Build.Step,
     };
     for ([_]Recovery{
-        .{ .name = "praxis-recover", .path = "test/consumer/recover.zig", .snapshot = saved, .native_step = demo, .wasi_step = test_wasm },
-        .{ .name = "praxis-late-recover", .path = "test/consumer/late_recover.zig", .snapshot = prefixes, .native_step = late_demo, .wasi_step = late_wasm },
+        .{ .name = "praxis-recover", .path = "test/consumer/recover.zig", .inputs = &.{saved}, .native_step = demo, .wasi_step = test_wasm },
+        .{ .name = "praxis-late-recover", .path = "test/consumer/late_recover.zig", .inputs = &.{prefixes}, .native_step = late_demo, .wasi_step = late_wasm },
+        .{ .name = "praxis-join", .path = "test/consumer/join_recover.zig", .inputs = &chunks, .native_step = late_demo, .wasi_step = late_wasm },
     }) |fixture| {
         const native = b.createModule(.{ .root_source_file = b.path(fixture.path), .target = target, .optimize = optimize });
         const guest = b.createModule(.{ .root_source_file = b.path(fixture.path), .target = wasi_target, .optimize = .ReleaseSafe });
@@ -174,7 +192,7 @@ pub fn build(b: *Build) void {
             isolated.addImport("run", run);
         }
         const recover = b.addRunArtifact(b.addExecutable(.{ .name = fixture.name, .root_module = native }));
-        recover.addFileArg(fixture.snapshot);
+        for (fixture.inputs) |input| recover.addFileArg(input);
         fixture.native_step.dependOn(&recover.step);
         const wasi = b.addExecutable(.{ .name = fixture.name, .root_module = guest });
         const artifact = b.addInstallArtifact(wasi, .{});
@@ -182,7 +200,7 @@ pub fn build(b: *Build) void {
         const replay = b.addSystemCommand(&.{"node"});
         replay.addFileArg(b.path("tools/recover.mjs"));
         replay.addArtifactArg(wasi);
-        replay.addFileArg(fixture.snapshot);
+        for (fixture.inputs) |input| replay.addFileArg(input);
         fixture.wasi_step.dependOn(&replay.step);
     }
     all.dependOn(audit_step);
