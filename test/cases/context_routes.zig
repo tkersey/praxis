@@ -184,6 +184,8 @@ test "§11.5 exhaustion differs from an impossible goal and does not invalidate 
 }
 
 test "§11.5 denial preserves every viable continuation even at zero cost" {
+    try expect(!@hasDecl(d.Menu, "append"));
+    try expect(!@hasDecl(d.Minima, "append"));
     var limits = p.data.DerivationLimits{};
     const proto = Codec{ .public_lane = true, .lane = .site, .read = .may_deny, .read_cost = 0, .delegate_cost = 0 };
     const plan = try p.compiler.context.compileRoutes(proto, &limits);

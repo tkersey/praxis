@@ -211,7 +211,7 @@ fn List(comptime T: type) type {
             return self.entries[0..self.len];
         }
 
-        pub fn append(self: *@This(), item: T) void {
+        fn append(self: *@This(), item: T) void {
             self.entries[self.len] = item;
             self.len += 1;
         }

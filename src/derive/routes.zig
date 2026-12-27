@@ -76,7 +76,8 @@ fn offer(menu: *d.context.Menu, first: Route.First, grants: u3, cost: u16, accep
         route.need.credits += fallback.need.credits;
         route.denied = fallback.accept;
     }
-    menu.append(route);
+    menu.entries[menu.len] = route;
+    menu.len += 1;
 }
 
 pub fn build(proto: Codec, limits: *Limits) !d.context.Routes {
@@ -108,7 +109,8 @@ pub fn build(proto: Codec, limits: *Limits) !d.context.Routes {
         }
     }
     if (proto.read != .try_first) {
-        for (direct.items()) |route| menu.append(route);
+        @memcpy(menu.entries[menu.len..][0..direct.len], direct.items());
+        menu.len += direct.len;
     }
     try limits.charge(menu.len);
     return .{ .programs = menu };
