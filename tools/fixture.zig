@@ -21,11 +21,15 @@ pub fn source() !std.Io.Dir {
 // std.testing.tmpDir always writes to .zig-cache in the current directory.
 // Keep source reads relative to the checkout and create only under --cache-dir.
 pub fn tmpDir() !std.testing.TmpDir {
+    return tmpDirAt(paths.scratch);
+}
+
+pub fn tmpDirAt(parent: Text) !std.testing.TmpDir {
     var tmp: std.testing.TmpDir = undefined;
     var nonce: [12]u8 = undefined;
     io.random(&nonce);
     _ = std.base64.url_safe.Encoder.encode(&tmp.sub_path, &nonce);
-    tmp.parent_dir = try std.Io.Dir.cwd().createDirPathOpen(io, paths.scratch, .{});
+    tmp.parent_dir = try std.Io.Dir.cwd().createDirPathOpen(io, parent, .{});
     errdefer tmp.parent_dir.close(io);
     try tmp.parent_dir.createDir(io, &tmp.sub_path, .fromMode(0o700));
     errdefer tmp.parent_dir.deleteDir(io, &tmp.sub_path) catch |err| {

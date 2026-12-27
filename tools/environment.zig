@@ -25,7 +25,7 @@ pub fn identity(dir: std.Io.Dir, path: Text) ![3]u64 {
 }
 
 // Preserve symlink/.. traversal after the child changes working directory.
-fn anchored(arena: Allocator, cwd: Text, path: Text) !Text {
+pub fn anchored(arena: Allocator, cwd: Text, path: Text) !Text {
     if (std.fs.path.isAbsolute(path)) return path;
     if (path.len == 0) return cwd;
     return std.fs.path.join(arena, &.{ cwd, path });

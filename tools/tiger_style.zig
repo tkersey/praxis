@@ -1,4 +1,5 @@
 const std = @import("std");
+const tools = @import("environment.zig");
 
 pub const auditor_url = "https://github.com/tkersey/skills-zig.git";
 pub const auditor_revision = "60e112f78c5de71958a288cbe4f723ca73116153";
@@ -27,6 +28,8 @@ const git_override_vars = [_][]const u8{
 };
 
 const Options = struct {
+    source: []const u8 = ".",
+    scratch: []const u8 = ".",
     head: []const u8 = "HEAD",
     offline: bool = false,
 };
@@ -67,9 +70,8 @@ pub fn main(init: std.process.Init) !u8 {
     var git_env = try sanitizeGitEnv(allocator, init.environ_map);
     defer git_env.deinit();
 
-    const repo_root = try resolveRepoRoot(allocator, init.io, &git_env, stderr);
+    const repo_root = try resolveRepoRoot(allocator, init.io, &git_env, stderr, options.source);
     defer allocator.free(repo_root);
-    const zig_exe = resolveZigExecutable(init.environ_map);
 
     var auditor = try acquireAuditor(
         allocator,
@@ -81,11 +83,10 @@ pub fn main(init: std.process.Init) !u8 {
     );
     defer auditor.deinit(allocator, init.io);
 
-    const auditor_main = try std.fs.path.join(
-        allocator,
-        &.{ auditor.path, "tools", "tiger_style", "main.zig" },
-    );
-    defer allocator.free(auditor_main);
+    const arena = init.arena.allocator();
+    const main_path = try std.fs.path.join(arena, &.{ auditor.path, "tools/tiger_style/main.zig" });
+    const auditor_main = try std.Io.Dir.cwd().realPathFileAlloc(init.io, main_path, arena);
+    const zig_exe = try prepareCompiler(arena, init.io, &git_env);
 
     try stderr.print(
         "TigerStyle: head={s} auditor={s}\n",
@@ -94,7 +95,7 @@ pub fn main(init: std.process.Init) !u8 {
     // The auditor's self-tests create private commits. They must run with
     // just Git, even when the user's normal commits require a signing tool.
     try isolateConfig(&git_env);
-    if (!try runChildStreaming(allocator, init.io, repo_root, &git_env, &.{
+    if (!try runChildStreaming(allocator, init.io, options.scratch, &git_env, &.{
         zig_exe, "test", auditor_main,
     })) return 2;
 
@@ -112,6 +113,12 @@ fn parseOptions(argv: []const []const u8) !Options {
     var options: Options = .{};
     var saw_head = false;
     var index: usize = 1;
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--build")) {
+        if (argv.len < 4) return error.MissingPath;
+        options.source = argv[2];
+        options.scratch = argv[3];
+        index = 4;
+    }
     while (index < argv.len) : (index += 1) {
         const arg = argv[index];
         if (std.mem.eql(u8, arg, "audit") or std.mem.eql(u8, arg, "--all")) {
@@ -149,6 +156,21 @@ fn resolveZigExecutable(env: *const std.process.Environ.Map) []const u8 {
     return "zig";
 }
 
+fn prepareCompiler(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *std.process.Environ.Map,
+) ![]const u8 {
+    const name = resolveZigExecutable(env);
+    const git = try tools.select(arena, io, env, "git");
+    const zig = if (std.mem.indexOfScalar(u8, name, '/') == null)
+        (try tools.select(arena, io, env, name)).exe
+    else
+        try tools.anchored(arena, try std.process.currentPathAlloc(io, arena), name);
+    try env.put("PATH", git.env.get("PATH").?);
+    return zig;
+}
+
 fn sanitizeGitEnv(
     allocator: std.mem.Allocator,
     environment: *const std.process.Environ.Map,
@@ -166,6 +188,7 @@ fn resolveRepoRoot(
     io: std.Io,
     env: *const std.process.Environ.Map,
     writer: anytype,
+    source: []const u8,
 ) ![]u8 {
     const out = try runCapture(
         allocator,
@@ -173,7 +196,7 @@ fn resolveRepoRoot(
         null,
         env,
         writer,
-        &.{ "git", "rev-parse", "--show-toplevel" },
+        &.{ "git", "-C", source, "rev-parse", "--show-toplevel" },
         4096,
     );
     defer allocator.free(out);
@@ -565,6 +588,17 @@ test "parseOptions accepts audit, head, and offline flags" {
     const positional = try parseOptions(&.{ "tiger_style", "--all", "HEAD" });
     try std.testing.expectEqualStrings("HEAD", positional.head);
 
+    const build = try parseOptions(&.{
+        "tiger_style", "--build", "src tree", "out:cache", "audit", "--head", "HEAD", "--offline",
+    });
+    try std.testing.expectEqualStrings("src tree", build.source);
+    try std.testing.expectEqualStrings("out:cache", build.scratch);
+    try std.testing.expect(build.offline);
+    try std.testing.expectError(
+        error.MissingPath,
+        parseOptions(&.{ "tiger_style", "--build", "src" }),
+    );
+
     try std.testing.expectError(
         error.InvalidHead,
         parseOptions(&.{ "tiger_style", "--head", "--bad" }),
@@ -591,8 +625,13 @@ test "sanitizeGitEnv strips override variables and disables replace objects" {
     try std.testing.expectEqualStrings("/usr/bin", sanitized.get("PATH").?);
 }
 
+fn testScratch() !std.testing.TmpDir {
+    const tmp = std.testing.environ.getPosix("TMPDIR") orelse "/tmp";
+    return @import("fixture.zig").tmpDirAt(if (tmp.len == 0) "/tmp" else tmp);
+}
+
 test "offline acquisition fails closed when cache is missing and exports local mirrors" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = try testScratch();
     defer tmp.cleanup();
     const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(tmp_path);
@@ -631,6 +670,7 @@ fn testSetupMirror(
     out: anytype,
 ) !struct { mirror: []u8, sha: []u8 } {
     try isolateConfig(env);
+    try env.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
     const mirror = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, sub_name });
     errdefer std.testing.allocator.free(mirror);
     try tmp.dir.createDir(std.testing.io, sub_name, .default_dir);
@@ -660,7 +700,7 @@ fn testSetupMirror(
 }
 
 test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cache" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = try testScratch();
     defer tmp.cleanup();
     const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(tmp_path);
@@ -728,7 +768,7 @@ test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cac
 }
 
 test "relative local auditor mirror resolves against caller working directory" {
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = try testScratch();
     defer tmp.cleanup();
     const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(tmp_path);

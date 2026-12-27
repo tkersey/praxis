@@ -187,12 +187,14 @@ fn addAuditStep(
     runTests(b, audit_step, consumer);
     const tiger_runner = createModule(b, "tools/tiger_style.zig", b.graph.host, optimize);
     const tiger_tests = b.addRunArtifact(b.addTest(.{ .root_module = tiger_runner }));
-    // The runner's local Git mirror uses std.testing.tmpDir.
-    tiger_tests.setCwd(.cache_root);
+    tiger_tests.has_side_effects = true;
     audit_step.dependOn(&tiger_tests.step);
     const tiger_exe = b.addExecutable(.{ .name = "tiger-style", .root_module = tiger_runner });
     const tiger_run = b.addRunArtifact(tiger_exe);
-    tiger_run.setCwd(b.path("."));
+    tiger_run.addArg("--build");
+    tiger_run.addDirectoryArg2(b.path("."), .{ .make_absolute = true });
+    tiger_run.addDirectoryArg2(.cache_root, .{ .make_absolute = true });
+    tiger_run.has_side_effects = true;
     tiger_run.addArgs(&.{ "audit", "--head", "HEAD" });
     tiger_run.addPassthruArgs();
     b.step("tiger-style", "Audit committed Zig sources with the pinned TigerStyle auditor")
