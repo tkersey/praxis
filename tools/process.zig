@@ -18,10 +18,33 @@ fn reason() ?SIG {
 }
 
 pub fn interrupted() !void {
-    if (reason()) |sig| {
+    if (reason() != null) return error.Interrupted;
+}
+
+// Keep the first failing command's evidence in the measurement arena.
+// Diagnostic writes must never stand between cancellation and cleanup.
+var failure: ?struct { git: ?Text, status: Child.Term, stderr: Text } = null;
+
+pub fn failed(git: ?Text, status: Child.Term, stderr: Text) void {
+    if (parent != null) failure = .{ .git = git, .status = status, .stderr = stderr };
+}
+
+pub fn diagnose(err: anyerror) void {
+    if (err == error.Interrupted or err == error.MeasurementFailed) if (reason()) |sig| {
+        var fds = [_]posix.pollfd{.{ .fd = 2, .events = posix.POLL.OUT, .revents = 0 }};
+        if ((posix.poll(&fds, 0) catch 0) == 0 or fds[0].revents & posix.POLL.OUT == 0) return;
         std.debug.print("Benchmark stopped: SIG{t}\n", .{sig});
-        return error.Interrupted;
+    };
+    if (failure) |f| {
+        if (f.git) |name| {
+            std.debug.print("git {s} {f}: {s}", .{ name, f.status, f.stderr });
+        } else switch (f.status) {
+            .exited => |code| std.debug.print("Benchmark stopped: {d}\n", .{code}),
+            .signal => |sig| std.debug.print("Benchmark stopped: SIG{t}\n", .{sig}),
+            else => |status| std.debug.print("Benchmark stopped: {f}\n", .{status}),
+        }
     }
+    std.debug.print("error: {s}\n", .{@errorName(err)});
 }
 
 /// The worker owns both scratch and the build. Even if the invoking process
@@ -42,17 +65,48 @@ pub fn begin(init: std.process.Init) !bool {
     const args = try init.minimal.args.toSlice(arena);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--worker")) {
         parent = try std.fmt.parseInt(posix.pid_t, args[2], 10);
+        // The driver inherits live stderr in a separate process group.
+        // TOSTOP on the controlling terminal must not suspend its writes.
+        posix.sigaction(.TTOU, &.{ .handler = .{ .handler = SIG.IGN }, .mask = mask, .flags = 0 }, null);
         try interrupted();
         return true;
     }
     if (args.len != 1) return error.UnexpectedArgument;
     const exe = try std.process.executablePathAlloc(init.io, arena);
     const id = try std.fmt.allocPrint(arena, "{d}", .{std.c.getpid()});
-    var worker = try std.process.spawn(init.io, .{ .argv = &.{ exe, "--worker", id } });
-    defer worker.kill(init.io);
-    const status = try wait(init.io, &worker, false);
+    const io = init.io;
+    var worker = try std.process.spawn(io, .{ .argv = &.{ exe, "--worker", id }, .stdout = .pipe });
+    defer {
+        if (worker.stdout) |pipe| {
+            pipe.close(io);
+            worker.stdout = null;
+        }
+        worker.kill(io);
+    }
+
+    // Drain reports larger than a pipe while supervising even a silent build.
+    // Only the launcher commits a successful sample to the caller's stdout.
+    var buffer: Io.File.MultiReader.Buffer(1) = undefined;
+    var report: Io.File.MultiReader = undefined;
+    report.init(arena, io, buffer.toStreams(), &.{worker.stdout.?});
+    defer report.deinit();
+    var forwarded = false;
+    while (true) {
+        if (!forwarded) if (reason()) |sig| {
+            try send(worker.id.?, sig);
+            forwarded = true;
+        };
+        report.fill(4096, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } }) catch |err| switch (err) {
+            error.Timeout => continue,
+            error.EndOfStream => break,
+            else => return err,
+        };
+    }
+    try report.checkAnyError();
+    const status = try worker.wait(io);
     if (!status.success()) return error.MeasurementFailed;
     try interrupted();
+    try Io.File.stdout().writeStreamingAll(io, report.reader(0).buffered());
     return false;
 }
 
@@ -76,7 +130,7 @@ fn send(pid: posix.pid_t, sig: SIG) !void {
     };
 }
 
-fn wait(io: Io, child: *Child, group: bool) !Child.Term {
+fn wait(io: Io, child: *Child) !Child.Term {
     const pid = child.id.?;
     var stopping: ?Io.Timestamp = null;
     var delay_ms: u32 = 1;
@@ -84,20 +138,22 @@ fn wait(io: Io, child: *Child, group: bool) !Child.Term {
         var info: posix.siginfo_t = undefined;
         info.signo = @fromBackingInt(0);
         switch (posix.errno(waitid(1, pid, &info, wait_flags))) {
-            .SUCCESS => if (info.signo == .CHLD) break,
+            // Darwin also reports stops. Only CLD_EXITED, CLD_KILLED
+            // and CLD_DUMPED mean the group leader has died.
+            .SUCCESS => if (info.signo == .CHLD and info.code >= 1 and info.code <= 3) break,
             .INTR => continue,
             else => |err| return posix.unexpectedErrno(err),
         }
         if (stopping) |started| {
-            if (group and started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) break;
-        } else if (reason()) |sig| {
-            if (group) try send(-pid, .TERM) else try send(pid, sig);
+            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) break;
+        } else if (reason() != null) {
+            try send(-pid, .TERM);
             stopping = .now(io, .awake);
         }
         try io.sleep(.fromMilliseconds(delay_ms), .awake);
         delay_ms = @min(20, delay_ms * 2);
     }
-    if (group) try send(-pid, .KILL);
+    try send(-pid, .KILL);
     return child.wait(io);
 }
 
@@ -138,12 +194,12 @@ pub fn run(arena: std.mem.Allocator, io: Io, scratch: Text, cmd: Command, tool: 
     });
     defer driver.kill(io);
     errdefer if (driver.id) |pid| send(-pid, .KILL) catch {};
-    const status = try wait(io, &driver, true);
+    const status = try wait(io, &driver);
     const stderr: []u8 = if (log) |file| blk: {
         var reader = file.reader(io, &.{});
         break :blk try reader.interface.allocRemaining(arena, .unlimited);
     } else &.{};
-    errdefer if (stderr.len != 0) std.debug.print("{s}", .{stderr});
+    errdefer if (stderr.len != 0) failed(cmd.argv[0], status, stderr);
     try interrupted();
     var reader = output.reader(io, &.{});
     return .{
@@ -156,12 +212,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, scratch: Text, cmd: Command, tool: 
 pub fn zig(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, cwd: Text, argv: []const Text) !Text {
     const result = try run(arena, io, env.get("TMPDIR").?, .{ .env = env, .cwd = .{ .path = cwd }, .argv = argv }, .zig);
     if (!result.term.success()) {
-        const status = result.term;
-        switch (status) {
-            .exited => |code| std.debug.print("Benchmark stopped: {d}\n", .{code}),
-            .signal => |sig| std.debug.print("Benchmark stopped: SIG{t}\n", .{sig}),
-            else => std.debug.print("Benchmark stopped: {f}\n", .{status}),
-        }
+        failed(null, result.term, result.stderr);
         return error.BuildFailed;
     }
     return result.stdout;

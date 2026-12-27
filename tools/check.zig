@@ -80,10 +80,13 @@ test "every Zig source respects its layer and case files match registered suites
     for ([_]Text{ "src", "test", "apps", "tools" }) |root| {
         var dir = try cwd.openDir(io, root, .{ .iterate = true });
         defer dir.close(io);
-        var walker = try dir.walk(alloc);
+        var walker = try dir.walkSelectively(alloc);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
-            if (entry.kind == .directory) continue;
+            if (entry.kind == .directory) {
+                if (!among(entry.basename, &.{ ".zig-cache", "zig-out" })) try walker.enter(io, entry);
+                continue;
+            }
             if (!mem.endsWith(u8, entry.basename, ".zig")) {
                 if (among(std.fs.path.extension(entry.basename), &.{ ".json", ".jsonl", ".zon" }) or
                     mem.eql(u8, entry.basename, ".DS_Store")) continue;

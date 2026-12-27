@@ -36,7 +36,9 @@ const Repo = struct {
         });
         // Git can succeed after warning that it skipped an unreadable directory.
         if (!result.term.success() or result.stderr.len != 0) {
-            if (!@import("builtin").is_test)
+            if (self.measurement != null)
+                process.failed(args[0], result.term, result.stderr)
+            else if (!@import("builtin").is_test)
                 std.debug.print("git {s} {f}: {s}", .{ args[0], result.term, result.stderr });
             return error.GitFailed;
         }
@@ -79,6 +81,10 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
     defer root.close(io);
     const tools = @import("environment.zig");
     var git = try tools.select(arena, io, env, "git");
+    // Reading an absent tree in a partial clone can otherwise start a fetch.
+    // The transport restriction also covers Git predating NO_LAZY_FETCH.
+    try git.env.put("GIT_NO_LAZY_FETCH", "1");
+    try git.env.put("GIT_ALLOW_PROTOCOL", "");
     if (measurement) |m| try git.env.put("TMPDIR", m.scratch);
     var repo = Repo{
         .arena = arena,

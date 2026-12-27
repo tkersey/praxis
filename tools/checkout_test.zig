@@ -92,6 +92,33 @@ test "the snapshot, index and literal worktree all agree with the reported commi
     try fails(error.GitFailed, checkout.verify(alloc, io, &repo.env, repo.cwd, required, .{ .scratch = repo.root }));
 }
 
+test "a local promisor cannot supply missing objects during verification" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = try Repo.tmpDir();
+    defer tmp.cleanup();
+    const repo = try Repo.init(arena.allocator(), tmp.dir);
+    defer repo.dir.close(io);
+    try write(repo.dir, "input", "original");
+    try repo.git(&.{ "add", "input" });
+    try repo.commit();
+
+    try repo.git(&.{ "clone", "--bare", "--local", "--no-hardlinks", "--template=", ".", "../mirror" });
+    try repo.git(&.{ "-C", "../mirror", "config", "uploadpack.allowFilter", "true" });
+    try repo.git(&.{ "config", "remote.origin.url", "../mirror" });
+    try repo.git(&.{ "config", "remote.origin.promisor", "true" });
+    try repo.git(&.{ "config", "protocol.file.allow", "always" });
+    _ = try check(&repo);
+
+    // Leave HEAD, index and files intact. Even peeling HEAD can fetch a pack.
+    try repo.dir.rename(".git/objects", tmp.dir, "saved", io);
+    try repo.dir.createDirPath(io, ".git/objects/pack");
+    const count = &.{ "count-objects", "-v" };
+    const before = try repo.read(count);
+    try fails(error.GitFailed, check(&repo));
+    try equal(before, try repo.read(count));
+}
+
 fn checkIndex(repo: *const Repo) !void {
     const dir = repo.dir;
     try repo.git(&.{ "config", "core.untrackedCache", "keep" });

@@ -87,7 +87,15 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
     }, .{ .whitespace = .indent_2 });
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) u8 {
+    measure(init) catch |err| {
+        process.diagnose(err);
+        return 1;
+    };
+    return 0;
+}
+
+fn measure(init: std.process.Init) !void {
     if (!try process.begin(init)) return;
     const scratch = try temporary(init.arena.allocator(), init.io, init.environ_map);
     const report = sample(init, scratch);

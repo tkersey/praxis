@@ -41,13 +41,14 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
     try env.put("XDG_CONFIG_HOME", root);
     const dir = try tmp.createDirPathOpen(io, "work:sample", .{});
     errdefer dir.close(io);
+    const git_tool = try tools.select(arena, io, &env, "git");
     const repo = Repo{
         .arena = arena,
         .root = root,
         .cwd = try dir.realPathFileAlloc(io, ".", arena),
         .dir = dir,
-        .env = env,
-        .git_exe = (try tools.select(arena, io, &env, "git")).exe,
+        .env = git_tool.env,
+        .git_exe = git_tool.exe,
     };
     try repo.git(&.{ "init", "--template=", "-q" });
     try repo.git(&.{ "config", "core.autocrlf", "false" });
