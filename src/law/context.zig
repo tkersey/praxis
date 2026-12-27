@@ -75,27 +75,4 @@ pub const Support = struct {
             } else return error.InvalidSupport;
         }
     }
-
-    /// Lower bounds for a successful check. The checker still debits actual
-    /// work, including the prefix needed to find each unequal answer.
-    pub fn checkCost(self: Support, cells: usize, path_len: ?usize) !struct { pairs: u128, work: u128 } {
-        const w = self.columns;
-        if (w == 0 or self.answers.len % w != 0 or cells == 0 or cells > self.answers.len or cells % w != 0)
-            return error.InvalidCertificate;
-        const n: u128 = self.answers.len / w;
-        const messages: u128 = cells / w;
-        const decoder = 1 + @as(u128, self.answers.len) + 2 * @as(u128, cells);
-        if (path_len) |len| {
-            if (len < 3 or len > n or messages == 1) return error.InvalidCertificate;
-            // Each path edge scans all columns. The endpoints conflict in
-            // one specified column and form one additional pair.
-            return .{ .pairs = len, .work = decoder + n + len + (len - 1) * w };
-        }
-        if (messages == 1) return .{ .pairs = 0, .work = decoder };
-        // Each message occurs. Unequal pairs are fewest when all but one
-        // message have a single row. Each such pair probes at least once.
-        const pairs = n * (n - 1) / 2;
-        const unequal = (messages - 1) * (2 * n - messages) / 2;
-        return .{ .pairs = pairs, .work = decoder + pairs + unequal };
-    }
 };

@@ -120,6 +120,8 @@ test "§3.4 supported joint views, payload views and filling a missing observati
     try reject(error.InvalidRow, witness.encode(0, 3));
     try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .least, &limits));
     var wrong = witness;
+    wrong.column = example.columns;
+    try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits));
     wrong.column = 0;
     try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits));
     wrong = witness;
@@ -361,5 +363,29 @@ test "§10.3 the shortest obstruction can cost less than any completed least tab
         try expect(!fail.has_induced_failure);
         limits = .{ .max_pairs = 3 };
         try verify(alloc, source, solution.table, order, solution.result, &limits);
+    }
+}
+
+test "§10.3 equal message counts can require different proof work before allocation" {
+    // Both partitions need six pair tests. Only cross-message pairs need
+    // a column probe, four for a 2+2 split and three for a 3+1 split.
+    const inputs = [_][4]?u32{ .{ 0, 0, 1, 1 }, .{ 0, 0, 0, 1 } };
+    for (&inputs, [_]u64{ 4, 3 }) |*answers, probes| {
+        const source = p.law.context.Support{ .columns = 1, .answers = answers };
+        var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
+        var limits = d.DerivationLimits{ .max_work = 60 + probes - 1 };
+        try reject(error.Exhausted, compile(fail.allocator(), source, .payload, &limits));
+        try expect(!fail.has_induced_failure);
+        limits = .{ .max_work = 60 + probes };
+        var sol = try compile(alloc, source, .payload, &limits);
+        defer sol.deinit();
+        try equal(0, limits.max_work);
+        fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        limits = .{ .max_work = 20 + probes - 1 };
+        try reject(error.Exhausted, verify(fail.allocator(), source, sol.table, .payload, sol.result, &limits));
+        try expect(!fail.has_induced_failure);
+        limits = .{ .max_work = 20 + probes };
+        try verify(alloc, source, sol.table, .payload, sol.result, &limits);
+        try equal(0, limits.max_work);
     }
 }

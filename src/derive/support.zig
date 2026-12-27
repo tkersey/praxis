@@ -125,7 +125,17 @@ fn minimumWork(n: u128, w: u128, pairs: u128, limits: *const Limits) u128 {
     return @min(least, obstruction);
 }
 
-pub fn build(alloc: Allocator, source: Source, order: Order, limits: *Limits) !Solution {
+pub const Proposal = struct {
+    labels: []align(1) u32,
+    cells: usize,
+    choice: Partition,
+
+    pub fn pathLen(self: Proposal) ?usize {
+        return if (self.choice == .path) self.choice.path.len else null;
+    }
+};
+
+pub fn propose(alloc: Allocator, source: Source, order: Order, limits: *Limits) !Proposal {
     const n = source.answers.len / source.columns;
     const pairs = @as(u64, n) * (n - 1) / 2;
     if (pairs > limits.max_pairs or n > limits.max_frontier_bytes / (2 * @sizeOf(u32)) or
@@ -138,15 +148,22 @@ pub fn build(alloc: Allocator, source: Source, order: Order, limits: *Limits) !S
     const choice = try partition(alloc, source, order, labels, limits);
     const messages = if (choice == .labels) choice.labels else n - 1;
     const cells = messages * source.columns;
-    // The independent decoder check needs one scratch byte per cell.
-    if (cells > limits.max_frontier_bytes) return error.Exhausted;
     if (choice == .path and choice.path.len > limits.max_proof_bytes / @sizeOf(u32)) return error.Exhausted;
     // Fund both outputs together before either allocation.
     try limits.charge(cells);
     if (choice == .path) try limits.charge(@as(u64, n) + choice.path.len);
     try limits.charge(source.answers.len);
-    const check = try source.checkCost(cells, if (choice == .path) choice.path.len else null);
-    if (check.work > limits.max_work) return error.Exhausted;
+    return .{ .labels = labels, .cells = cells, .choice = choice };
+}
+
+/// Takes ownership of the proposal on success. Only an obstruction replaces
+/// the temporary path in labels. A least partition is already final.
+pub fn emit(alloc: Allocator, source: Source, order: Order, proposal: Proposal, limits: *Limits) !Solution {
+    const labels = proposal.labels;
+    const n = labels.len;
+    const cells = proposal.cells;
+    const choice = proposal.choice;
+    try limits.charge(0);
     const answers = try alloc.alignedAlloc(?u32, .@"1", cells);
     errdefer alloc.free(answers);
     var result: d.context.SupportResult = .least;

@@ -23,9 +23,15 @@ pub const compiler = struct {
 
         pub fn compileSupport(alloc: Allocator, source: law.context.Support, order: law.context.Order, limits: *data.DerivationLimits) !derive.support.Solution {
             try source.validate(limits);
-            var solution = try derive.support.build(alloc, source, order, limits);
+            const proof = @import("simulation").support;
+            var solution = blk: {
+                const proposal = try derive.support.propose(alloc, source, order, limits);
+                errdefer alloc.free(proposal.labels);
+                try proof.prepare(source, proposal.labels, proposal.cells, order, proposal.pathLen(), limits);
+                break :blk try derive.support.emit(alloc, source, order, proposal, limits);
+            };
             errdefer solution.deinit();
-            try @import("simulation").support.verify(alloc, source, solution.table, order, solution.result, limits);
+            try proof.finish(alloc, source, solution.table, order, solution.result, limits);
             try limits.charge(0);
             return solution;
         }

@@ -69,31 +69,59 @@ fn checkPath(source: Support, order: d.context.Order, witness: d.context.Witness
     if (a == b) return invalid;
 }
 
-pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+/// Prove leastness on the actual labels before requesting decoder storage.
+/// Only fixed-cost scans may remain when this returns.
+pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits) !void {
     try limits.charge(1);
-    const cells = table.answers.len;
-    const cost = try source.checkCost(cells, if (result == .no_least) result.no_least.path.len else null);
-    const rows = source.answers.len / source.columns;
-    if (table.labels.len != rows or table.columns != source.columns) return invalid;
-    if (result == .no_least and (result.no_least.rows != rows or result.no_least.column >= source.columns)) return invalid;
-    const bytes = if (result == .least) cells else @max(rows, cells);
-    if (bytes > limits.max_frontier_bytes or cost.pairs > limits.max_pairs or cost.work - 1 > limits.max_work)
-        return error.Exhausted;
-    try limits.charge(cells);
-    {
-        const scratch = try alloc.alloc(u8, bytes);
-        defer alloc.free(scratch);
-        try checkDecoder(source, table, scratch[0..table.answers.len], limits);
-        switch (result) {
-            // A checked single message already merges every pair.
-            .least => if (cells > source.columns) for (table.labels, 0..) |label, x| {
-                for (table.labels[0..x], 0..) |other, y| {
-                    try limits.charge(1);
-                    if (label != other and try forced(source, order, x, y, limits)) return invalid;
-                }
-            },
-            .no_least => |witness| try checkPath(source, order, witness, scratch[0..rows], limits),
+    const w = source.columns;
+    if (w == 0 or source.answers.len % w != 0 or cells == 0 or cells > source.answers.len or cells % w != 0)
+        return invalid;
+    const rows = source.answers.len / w;
+    if (labels.len != rows) return invalid;
+    if (cells > limits.max_frontier_bytes) return error.Exhausted;
+    const decoder = @as(u128, source.answers.len) + 2 * @as(u128, cells);
+    if (path_len) |len| {
+        if (len < 3 or len > rows or cells == w) return invalid;
+        // Each edge scans all columns. The endpoint conflict adds one pair.
+        if (len > limits.max_pairs or rows > limits.max_frontier_bytes or
+            decoder + rows + len + (len - 1) * w > limits.max_work) return error.Exhausted;
+    } else if (cells > w) {
+        const pairs = @as(u128, rows) * (rows - 1) / 2;
+        if (pairs > limits.max_pairs or decoder + pairs > limits.max_work) return error.Exhausted;
+        for (labels, 0..) |label, x| {
+            if (label >= cells / w) return invalid;
+            for (labels[0..x], 0..) |other, y| {
+                try limits.charge(1);
+                if (label != other and try forced(source, order, x, y, limits)) return invalid;
+            }
         }
     }
+    // For one message, decoder validity alone proves leastness.
+    if (decoder > limits.max_work) return error.Exhausted;
+    try limits.charge(cells);
+}
+
+pub fn finish(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+    const rows = table.labels.len;
+    const cells = table.answers.len;
+    if (table.columns != source.columns or rows != source.answers.len / source.columns) return invalid;
+    if (result == .no_least) {
+        const w = result.no_least;
+        if (w.rows != rows or w.column >= source.columns or w.path.len < 3 or w.path.len > rows) return invalid;
+    }
+    const bytes = if (result == .least) cells else @max(rows, cells);
+    {
+        try limits.charge(0);
+        const scratch = try alloc.alloc(u8, bytes);
+        defer alloc.free(scratch);
+        try checkDecoder(source, table, scratch[0..cells], limits);
+        if (result == .no_least) try checkPath(source, order, result.no_least, scratch[0..rows], limits);
+    }
     try limits.charge(0);
+}
+
+pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+    const len = if (result == .no_least) result.no_least.path.len else null;
+    try prepare(source, table.labels, table.answers.len, order, len, limits);
+    try finish(alloc, source, table, order, result, limits);
 }
