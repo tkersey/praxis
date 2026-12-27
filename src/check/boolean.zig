@@ -99,3 +99,4 @@ pub fn verify(term: law.Term, promise: law.Promise, binding: [32]u8, m: d.Machin
 }
 pub const action = @import("action_proof.zig");
 pub const support = @import("support.zig");
+pub const refinement = @import("refinement.zig");

@@ -16,6 +16,17 @@ pub const compiler = struct {
     pub const context = struct {
         const std = @import("std");
         const Allocator = std.mem.Allocator;
+
+        pub const verifyRefinement = @import("simulation").refinement.verify;
+
+        pub fn compileRefinement(alloc: Allocator, source: []const data.context.Pair, limits: *data.DerivationLimits) !derive.refinement.Solution {
+            var prepared = try derive.refinement.build(alloc, source, limits);
+            errdefer prepared.solution.deinit();
+            try @import("simulation").refinement.verifyWithin(alloc, source, prepared.solution.table, limits, prepared.work);
+            try limits.charge(0);
+            return prepared.solution;
+        }
+
         pub fn verifySupport(alloc: Allocator, source: law.context.Support, table: data.context.SupportTable, order: law.context.Order, result: data.context.SupportResult, limits: *data.DerivationLimits) !void {
             try source.validateDimensions(limits);
             try @import("simulation").support.verify(alloc, source, table, order, result, limits);
