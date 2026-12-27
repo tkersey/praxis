@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "profile": "finite",
+  "zig": "0.17.1",
+  "inputs": "Complete finite support and declared observation laws are supplied by the caller. The compiler must account for every reachable supported history.",
+  "observers": "Compare the choices, responses, costs and refusals visible to the named participant at the instant of choice. The test controller alone sees the full history.",
+  "identity": "Within a binary profile compare canonical bytes. Across products match fresh names incrementally, preserving order, parentage, aliases and prior matches.",
+  "ownership": "A saved cut is inert and copyable. The in-memory owner protects live use within one process. Recovery of a durable authority remains open.",
+  "limits": "Exhaustion leaves a question unanswered. It cannot prove impossibility or justify removing an option.",
+  "effects": "Run offline with fixed replies. No live provider, external delivery, or distributed availability is assumed.",
+  "controls": [
+    {
+      "suite": "test-kernel",
+      "fixture": "test/cases/finite.zig",
+      "check": "Compare typed composition, right extension and lift on 65,536 cases, including empty fibers. Preserve shared worlds, evidence transport and partial searches."
+    },
+    {
+      "suite": "test-boundary",
+      "fixture": "test/cases/boundary.zig",
+      "check": "Require a reference decoder or a conflicting pair on every case, including incompatible attachments."
+    },
+    {
+      "suite": "test-lineage",
+      "fixture": "test/cases/lineage.zig",
+      "check": "Vary the promised observation. Compare generated transitions and legal refusals with the independently built history controls."
+    },
+    {
+      "suite": "test-context",
+      "fixture": "test/cases/context_routes.zig",
+      "check": "A public menu precedes private observations. Charge denial and replay each projected decision on all four worlds."
+    }
+  ]
+}

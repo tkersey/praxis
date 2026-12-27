@@ -291,6 +291,26 @@ With Zig 0.17.1’s single-threaded `FixedBufferAllocator.allocator()`, emission
 
 Use each stream session from one caller at a time. All stream types in the module share one nonwrapping checkpoint counter. A checkpoint resumes only the session that issued it, once. Presenting another session’s checkpoint leaves the original reply cursor and ticket intact. During a persistent push, an allocator callback cannot seal, park or push the session. A failed allocation leaves it open with the prior history intact. Deinitialize only after all calls and callbacks have returned.
 
+## Compare the finite profile
+
+[Assumptions](test/reference/assumptions.v1.json) identify each observer and the independent checks. The [comparison inventory](test/reference/comparison.v1.json) names each caller, required observation, pinned reference fixture, command, current Praxis behavior and gap. All comparisons start open. An observed reference behavior needs an independent Praxis case before the comparison can close. Record the first diverging step, including what each participant could know, which options remained, the disposition of outstanding work and the cost already paid.
+
+Run `node tools/reference.mjs` to check the inventory alone. To verify the exact commits and fixture paths, supply four clean checkouts in this order.
+
+```sh
+node tools/reference.mjs "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UPDATED"
+```
+
+Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Kosmos needs `KOSMOS_PACKAGES` set to the install prefix produced by `zig build prefetch-recovery -p "$KOSMOS_PACKAGES"`. For each Protean checkout use its documented native setup with the matching archives and SQLite. Its package inventory includes permissions. Use a fresh package directory with the normal 022 creation mask. Keep reference builds outside the Praxis build graph.
+
+### Capture a benchmark sample
+
+From a clean Git checkout run `node tools/measure.mjs`. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The JSON report includes the host, source commit and tree, toolchain, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout.
+
+After timing, the script scans the original word once per classifier. It checks the family dimensions, first answer and total accepted across the round-robin trials. Two wrong answers can cancel in that total. The independent context tests compare individual selectors.
+
+The [measurement manifest](test/reference/measurement.v1.json) separates this single diagnostic run from paired performance comparisons and the future task scale sweep. To compare two implementations, retain raw samples, failures, peak working sets and the cold and warm phases separately.
+
 ## Trust and scope
 
 `Product.identity` checks the source simulation before issuing the expected identity. `check.admit` validates a finite PRAX runtime against a trusted identity and owns its decoded copy. The header, states, edges and alignment padding share one contiguous allocation. The demo transports both through a trusted local fixture. For external input the expected identity must come from an independent trusted source. The [catalog](src/data/catalog.zig) and [wire fixtures](test/cases/wire.zig) describe the two finite projections. They are experimental and carry no general service or migration guarantees.

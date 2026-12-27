@@ -1,0 +1,590 @@
+{
+  "version": 1,
+  "disposition": "open",
+  "comparison": "Compare observations at the first differing transition. A reference command exercises one side only. Each gap needs an independent Praxis case and an agreed trace before it can close.",
+  "revisions": {
+    "horos": "b5e28c17fc54861e24f3b03f3e2242400a35ac70",
+    "kosmos": "209b3dc914b568622d1156bf56982ee3cb760a13",
+    "original": "d3366db6a7188b5ddf99f95ad1e09b3bd1e02284",
+    "updated": "efef59ac510af23364d2c71f56defb6f18707030"
+  },
+  "horos": [
+    {
+      "id": "horos-typed-effect",
+      "caller": "Application author",
+      "observation": "Declare a u32 lookup with a u32 reply and leave it external. The compiler emits an image that decodes and passes ownership checks without an evaluator.",
+      "fixture": "examples/one_effect.zig",
+      "command": "zig build emit-one-effect > /dev/null",
+      "praxis": "A Boolean program leaves two converters and a reply open.",
+      "gap": "Exercise a named request with a wider payload and reply through an independent consumer."
+    },
+    {
+      "id": "horos-substitution",
+      "caller": "Specializer",
+      "observation": "A renamed binding may shadow the original when the source does. Capturing a previously free reference fails validation even when the residual program lowers.",
+      "fixture": "src/source/specialize_tests.zig",
+      "command": "zig test --test-filter 'specialization renaming preserves lexical shadowing' --dep horos_data -Mroot=src/test_root.zig -Mhoros_data=src/data/root.zig",
+      "praxis": "Finite substitutions reindex evidence and check repeated uses.",
+      "gap": "Validate lexical binding identity through specialization, including a type-correct capture."
+    },
+    {
+      "id": "horos-scope",
+      "caller": "Nested handler author",
+      "observation": "Two installations of the same descriptor keep distinct capabilities. Discharging the inner one leaves the captured outer target available.",
+      "fixture": "src/data/evidence_forwarding_tests.zig",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'two installations of one handler descriptor'",
+      "praxis": "Boolean scoped calls distinguish selected and outer receivers, including after restore.",
+      "gap": "Exercise nested fresh installations, aliasing and discharge with the same declaration."
+    },
+    {
+      "id": "horos-delayed-peer",
+      "caller": "Higher-order library author",
+      "observation": "A typed participant returning a delayed 42 compiles with a recursively diverging peer. This fixture checks admission only.",
+      "fixture": "src/library/hyper_tests.zig",
+      "command": "zig test --test-filter 'typed hyper constant compiles with a delayed answer' --dep horos_data -Mroot=src/test_root.zig -Mhoros_data=src/data/root.zig",
+      "praxis": "A caller can supply a Boolean reply after choosing a converter.",
+      "gap": "Admit reciprocal delayed endpoints and independently observe which peer and successor computations run."
+    },
+    {
+      "id": "horos-resume-mode",
+      "caller": "Handler author",
+      "observation": "Deep resumption returns 99 and shallow resumption returns 42 for both linear and repeatable use with either a value or an injected computation. Neither emits a request.",
+      "fixture": "test/v2/source_oracle.mjs",
+      "command": "zig build check-semantics",
+      "praxis": "A finite suffix selects a receiver and can expose its identity.",
+      "gap": "Exercise all eight paths, including where injected code runs and which return clause executes."
+    },
+    {
+      "id": "horos-resume-demand",
+      "caller": "Effect provider",
+      "observation": "One producer reply of 10 yields a branch request for 15. Repeating the suffix adds a second yield and request for 17, returns 32 and never calls the producer again.",
+      "fixture": "test/v2/source_oracle.mjs",
+      "command": "zig build check-semantics",
+      "praxis": "Absent for repeatable effectful continuations.",
+      "gap": "Record each demand and yield, then vary the reply and check the prefix still runs once."
+    },
+    {
+      "id": "horos-package",
+      "caller": "Suspension owner",
+      "observation": "A packaged resumption survives transfer through a named product. Reusing either the package or its consumed product fails ownership checks.",
+      "fixture": "src/authoring_tests.zig",
+      "command": "zig test --test-filter 'typed suspension packaging preserves resumption custody' --dep horos_data -Mroot=src/test_root.zig -Mhoros_data=src/data/root.zig",
+      "praxis": "Saved finite cuts support independent trials.",
+      "gap": "Track exclusive ownership through transfer, resume and disposal, including duplicate consumption."
+    },
+    {
+      "id": "horos-cleanup",
+      "caller": "Protected resource owner",
+      "observation": "A primary failure of 9 survives cleanup failures 7 and 8 in order. When two cancellations arrive during cleanup, the first reason survives, including across yields.",
+      "fixture": "test/v2/source_oracle.mjs",
+      "command": "zig build check-semantics",
+      "praxis": "Absent for protected cleanup.",
+      "gap": "Compare primary failure, both cleanup requests, cancellation reason and completion order after suspension."
+    },
+    {
+      "id": "horos-search-order",
+      "caller": "Scheduler and search author",
+      "observation": "FIFO yields once and logs 1, 2, 3, 4. Depth-first and breadth-first queens search both try 60 placements but use solutions at attempts 26 and 38 versus 51 and 54.",
+      "fixture": "test/v2/source_oracle.mjs",
+      "command": "zig build check-semantics",
+      "praxis": "Absent for authored work queues and search continuations.",
+      "gap": "Check scheduling, solution order and each acquire, use and release with independent worklists."
+    },
+    {
+      "id": "horos-link",
+      "caller": "Component integrator",
+      "observation": "An open client cannot issue a closed image. Reordering providers and bindings preserves linked identity. Two instances of one provider retain separate same-named effects.",
+      "fixture": "src/source/component_tests.zig",
+      "command": "zig test --test-filter 'BMO1 links effectful bodies' --test-filter 'same-named private declarations' --dep horos_data -Mroot=src/test_root.zig -Mhoros_data=src/data/root.zig",
+      "praxis": "Two Boolean converter slots specialize in either order.",
+      "gap": "Link independently emitted components after source teardown and distinguish explicit sharing from fresh instances."
+    },
+    {
+      "id": "horos-borrow",
+      "caller": "Component consumer",
+      "observation": "Local admission accepts assumed borrow contracts. Linking accepts the honest return dependency and rejects an omitted dependency, including substituted handler and constructor functions.",
+      "fixture": "src/data/component_tests.zig",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'public linker proves imported borrow promises' --test-filter 'imported handler and constructor functions cannot substitute'",
+      "praxis": "Absent for imported borrow contracts.",
+      "gap": "Recheck return provenance, cell writes and lifetime bounds against the selected implementations."
+    },
+    {
+      "id": "horos-relevance",
+      "caller": "Handler admission checker",
+      "observation": "A known deep installation selects one target. A shallow successor cycle retains the original and successor targets while excluding the unrelated deep handler.",
+      "fixture": "src/data/evidence_forwarding_tests.zig",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'successor bindings retain original views'",
+      "praxis": "Boolean receiver visibility changes the finite partition.",
+      "gap": "Derive capture requirements from actual capability origins, including unknown aliases and transitive successors."
+    },
+    {
+      "id": "horos-lowering",
+      "caller": "Compiler consumer",
+      "observation": "Lowering preserves separate schemas for a shallow resumption and its successor answer. Routing the returned value into the incompatible argument slot fails type checking.",
+      "fixture": "src/source/activation_tests.zig",
+      "command": "zig test --test-filter 'stable lowering distinguishes the successor handler answer' --dep horos_data -Mroot=src/test_root.zig -Mhoros_data=src/data/root.zig",
+      "praxis": "Finite lowering produces checked transition tables for Boolean programs.",
+      "gap": "Carry the two answer schemas into executable control and reject a mistyped successor edge."
+    },
+    {
+      "id": "horos-composition",
+      "caller": "Recursive program optimizer",
+      "observation": "XOR and Boolean return contexts admit summary loops. Changing the identity or reversing Boolean composition fails the independent transformation check even for an admissible candidate.",
+      "fixture": "src/data/context_compression_tests.zig",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'XOR and Boolean return contexts' --test-filter 'independently admitted wrong identity'",
+      "praxis": "Ordered chunk joins distinguish actions on every incoming finite state.",
+      "gap": "Check recursive return order against direct execution and retain a reversed-composition counterexample."
+    },
+    {
+      "id": "horos-restore",
+      "caller": "Checkpoint loader",
+      "observation": "A disposing state admits a separately saved cleanup exit. Placing that exit on the active unwind chain as well rejects the state.",
+      "fixture": "src/data/state_admission_tests.zig",
+      "command": "zig test src/data/contract_tests.zig --test-filter 'disposal retains the captured exit'",
+      "praxis": "Finite cuts check program identity and state membership on restore.",
+      "gap": "Validate ownership and exclusive cleanup paths in a restored activation graph."
+    },
+    {
+      "id": "horos-portable",
+      "caller": "Portable artifact consumer",
+      "observation": "Wasm32 re-encodes native program images with matching bytes and identity, round-trips state and invocation fixtures, and rejects malformed framing.",
+      "fixture": "test/v2/program_wasm.mjs",
+      "command": "zig build check-program-image-wasm check-state-image-wasm check-invocation-wasm",
+      "praxis": "PRAX plans and cuts have independent byte fixtures and a native and WASI recovery consumer.",
+      "gap": "Check each successor artifact against its own canonical vectors and compare request, reply and restored observations across targets."
+    }
+  ],
+  "kosmos": [
+    {
+      "id": "kosmos-distribution",
+      "caller": "Package consumer",
+      "observation": "The extracted package runs the supplied kernel in a worker and the CLI returns the native fixture’s invocation bytes.",
+      "fixture": "test/current/package.mjs",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-package",
+      "praxis": "The detached consumer reads a finite plan and cut.",
+      "gap": "Exercise packaged native and import-free wasm32 hosts with one portable guest."
+    },
+    {
+      "id": "kosmos-adaptive-demand",
+      "caller": "Higher-order task caller",
+      "observation": "Acquisition is silent. Replies of 5 give calls 20 10 21 205 10 21 205 230 and result 50. Changing reply three to 3 gives 20 10 21 203 213 and 33.",
+      "fixture": "test/current/hyper_agreement.mjs",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-source -Dsource-group=third",
+      "praxis": "A finite stream preserves two ordered calls and a late consumer choice.",
+      "gap": "Trace reply-dependent skipped and repeated calls across resident, restored native and WASM execution."
+    },
+    {
+      "id": "kosmos-control",
+      "caller": "Handler author",
+      "observation": "Local dispatch enters the clause atomically. Yield installs its successor before suspension. Cancellation can proceed from either restored position.",
+      "fixture": "src/semantic/stable_source_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-sessions -Dsession-group=behavior",
+      "praxis": "One scoped operation can suspend.",
+      "gap": "Observe every instruction boundary, including cancellation immediately after dispatch or yield."
+    },
+    {
+      "id": "kosmos-resumption",
+      "caller": "Resumption holder",
+      "observation": "An owned continuation can resume after its clause returns. Shallow value and computation resumption omit the original return clause.",
+      "fixture": "src/semantic/stable_source_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-sessions -Dsession-group=behavior",
+      "praxis": "A saved stream permits one terminal selection.",
+      "gap": "Exercise one-shot disposal, independent multi-shot branches and retained operands after restoration."
+    },
+    {
+      "id": "kosmos-capture-cleanup",
+      "caller": "Cancellation caller",
+      "observation": "A captured running cleanup parks its exit once. Restoring a duplicate live exit fails. Cancelling the two-yield case at the first yield suppresses the second.",
+      "fixture": "src/direct/cleanup_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-direct -Ddirect-group=fixed",
+      "praxis": "Absent.",
+      "gap": "Compare exit order, owned result transfer and final cleanup counts across each restore point."
+    },
+    {
+      "id": "kosmos-scoped-injection",
+      "caller": "Scoped body author",
+      "observation": "Choosing whether to inject selects the definition or use site. The two runs yield 109 and 209 across instruction-by-instruction restoration.",
+      "fixture": "src/semantic/stable_source_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-sessions -Dsession-group=behavior",
+      "praxis": "A Boolean scope distinguishes saved, replacement and outer receivers across 256 cases.",
+      "gap": "Exercise captured capability aliases, injection and shallow injection with real suspended bodies."
+    },
+    {
+      "id": "kosmos-scoped-services",
+      "caller": "Service client",
+      "observation": "A turn waits for its labeled reply. Equal-typed instances each start at zero and release once. Empty, two-request, swapped, cancelled and overflow runs retain counters across yields.",
+      "fixture": "src/semantic/stable_source_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-sessions -Dsession-group=behavior",
+      "praxis": "A Boolean call exposes its recipient.",
+      "gap": "Compare both instances, reply labels, exclusive turns, final counters and release counts with and without restoration."
+    },
+    {
+      "id": "kosmos-reply-rebinding",
+      "caller": "Cleanup responder",
+      "observation": "Cancellation changes the pending request identity while preserving effect and payload. The stale result is refused and cleanup proceeds under the new binding.",
+      "fixture": "src/semantic/stable_source_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-sessions -Dsession-group=behavior",
+      "praxis": "The local owner rejects stale proposals and consumes a current reply once.",
+      "gap": "Keep the external occurrence distinct from the submission binding and count provider calls across cancellation."
+    },
+    {
+      "id": "kosmos-reply-output-retry",
+      "caller": "Resident publisher",
+      "observation": "Output failure preserves the handle, checkpoint and pending reply. Failed transfer retains custody. Successful transfer permits retry of the same acquired result after restore.",
+      "fixture": "src/semantic/stable_source_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-sessions -Dsession-group=behavior",
+      "praxis": "A failed local handoff preserves the owner. Short writes preserve prior bytes.",
+      "gap": "Force output failure after obtaining a reply and verify one external call through successful publication."
+    },
+    {
+      "id": "kosmos-budgets",
+      "caller": "Kernel embedder",
+      "observation": "Capacity failure identifies the limiting arena, reports exact output demand or a lower bound and permits retry with unchanged input.",
+      "fixture": "test/current/capacity.mjs",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-capacity",
+      "praxis": "Finite plan construction checks workspace and shared work limits.",
+      "gap": "Separate input, working and output budgets from physical memory failure and compare remaining service."
+    },
+    {
+      "id": "kosmos-host-pump",
+      "caller": "Native host",
+      "observation": "The host resumes private work in slices, refuses overlapping control and checks the actual pending reply. Observation and projection preserve guest revision.",
+      "fixture": "src/semantic_driver_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-semantic-driver",
+      "praxis": "The local owner checks the current revision before activation.",
+      "gap": "Restore initialization, advance, observation, projection and finish in flight and verify rollback of reply admission."
+    },
+    {
+      "id": "kosmos-lockstep",
+      "caller": "Execution host",
+      "observation": "Core and direct execution compare refusals, guest work, checkpoints, outcomes and pending requests at each cut. Divergence survives rollback.",
+      "fixture": "src/direct/tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-direct -Ddirect-group=fixed",
+      "praxis": "The finite dispatcher compares 10,752 edges with independent histories.",
+      "gap": "Compare physical realizations through restored cuts and separate resource exhaustion from semantic divergence."
+    },
+    {
+      "id": "kosmos-unprojectable-control",
+      "caller": "Direct resident owner",
+      "observation": "At an in-flight disposal cut without a checkpoint, a core-only operation may refuse and leave direct execution usable. Lockstep can retain the core reference.",
+      "fixture": "src/direct/generated_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-direct -Ddirect-group=generated",
+      "praxis": "Absent.",
+      "gap": "Replay the pinned unprojectable cut. Check refusal without mutation and rollback when a checkpoint is mandatory."
+    },
+    {
+      "id": "kosmos-rehydration",
+      "caller": "Runtime approver",
+      "observation": "An approved descendant recovers the unchanged guest cut. Incompatible restoration must leave custody available. Exact private progress depends on the artifact.",
+      "fixture": "src/semantic_root_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-semantic-driver",
+      "praxis": "A foreign finite plan cannot accept another plan’s cut.",
+      "gap": "Distinguish compatible guest reconstruction from exact interpreter progress under approval and custody checks."
+    },
+    {
+      "id": "kosmos-realization-switch",
+      "caller": "Publication owner",
+      "observation": "Rejection retains the old binding. Uncertainty blocks drive and transfer until resolution. Commitment advances the outer revision, preserves guest revision and retires old receipts.",
+      "fixture": "src/semantic_driver_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-semantic-driver",
+      "praxis": "A stream can switch consumers once. Local handoff retires stale handles.",
+      "gap": "Switch the interpreter with a pending reply and resolve uncertain publication using the same proposal."
+    },
+    {
+      "id": "kosmos-instance-transfer",
+      "caller": "Receiving runtime",
+      "observation": "Foreign handles are refused. Successful checkpoint transfer retires the sender and restores in another instance. Close requires a terminal session, while discard can end a live one.",
+      "fixture": "test/current/kernel.mjs",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-kernel",
+      "praxis": "A process-local owner transfers a session by generation.",
+      "gap": "Compare independent runtime instances and verify exclusive distributed custody separately at the enclosing host."
+    },
+    {
+      "id": "kosmos-runtime-peer",
+      "caller": "Runtime host and replay peer",
+      "observation": "An attached owner can select compiled execution. A fence moves later turns to base. A separate kernel replays a retried capture and the native peer checks its verdict.",
+      "fixture": "test/current/runtime_host.mjs",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-kernel",
+      "praxis": "Absent.",
+      "gap": "Exercise cross-runtime evidence transport with repeat delivery and independent ownership decisions."
+    },
+    {
+      "id": "kosmos-hypothetical-analysis",
+      "caller": "Analyst",
+      "observation": "An assumed reply must match the pending schema. Missing assumptions and yields can suspend analysis without consuming a live request.",
+      "fixture": "src/semantic/analysis_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-semantics",
+      "praxis": "A finite chooser can select a route with a guaranteed denial continuation.",
+      "gap": "Run alternative replies against one checkpoint and verify live authority, pending request and receipt stay unchanged."
+    },
+    {
+      "id": "kosmos-diagnostic-replay",
+      "caller": "Diagnostic consumer",
+      "observation": "Replay checks effect and full payload at each position before admitting a response. The two-request example returns 47 and reuses acquired results after failed publication.",
+      "fixture": "examples/diagnostic_replay.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" diagnostic-replay -Doptimize=safe",
+      "praxis": "A literal oracle checks finite histories.",
+      "gap": "Test mismatched and redacted transcripts, positional duplicates, actual acquisition counts and live owner isolation."
+    },
+    {
+      "id": "kosmos-source-proposal",
+      "caller": "Interpreter author",
+      "observation": "A source rule change reaches generic and regenerated specialized execution. Generated proposals depend on actual source users and reject omitted ones.",
+      "fixture": "src/semantic_specialization_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-ordinary-specialization",
+      "praxis": "Finite stream specialization and fallback share one work budget.",
+      "gap": "Generate and check proposals from changed interpreter source and compare all resulting control paths."
+    },
+    {
+      "id": "kosmos-attempt-adoption",
+      "caller": "Evidence receiver",
+      "observation": "One issuer and sequence cover a two-phase turn. An open record yields incomplete evidence and cannot fence execution. Adoption lets that attempt finish.",
+      "fixture": "src/compiled/certification_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-compiled",
+      "praxis": "Absent.",
+      "gap": "Test adoption across hosts, including loss and repeated delivery. The fixture adopts locally."
+    },
+    {
+      "id": "kosmos-base-certification",
+      "caller": "Runtime verifier",
+      "observation": "Mismatch evidence identifies a field and step. A foreign issuer cannot apply the fence. A valid fence moves later execution to base while preserving a committed request.",
+      "fixture": "src/compiled/certification_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-compiled",
+      "praxis": "Finite proposal races check which receipts survive a revision.",
+      "gap": "Replay the same physical attempt from its captured start and distinguish exhaustion, incomplete evidence and issuer settlement."
+    },
+    {
+      "id": "kosmos-step-observation",
+      "caller": "Replay inspector",
+      "observation": "Each measured outcome belongs to its capture and step. Slicing and durable cursors retain work and verdict. Foreign or stale handles are refused.",
+      "fixture": "src/compiled/replay_outcome_tests.zig",
+      "command": "zig build --system \"$KOSMOS_PACKAGES\" check-compiled",
+      "praxis": "Visible call counts distinguish otherwise equal stream replies.",
+      "gap": "Compare step outcomes, refusal names, remaining work and cursor restoration under each replay budget."
+    },
+    {
+      "id": "kosmos-descendant-holds",
+      "caller": "Runtime settlement owner",
+      "observation": "A held descendant stays pending until authorized release. An ancestor mismatch can discard dependent work. Repeated settlement must preserve the prior disposition.",
+      "fixture": "test/current/ancestry_model.mjs",
+      "command": "node test/current/ancestry_model.mjs",
+      "praxis": "A single local owner faces 512 proposal races.",
+      "gap": "Compare ancestry and retries in a real distributed owner. The reference model uses a substitute kernel."
+    }
+  ],
+  "protean": {
+    "shared": [
+      {
+        "id": "protean-public-authoring",
+        "caller": "Downstream application author",
+        "observation": "The packaged authoring module exposes Context, system, compile, participant, responders and adaptive_controls. It excludes react, conversation, decision, observation, scopes, sets, approval, deliberation, clarification, value_equality and authoring_imports.",
+        "fixture": "test/consumers/adaptive/package_surface.zig",
+        "command": "zig build qualify -- --group downstream",
+        "praxis": "zig build check runs an in-tree consumer that binds Boolean components in both orders. It saves and restores a checkpoint after binding the first slot, tests the reverse order in memory, and compiles late classifiers through public imports.",
+        "gap": "Build an independent downstream application from the installed package with author-chosen control flow, participants, responders and adaptive controls."
+      },
+      {
+        "id": "protean-offline-investigation",
+        "caller": "Application author",
+        "observation": "The embedded guest uses 14 recorded model calls and five work calls to inspect source, change controls, ask a question and return a report with one source citation.",
+        "fixture": "examples/adaptive/definition.zig",
+        "command": "zig build protean -Doptimize=safe && ./zig-out/bin/protean demo --offline --state-dir \"$(cd \"$(mktemp -d)\" && pwd -P)\"",
+        "praxis": "The detached demo activates a Boolean choice and takes a late reply.",
+        "gap": "Run an authored investigation and vary the evidence to test who chooses the next action."
+      },
+      {
+        "id": "protean-profile-choice",
+        "caller": "Guest selecting an inference profile",
+        "observation": "Stale revisions, unknown profiles and unsupported effort leave state intact. Supported effort updates can keep the epoch and model changes retain skills.",
+        "fixture": "test/protean/adaptive_controls.zig",
+        "command": "zig build check-native-owner-adaptive -Doptimize=safe",
+        "praxis": "A local Boolean session checks revision preconditions.",
+        "gap": "Check profile support, unchanged proposals and preparation failure before publishing a change."
+      },
+      {
+        "id": "protean-skill-history",
+        "caller": "Guest managing a transient skill",
+        "observation": "An inactive skill can retain tool definitions. Unloading removes exclusive definitions and drops opaque output exposed to them while preserving unrelated output.",
+        "fixture": "test/protean/adaptive_responses.zig",
+        "command": "zig build check-adaptive-context -Doptimize=safe",
+        "praxis": "Boolean amendments add and remove permissions.",
+        "gap": "Exercise activation, shared definitions, eviction and selective history removal across requests."
+      },
+      {
+        "id": "protean-tool-offer",
+        "caller": "Caller of a scoped model operation",
+        "observation": "Each call binds its own offer. Ordered batches, a permitted empty batch and ordinal 63 work. A forged name or later offer change cannot authorize a call.",
+        "fixture": "test/protean/model_custody.zig",
+        "command": "zig build check-native-owner-tasks -Doptimize=safe",
+        "praxis": "A Boolean port enumerates permitted converters and checks activation.",
+        "gap": "Bind tool definitions and selection limits to the transmitted request and check each reply."
+      },
+      {
+        "id": "protean-participants",
+        "caller": "Author of a reusable participant",
+        "observation": "Single and repeated demand return 33 and 59 across restoration. Admission rejects an exclusive resource hidden in reusable work.",
+        "fixture": "test/protean/recursive_participant.zig",
+        "command": "zig build check-native-owner-tasks -Doptimize=safe",
+        "praxis": "A stream generator preserves two ordered calls.",
+        "gap": "Exercise repeated typed demands, completion rights and exclusive captures through restoration."
+      },
+      {
+        "id": "protean-embedded-notification",
+        "caller": "Embedding application",
+        "observation": "A captured notification for key 19 returns receipt 42 after reopening without a second send.",
+        "fixture": "test/protean/native_notification.zig",
+        "command": "zig build check-native-embedding -Doptimize=safe",
+        "praxis": "Local sessions replay matching activation and reply requests.",
+        "gap": "Persist the typed destination, capture and receipt across owner restart."
+      },
+      {
+        "id": "protean-construction",
+        "caller": "Guest constructing a program",
+        "observation": "Structured GCD source runs on multiple inputs. Checked consumer composition publishes a new program and rejects false evidence.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "The compiler derives a finite runtime from a Boolean term.",
+        "gap": "Retain source, check actual captures and run a newly composed consumer under separate authority."
+      },
+      {
+        "id": "protean-alternatives",
+        "caller": "Caller of a suspended computation",
+        "observation": "One shared prefix precedes inputs 10 and 20 with results 111 and 121. Mutable aliases stay local to each branch and exclusive captures are rejected.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "A scoped call supports one use per history.",
+        "gap": "Resume actual branches and verify sharing within branches and isolation across them."
+      },
+      {
+        "id": "protean-retained-work",
+        "caller": "Controller scheduling child work",
+        "observation": "A retained child has its own state and admission receipt. Waiting can end on a message or selected work, and a typed child answer stays distinct from a root message.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=retention -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Run several children, replay admissions and vary which work or message wakes the controller."
+      },
+      {
+        "id": "protean-projection-recovery",
+        "caller": "Guest selecting a projected view",
+        "observation": "A late amendment can invalidate preparation after selection. The rejection survives archive recovery without charging an inference dispatch.",
+        "fixture": "test/protean/projection_late_recovery.zig",
+        "command": "zig build check-native-owner-adaptive -Doptimize=safe",
+        "praxis": "Finite support tables decode a message with an authorized column.",
+        "gap": "Recheck current dependencies and recover the rejected projection with attempt accounting intact."
+      },
+      {
+        "id": "protean-controller-change",
+        "caller": "Operator changing a running controller",
+        "observation": "A converter uses current owner facts. Inert boot precedes adoption, a failed conversion leaves the predecessor available, and repeating the operation replays its admission.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "A scoped call can retain or replace a predefined binding.",
+        "gap": "Exercise conversion and epoch checks with a suspended predecessor and outstanding cleanup."
+      },
+      {
+        "id": "protean-placement",
+        "caller": "Operator moving a task between peers",
+        "observation": "Acceptance preserves the checkpoint, fences the source and replays after destination restart. Withdrawal cannot reverse acceptance and a refused return leaves the destination in control.",
+        "fixture": "test/protean/native_placement.mjs",
+        "command": "zig build check-native-placement -Doptimize=safe",
+        "praxis": "A local handoff invalidates the previous handle.",
+        "gap": "Reconcile signed peer decisions, lost acknowledgements and source fences across processes."
+      },
+      {
+        "id": "protean-runtime-exposure",
+        "caller": "Owner admitting a transferred computation",
+        "observation": "Suspect marks, execution fences and holds survive transfer. A destination with a covering fence treats the received exposure as suspect.",
+        "fixture": "test/protean/native_certification_transfer.zig",
+        "command": "zig build check-native-owner-realization -Doptimize=safe",
+        "praxis": "Finite admission checks a runtime against an expected identity.",
+        "gap": "Track unchecked execution and enforce holds when a runtime or owner changes."
+      },
+      {
+        "id": "protean-dispatch-custody",
+        "caller": "Owner reopening after a storage fence",
+        "observation": "A recorded attempt fenced before adapter handoff can reopen as definitely unsent. An attempt handed off before the fence reopens with unknown delivery.",
+        "fixture": "test/protean/native_tasks.zig",
+        "command": "zig build check-native-owner-tasks -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Exercise the adapter boundary, durable evidence and reconciliation before permitting another attempt."
+      },
+      {
+        "id": "protean-crash-recovery",
+        "caller": "Operator restarting a killed service",
+        "observation": "An independent process reopens after kills during dispatch, capture, lookup and controller activation without repeating the original invocation or starting an automatic lookup.",
+        "fixture": "test/protean/native_recovery_crash.mjs",
+        "command": "zig build check-native-recovery-crash -Doptimize=safe",
+        "praxis": "A separate consumer restores an inert cut under native execution and WASI.",
+        "gap": "Kill and reopen a durable owner at each attempt and publication boundary."
+      }
+    ],
+    "original": [
+      {
+        "id": "protean-original-unsent-adoption",
+        "caller": "Operator adopting with a pending request",
+        "observation": "A predecessor can enter residual cleanup with its original unsent occurrence. Explicit park holds the residual until a later cancellation resumes cleanup.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "A local session can transfer its current checkpoint.",
+        "gap": "Exercise this older admission history with a pending model request and preserve its original offer."
+      },
+      {
+        "id": "protean-original-refused-cleanup",
+        "caller": "Owner cancelling after a capture",
+        "observation": "A refused cleanup capture stays parked across repeated cancellation. Replaying the original cancellation receipt does not reissue the attempt.",
+        "fixture": "test/protean/native_tasks.zig",
+        "command": "zig build check-native-owner-tasks -Doptimize=safe",
+        "praxis": "A local session replays matching requests.",
+        "gap": "Verify the retained refusal and attempt count across cancellation and reopen."
+      }
+    ],
+    "updated": [
+      {
+        "id": "protean-protected-handoff",
+        "caller": "Operator replacing a controller during cleanup",
+        "observation": "A committed handoff receives its bound answer once. A second deliberate request during preview returns ControllerCleanupPending and leaves the predecessor responsible.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Check both outcomes across sliced execution, preview refusal and restart."
+      },
+      {
+        "id": "protean-cleanup-authorization",
+        "caller": "Native service owner",
+        "observation": "A residual model request requires an explicit grant for one attempt. After confirmed non-transmission the same occurrence needs a fresh grant and attempt. Receipt replay cannot renew it.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "The two-site protocol prices a read and a delegated send.",
+        "gap": "Bind grants to a live residual and check stale revisions, retries and unknown delivery."
+      },
+      {
+        "id": "protean-natural-cleanup",
+        "caller": "Caller cancelling child work",
+        "observation": "Cancellation can preempt an ordinary port while preserving a natural cleanup port. Repeated cancellation retains the ready request and can rearm the same unsent cleanup occurrence.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=history -Doptimize=safe",
+        "praxis": "Absent.",
+        "gap": "Check pending cleanup during cancellation, observation and reactivation."
+      },
+      {
+        "id": "protean-cleanup-reopen",
+        "caller": "Owner answering a cleanup question",
+        "observation": "A natural cleanup question retains its identity through cancellation and restart. Answering finishes cleanup, and a repeated answer replays the receipt.",
+        "fixture": "test/protean/native_tasks.zig",
+        "command": "zig build check-native-owner-tasks -Doptimize=safe",
+        "praxis": "The detached consumer checks replay of a late Boolean reply.",
+        "gap": "Preserve question identity and cleanup custody across process loss."
+      },
+      {
+        "id": "protean-repeat-request",
+        "caller": "Guest issuing the same request twice",
+        "observation": "Identical checkpoint and request bytes can yield a new occurrence. Execution advances once and consumes only the prior reply.",
+        "fixture": "test/protean/native_tasks.zig",
+        "command": "zig build check-native-owner-tasks -Doptimize=safe",
+        "praxis": "A Boolean history has one activation and one reply.",
+        "gap": "Distinguish a new guest demand from a retry of the previous occurrence."
+      }
+    ]
+  }
+}
