@@ -70,7 +70,15 @@ pub fn build(b: *Build) void {
     for ([_]*Build.Step{ kernel, boundary, lineage }) |s| s.dependOn(reference);
     const context = b.step("test-context", "Check finite witnesses for retained context");
     context.dependOn(reference);
-    runTests(b, context, b.createModule(.{ .root_source_file = b.path("apps/fixture.zig"), .target = target, .optimize = optimize }));
+    const fixture_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("apps/fixture.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const publication = b.addRunArtifact(fixture_test);
+    // std.testing.tmpDir creates its scratch directory relative to the process.
+    publication.setCwd(.cache_root);
+    context.dependOn(&publication.step);
     all.dependOn(context);
     const strategy = b.step("test-strategy", "Check decentralized strategies and probes");
     const stream = b.step("test-stream", "Check delayed interpretation and change of handler");
