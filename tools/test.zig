@@ -84,9 +84,11 @@ test "private measurement releases its build, workers and scratch on every failu
     defer repo.dir.close(io);
     try repo.dir.createDirPath(io, "tools");
     try repo.dir.createDirPath(io, "test/reference");
+    const source = try Repo.source();
+    defer source.close(io);
     for (@import("measure.zig").inputs) |file| {
         // The fixture edits its private copy even when the source is read-only.
-        try Dir.cwd().copyFile(file, repo.dir, file, io, .{ .permissions = .fromMode(0o600) });
+        try source.copyFile(file, repo.dir, file, io, .{ .permissions = .fromMode(0o600) });
     }
     try repo.git(&.{ "add", "." });
     try repo.commit();

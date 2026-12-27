@@ -6,7 +6,7 @@ const workload = @import("workload.zig");
 const mem = std.mem;
 const Text = []const u8;
 const Value = std.json.Value;
-const cwd = std.Io.Dir.cwd;
+const Dir = std.Io.Dir;
 const names = [_]Text{ "horos", "kosmos", "original", "updated" };
 const Source = struct { pin: Text, fixtures: []const Text };
 const Inventory = struct { sources: [names.len]Source, count: usize };
@@ -31,16 +31,16 @@ fn text(object: Value, key: Text) !Text {
     return error.EmptyText;
 }
 
-fn manifest(arena: mem.Allocator, io: std.Io, comptime name: Text) !Value {
+fn manifest(arena: mem.Allocator, io: std.Io, root: Dir, comptime name: Text) !Value {
     errdefer std.log.info("Reading {s} manifest", .{name});
-    const bytes = try cwd().readFileAlloc(io, "test/reference/" ++ name ++ ".v1.json", arena, .unlimited);
+    const bytes = try root.readFileAlloc(io, "test/reference/" ++ name ++ ".v1.json", arena, .unlimited);
     const value = try std.json.parseFromSliceLeaky(Value, arena, bytes, .{});
     if ((try field(value, "version", .integer)).integer != 1) return error.WrongVersion;
     return value;
 }
 
 const lower = "abcdefghijklmnopqrstuvwxyz0123456789_";
-fn assumptions(io: std.Io, data: Value, zig: Text, profile: Text) !void {
+fn assumptions(io: std.Io, root: Dir, data: Value, zig: Text, profile: Text) !void {
     if (!mem.eql(u8, try text(data, "zig"), zig)) return error.WrongZig;
     if (!mem.eql(u8, try text(data, "profile"), profile)) return error.WrongProfile;
     for ([_]Text{ "inputs", "observers", "identity", "ownership", "limits", "effects" }) |key|
@@ -55,7 +55,7 @@ fn assumptions(io: std.Io, data: Value, zig: Text, profile: Text) !void {
         if (!mem.startsWith(u8, path, prefix) or !mem.endsWith(u8, path, suffix) or
             path.len <= prefix.len + suffix.len or mem.findNone(u8, path[prefix.len .. path.len - suffix.len], lower) != null)
             return error.InvalidControl;
-        if ((try cwd().statFile(io, path, .{})).kind != .file) return error.InvalidControl;
+        if ((try root.statFile(io, path, .{})).kind != .file) return error.InvalidControl;
     }
 }
 
@@ -99,18 +99,18 @@ fn inventory(arena: mem.Allocator, data: Value) !Inventory {
     return .{ .sources = sources, .count = ids.count() };
 }
 
-fn load(arena: mem.Allocator, io: std.Io) !Inventory {
-    const zig = try cwd().readFileAlloc(io, ".zigversion", arena, .unlimited);
-    const sample = try workload.load(arena, io, .cwd());
-    try assumptions(io, try manifest(arena, io, "assumptions"), mem.trim(u8, zig, &std.ascii.whitespace), try text(sample, "profile"));
-    return inventory(arena, try manifest(arena, io, "comparison"));
+fn load(arena: mem.Allocator, io: std.Io, root: Dir) !Inventory {
+    const zig = try root.readFileAlloc(io, ".zigversion", arena, .unlimited);
+    const sample = try workload.load(arena, io, root);
+    try assumptions(io, root, try manifest(arena, io, root, "assumptions"), mem.trim(u8, zig, &std.ascii.whitespace), try text(sample, "profile"));
+    return inventory(arena, try manifest(arena, io, root, "comparison"));
 }
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const dirs = (try init.minimal.args.toSlice(arena))[1..];
     if (dirs.len != 0 and dirs.len != names.len) return error.ExpectedHorosKosmosOriginalUpdated;
-    const checks = try load(arena, init.io);
+    const checks = try load(arena, init.io, .cwd());
     var buffer: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     if (dirs.len != 0) {
@@ -131,8 +131,10 @@ test "inventory counts a shared observation once and checks its fixture twice" {
     var storage = std.heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    const checks = try load(arena, t.io);
-    const data = try manifest(arena, t.io, "comparison");
+    const root = try @import("fixture.zig").source();
+    defer root.close(t.io);
+    const checks = try load(arena, t.io, root);
+    const data = try manifest(arena, t.io, root, "comparison");
     const shared = data.object.get("protean").?.object.get("shared").?.array.items;
     var total: usize = 0;
     for (checks.sources) |source| total += source.fixtures.len;
@@ -171,20 +173,22 @@ test "each control and assumption requires a nonempty description" {
     var storage = std.heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    var data = try manifest(arena, t.io, "assumptions");
+    const root = try @import("fixture.zig").source();
+    defer root.close(t.io);
+    var data = try manifest(arena, t.io, root, "assumptions");
     const zig = @import("builtin").zig_version_string;
-    try assumptions(t.io, data, zig, "finite");
+    try assumptions(t.io, root, data, zig, "finite");
     const control = &data.object.getPtr("controls").?.object.values()[0];
     const saved = control.*;
     control.* = .{ .object = .empty };
-    try t.expectError(error.WrongType, assumptions(t.io, data, zig, "finite"));
+    try t.expectError(error.WrongType, assumptions(t.io, root, data, zig, "finite"));
     control.* = saved;
     for ([_]Text{ "inputs", "observers", "identity", "ownership", "limits", "effects" }) |key| {
         const old = data.object.fetchSwapRemove(key).?.value;
-        try t.expectError(error.MissingField, assumptions(t.io, data, zig, "finite"));
+        try t.expectError(error.MissingField, assumptions(t.io, root, data, zig, "finite"));
         try data.object.put(arena, key, .{ .string = " \t\u{2000}" });
-        try t.expectError(error.EmptyText, assumptions(t.io, data, zig, "finite"));
+        try t.expectError(error.EmptyText, assumptions(t.io, root, data, zig, "finite"));
         try data.object.put(arena, key, old);
     }
-    try assumptions(t.io, data, zig, "finite");
+    try assumptions(t.io, root, data, zig, "finite");
 }

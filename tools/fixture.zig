@@ -4,6 +4,7 @@ const std = @import("std");
 const io = std.testing.io;
 const Text = []const u8;
 const Repo = @This();
+const tools = @import("environment.zig");
 pub const paths = @import("test_paths");
 
 arena: std.mem.Allocator,
@@ -11,6 +12,11 @@ root: Text,
 cwd: Text,
 dir: std.Io.Dir,
 env: std.process.Environ.Map,
+git_exe: Text,
+
+pub fn source() !std.Io.Dir {
+    return std.Io.Dir.cwd().openDir(io, paths.source, .{});
+}
 
 // std.testing.tmpDir always writes to .zig-cache in the current directory.
 // Keep source reads relative to the checkout and create only under --cache-dir.
@@ -29,8 +35,9 @@ pub fn tmpDir() !std.testing.TmpDir {
 
 pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
     const root = try tmp.realPathFileAlloc(io, ".", arena);
-    var env = std.process.Environ.Map.init(arena);
-    try env.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
+    var inherited = std.process.Environ.Map.init(arena);
+    try inherited.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
+    var env = try tools.tools(arena, io, &inherited);
     try env.put("HOME", root);
     try env.put("XDG_CONFIG_HOME", root);
     const dir = try tmp.createDirPathOpen(io, "work", .{});
@@ -41,6 +48,7 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
         .cwd = try dir.realPathFileAlloc(io, ".", arena),
         .dir = dir,
         .env = env,
+        .git_exe = try tools.executable(arena, io, &env, "git"),
     };
     try repo.git(&.{ "init", "--template=", "-q" });
     try repo.git(&.{ "config", "core.autocrlf", "false" });
@@ -50,7 +58,7 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
 
 pub fn read(repo: *const Repo, args: []const Text) !Text {
     const result = try std.process.run(repo.arena, io, .{
-        .argv = try std.mem.concat(repo.arena, Text, &.{ &.{"git"}, args }),
+        .argv = try std.mem.concat(repo.arena, Text, &.{ &.{repo.git_exe}, args }),
         .cwd = .{ .dir = repo.dir },
         .environ_map = &repo.env,
     });

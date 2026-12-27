@@ -162,7 +162,9 @@ test "changing the generator, seed, concurrency or execution history invalidates
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var w = try load(a, std.testing.io, .cwd());
+    const root = try @import("fixture.zig").source();
+    defer root.close(std.testing.io);
+    var w = try load(a, std.testing.io, root);
     for ([_]Text{ "generator", "seed", "concurrency" }) |key| {
         const slot = w.object.getPtr(key).?;
         const saved = slot.*;
@@ -178,7 +180,9 @@ test "literal replay rejects a false first result or total for every family" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const w = try load(a, std.testing.io, .cwd());
+    const root = try @import("fixture.zig").source();
+    defer root.close(std.testing.io);
+    const w = try load(a, std.testing.io, root);
     const hex: Text = &@as([64]u8, @splat('a'));
     var lines: [4]Text = undefined;
     for (&lines, families, [_]usize{ 0, 2048, 3072, 3184 }) |*line, f, total| {

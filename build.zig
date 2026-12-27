@@ -29,6 +29,7 @@ fn tooling(b: *Build, mode: std.builtin.OptimizeMode) *Build.Step {
     tests.dependOn(&inventory.step);
     const driver = b.addExecutable(.{ .name = "test-driver", .root_module = hostModule(b, "tools/driver.zig", mode) });
     const paths = b.addOptions();
+    paths.addOptionPathUntracked("source", b.path("."));
     paths.addOptionPathUntracked("scratch", Build.LazyPath.cache_root.path(b, "tmp"));
     paths.addOptionPath("measure", measure.getEmittedBin());
     paths.addOptionPath("driver", driver.getEmittedBin());
@@ -36,7 +37,7 @@ fn tooling(b: *Build, mode: std.builtin.OptimizeMode) *Build.Step {
     probe.addOptions("test_paths", paths);
     const run = b.addRunArtifact(b.addTest(.{ .root_module = probe }));
     run.has_side_effects = true;
-    run.setCwd(b.path("."));
+    // The generated paths and the caller's PATH share the invocation directory.
     tests.dependOn(&run.step);
     return tests;
 }
@@ -233,6 +234,7 @@ pub fn build(b: *Build) void {
         native_step: *Build.Step,
         wasi_step: *Build.Step,
     };
+    const wasmtime = b.findProgramLazy(.{ .names = &.{"wasmtime"} });
     for ([_]Recovery{
         .{ .name = "praxis-recover", .path = "test/consumer/recover.zig", .inputs = &.{saved}, .native_step = demo, .wasi_step = test_wasm },
         .{ .name = "praxis-late-recover", .path = "test/consumer/late_recover.zig", .inputs = &.{prefixes}, .native_step = late_demo, .wasi_step = late_wasm },
@@ -251,7 +253,9 @@ pub fn build(b: *Build) void {
         const wasi = b.addExecutable(.{ .name = fixture.name, .root_module = guest });
         const artifact = b.addInstallArtifact(wasi, .{});
         wasm.dependOn(&artifact.step);
-        const replay = b.addSystemCommand(&.{ "wasmtime", "run", "--dir", "." });
+        const replay = Build.Step.Run.create(b, "run wasmtime");
+        replay.addFileArg2(wasmtime, .{ .make_absolute = true });
+        replay.addArgs(&.{ "run", "--dir", "." });
         replay.setCwd(fixture.inputs[0].file.dirname());
         replay.addFileArg2(wasi.getEmittedBin(), .{ .make_absolute = true });
         for (fixture.inputs) |input| {
