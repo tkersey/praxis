@@ -44,9 +44,18 @@ pub const Product = struct {
         return @min(best, ceiling);
     }
 
-    pub fn init(scratch: *Workspace, limits: *d.DerivationLimits, available: usize, width: usize, actions: usize, minimum_open: usize) !Product {
+    pub fn init(
+        scratch: *Workspace,
+        limits: *d.DerivationLimits,
+        available: usize,
+        width: usize,
+        actions: usize,
+        minimum_open: usize,
+    ) !Product {
         const capacity = @min(none, limits.max_states, limits.max_edges / actions);
-        if (capacity <= minimum_open or width > available / (4 * @sizeOf(u32))) return error.Exhausted;
+        if (capacity <= minimum_open or width > available / (4 * @sizeOf(u32))) {
+            return error.Exhausted;
+        }
         const buckets = width * 4;
         const remaining = available - buckets * @sizeOf(u32);
         const stride = @sizeOf(d.State) + actions * @sizeOf(d.Edge);
@@ -80,7 +89,10 @@ pub const Product = struct {
         const k = std.math.log2_int(u32, i + 1);
         const offset = i + 1 - (@as(u32, 1) << k);
         const block = self.blocks[k];
-        return .{ .row = &block.rows[offset], .tuple = block.tuples[offset * self.width ..][0..self.width] };
+        return .{
+            .row = &block.rows[offset],
+            .tuple = block.tuples[offset * self.width ..][0..self.width],
+        };
     }
 
     pub fn intern(self: *Product, tuple: []const u8) !u32 {
@@ -140,7 +152,12 @@ pub const Product = struct {
     }
 };
 
-fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, frontier: *usize) !d.Machine {
+fn discover(
+    workspace: *Workspace,
+    source: Source,
+    limits: *d.DerivationLimits,
+    frontier: *usize,
+) !d.Machine {
     const width = source.tables.len;
     const actions = width + 2;
     var scratch = Workspace{ .parent = workspace.allocator() };
@@ -150,8 +167,9 @@ fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, 
     try product.explore(source);
 
     const count: usize = product.len + 1;
-    if (count > product.available / (@sizeOf(d.State) + actions * @sizeOf(d.Edge))) return error.Exhausted;
-    frontier.* = limits.max_frontier_bytes - product.available + count * (@sizeOf(d.State) + actions * @sizeOf(d.Edge));
+    const stride = @sizeOf(d.State) + actions * @sizeOf(d.Edge);
+    if (count > product.available / stride) return error.Exhausted;
+    frontier.* = limits.max_frontier_bytes - product.available + count * stride;
     try limits.charge(count * (actions + 1));
     const states = try workspace.temporary(d.State, count);
     errdefer workspace.release(states);
@@ -163,7 +181,9 @@ fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, 
         const entry = product.at(@intCast(i));
         state.* = .{ .sort = 0, .view = 0 };
         const row = edges[i * actions ..][0..actions];
-        for (row[0..2], entry.row.pushes) |*edge, target| edge.* = .{ .output = 0, .target = target };
+        for (row[0..2], entry.row.pushes) |*edge, target| {
+            edge.* = .{ .output = 0, .target = target };
+        }
         for (row[2..], entry.tuple) |*edge, s| {
             edge.* = .{ .output = if (s == 2 * source.controls) 2 else 1, .target = terminal };
         }
@@ -173,14 +193,25 @@ fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, 
     return .{ .states = states, .edges = edges, .action_count = @intCast(actions) };
 }
 
-pub fn lower(alloc: Allocator, source: Source, limits: *d.DerivationLimits, peak: *usize, comptime join: bool) !quotient.Result {
+pub fn lower(
+    alloc: Allocator,
+    source: Source,
+    limits: *d.DerivationLimits,
+    peak: *usize,
+    comptime join: bool,
+) !quotient.Result {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
     var result = blk: {
         const raw = try discover(&workspace, source, limits, peak);
         defer workspace.release(raw.states);
         defer workspace.release(raw.edges);
-        const reduced = try quotient.minimizeFor(workspace.allocator(), raw, limits, if (join) .intermediate else .staged_input);
+        const reduced = try quotient.minimizeFor(
+            workspace.allocator(),
+            raw,
+            limits,
+            if (join) .intermediate else .staged_input,
+        );
         peak.* = @max(peak.*, reduced.frontier_bytes);
         break :blk reduced;
     };

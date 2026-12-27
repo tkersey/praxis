@@ -9,7 +9,11 @@ pub const Solution = struct {
     storage: ?[]const u8 = null,
 
     pub fn deinit(self: *Solution) void {
-        if (self.storage) |bytes| self.allocator.free(bytes) else self.allocator.free(self.table.image);
+        if (self.storage) |bytes| {
+            self.allocator.free(bytes);
+        } else {
+            self.allocator.free(self.table.image);
+        }
         self.* = undefined;
     }
 };
@@ -57,10 +61,19 @@ const Prepared = struct {
     work: d.context.Refinement.CheckWork,
 };
 
-pub fn build(alloc: std.mem.Allocator, source: []const Pair, limits: *d.DerivationLimits) !Prepared {
+pub fn build(
+    alloc: std.mem.Allocator,
+    source: []const Pair,
+    limits: *d.DerivationLimits,
+) !Prepared {
     if (source.len == 0) return error.EmptySupport;
-    if (limits.max_states == 0 or source.len > limits.max_edges or source.len > std.math.maxInt(u32) or
-        source.len > limits.max_frontier_bytes / @sizeOf(Pair)) return error.Exhausted;
+    if (limits.max_states == 0 or
+        source.len > limits.max_edges or
+        source.len > std.math.maxInt(u32) or
+        source.len > limits.max_frontier_bytes / @sizeOf(Pair))
+    {
+        return error.Exhausted;
+    }
     // Reserve the copy and a worst-case heap build plus extraction before sorting.
     const depth: u64 = std.math.log2_int(usize, source.len);
     try limits.charge((4 * depth + 3) * source.len);
@@ -104,7 +117,12 @@ fn collect(workspace: *Workspace, source: []const Pair, limits: *d.DerivationLim
     return .{
         .solution = .{
             .allocator = workspace.parent,
-            .table = .{ .image = image, .old_count = rows, .joint_count = count, .alphabet = alphabet },
+            .table = .{
+                .image = image,
+                .old_count = rows,
+                .joint_count = count,
+                .alphabet = alphabet,
+            },
         },
         .work = work,
     };

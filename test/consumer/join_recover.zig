@@ -4,9 +4,11 @@ const check = @import("check");
 const run = @import("run");
 
 fn digest(comptime hex: *const [64]u8) [32]u8 {
-    var bytes: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&bytes, hex) catch unreachable;
-    return bytes;
+    return comptime blk: {
+        var bytes: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&bytes, hex) catch @compileError("invalid digest hex");
+        break :blk bytes;
+    };
 }
 
 const expected = check.Identity{
@@ -22,7 +24,12 @@ fn readCut(io: std.Io, plan: *const run.context.LatePlan, path: []const u8) !run
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) return error.ExpectedTwoCutsAndRuntime;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[3], init.gpa, .limited(6_061_060 + 1));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(
+        init.io,
+        args[3],
+        init.gpa,
+        .limited(6_061_060 + 1),
+    );
     defer init.gpa.free(bytes);
     const plan = try run.context.admitLate(init.gpa, bytes, expected, .{});
     defer plan.deinit();
@@ -38,5 +45,9 @@ pub fn main(init: std.process.Init) !void {
     try ba.push(.b);
     try std.testing.expectEqual(true, try ab.finish(193));
     try std.testing.expectEqual(false, try ba.finish(193));
-    std.debug.print("Joined two independent cuts in both orders. After appending b, classifier 193 accepts abb and rejects bab.\n", .{});
+    std.debug.print(
+        "Joined two independent cuts in both orders. " ++
+            "After appending b, classifier 193 accepts abb and rejects bab.\n",
+        .{},
+    );
 }

@@ -7,7 +7,76 @@ fn now(io: std.Io) std.Io.Timestamp {
     return .now(io, .awake);
 }
 
-fn measure(init: std.process.Init, target: []const u8, family: []const u8, source: p.law.context.Late) !void {
+const Sample = struct {
+    target: []const u8,
+    family: []const u8,
+    source: p.law.context.Late,
+    image: *const p.compiler.context.LateImage,
+    cut_bytes: usize,
+    compile_work: u64,
+    pushes: usize,
+    first_answer: bool,
+    trials: usize,
+    accepted: usize,
+    compile_ns: i96,
+    admit_ns: i96,
+    push_ns: i96,
+    freeze_ns: i96,
+    first_restore_ns: i96,
+    restore_finish_ns: i96,
+};
+
+fn writeSample(alloc: std.mem.Allocator, io: std.Io, sample: Sample) !void {
+    const report = sample.image.report;
+    const json = try std.json.Stringify.valueAlloc(alloc, .{
+        .version = 1,
+        .zig = builtin.zig_version_string,
+        .target = sample.target,
+        .mode = @tagName(builtin.mode),
+        .program = "Praxis/LateMatch/1",
+        .family = sample.family,
+        .controls = sample.source.controls,
+        .classifiers = sample.source.tables.len,
+        .binding = std.fmt.bytesToHex(sample.image.expected.binding, .lower),
+        .runtime_digest = std.fmt.bytesToHex(sample.image.expected.digest, .lower),
+        .raw_states = report.raw_states,
+        .raw_edges = report.raw_states * (2 + sample.source.tables.len),
+        .rounds = report.rounds,
+        .open = report.states - 1,
+        .states = report.states,
+        .edges = report.edges,
+        .runtime_bytes = sample.image.bytes.len,
+        .cut_bytes = sample.cut_bytes,
+        .proof_bytes = report.proof_bytes,
+        .frontier_bytes = report.frontier_bytes,
+        .compile_work = sample.compile_work,
+        .prefix = "bab",
+        .padding_letter = "a",
+        .pushes = sample.pushes,
+        .first_selector = 0,
+        .first_answer = sample.first_answer,
+        .restore_finish_trials = sample.trials,
+        .selector_order = "round_robin_from_zero",
+        .accepted = sample.accepted,
+        .compile_ns = sample.compile_ns,
+        .admit_ns = sample.admit_ns,
+        .push_ns = sample.push_ns,
+        .freeze_ns = sample.freeze_ns,
+        .first_restore_ns = sample.first_restore_ns,
+        .restore_finish_ns = sample.restore_finish_ns,
+    }, .{});
+    defer alloc.free(json);
+    const stdout = std.Io.File.stdout();
+    try stdout.writeStreamingAll(io, json);
+    try stdout.writeStreamingAll(io, "\n");
+}
+
+fn measure(
+    init: std.process.Init,
+    target: []const u8,
+    family: []const u8,
+    source: p.law.context.Late,
+) !void {
     const io = init.io;
     const alloc = init.gpa;
     var limits = p.data.DerivationLimits{};
@@ -40,37 +109,16 @@ fn measure(init: std.process.Init, target: []const u8, family: []const u8, sourc
         accepted += @intFromBool(try trial.finish(@intCast(i % source.tables.len)));
     }
     const end = now(io);
-
-    const report = image.report;
-    const json = try std.json.Stringify.valueAlloc(alloc, .{
-        .version = 1,
-        .zig = builtin.zig_version_string,
+    try writeSample(alloc, io, .{
         .target = target,
-        .mode = @tagName(builtin.mode),
-        .program = "Praxis/LateMatch/1",
         .family = family,
-        .controls = source.controls,
-        .classifiers = source.tables.len,
-        .binding = std.fmt.bytesToHex(image.expected.binding, .lower),
-        .runtime_digest = std.fmt.bytesToHex(image.expected.digest, .lower),
-        .raw_states = report.raw_states,
-        .raw_edges = report.raw_states * (2 + source.tables.len),
-        .rounds = report.rounds,
-        .open = report.states - 1,
-        .states = report.states,
-        .edges = report.edges,
-        .runtime_bytes = image.bytes.len,
+        .source = source,
+        .image = &image,
         .cut_bytes = saved.len,
-        .proof_bytes = report.proof_bytes,
-        .frontier_bytes = report.frontier_bytes,
         .compile_work = budget - limits.max_work,
-        .prefix = "bab",
-        .padding_letter = "a",
         .pushes = pushes,
-        .first_selector = 0,
         .first_answer = first_answer,
-        .restore_finish_trials = trials,
-        .selector_order = "round_robin_from_zero",
+        .trials = trials,
         .accepted = accepted,
         .compile_ns = start.durationTo(issued).toNanoseconds(),
         .admit_ns = issued.durationTo(admitted).toNanoseconds(),
@@ -78,11 +126,7 @@ fn measure(init: std.process.Init, target: []const u8, family: []const u8, sourc
         .freeze_ns = ingested.durationTo(frozen).toNanoseconds(),
         .first_restore_ns = frozen.durationTo(restored).toNanoseconds(),
         .restore_finish_ns = repeat.durationTo(end).toNanoseconds(),
-    }, .{});
-    defer alloc.free(json);
-    const stdout = std.Io.File.stdout();
-    try stdout.writeStreamingAll(io, json);
-    try stdout.writeStreamingAll(io, "\n");
+    });
 }
 
 pub fn main(init: std.process.Init) !void {

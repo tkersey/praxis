@@ -8,7 +8,12 @@ fn row(source: Support, x: usize) []const ?u32 {
     return source.answers[x * source.columns ..][0..source.columns];
 }
 
-fn checkRows(source: Support, table: d.context.SupportTable, touched: ?[]u8, limits: *Limits) !void {
+fn checkRows(
+    source: Support,
+    table: d.context.SupportTable,
+    touched: ?[]u8,
+    limits: *Limits,
+) !void {
     const messages = table.answers.len / source.columns;
     // Every message must be reached. With one per row no other row
     // can supply an answer at a missing column, even after relabeling.
@@ -34,7 +39,12 @@ fn checkRows(source: Support, table: d.context.SupportTable, touched: ?[]u8, lim
     }
 }
 
-fn checkDecoder(source: Support, table: d.context.SupportTable, touched: []u8, limits: *Limits) !void {
+fn checkDecoder(
+    source: Support,
+    table: d.context.SupportTable,
+    touched: []u8,
+    limits: *Limits,
+) !void {
     const messages = table.answers.len / source.columns;
     for (touched, 0..) |*cell, i| {
         try limits.pollScan(i);
@@ -54,7 +64,13 @@ fn checkDecoder(source: Support, table: d.context.SupportTable, touched: []u8, l
     }
 }
 
-fn forced(source: Support, order: d.context.Order, left: usize, right: usize, limits: *Limits) !bool {
+fn forced(
+    source: Support,
+    order: d.context.Order,
+    left: usize,
+    right: usize,
+    limits: *Limits,
+) !bool {
     var shared = false;
     for (row(source, left), row(source, right)) |a, b| {
         try limits.charge(1);
@@ -65,7 +81,13 @@ fn forced(source: Support, order: d.context.Order, left: usize, right: usize, li
     return order == .payload or shared;
 }
 
-fn checkPath(source: Support, order: d.context.Order, witness: d.context.Witness, seen: []u8, limits: *Limits) !void {
+fn checkPath(
+    source: Support,
+    order: d.context.Order,
+    witness: d.context.Witness,
+    seen: []u8,
+    limits: *Limits,
+) !void {
     const path = witness.path;
     try limits.charge(seen.len);
     for (seen, 0..) |*cell, i| {
@@ -83,7 +105,13 @@ fn checkPath(source: Support, order: d.context.Order, witness: d.context.Witness
     if (a == b) return invalid;
 }
 
-fn checkLeast(source: Support, labels: []align(1) const u32, messages: usize, order: d.context.Order, limits: *Limits) !void {
+fn checkLeast(
+    source: Support,
+    labels: []align(1) const u32,
+    messages: usize,
+    order: d.context.Order,
+    limits: *Limits,
+) !void {
     for (labels, 0..) |label, x| {
         if (label >= messages) return invalid;
         for (labels[0..x], 0..) |other, y| {
@@ -97,7 +125,12 @@ fn checkLeast(source: Support, labels: []align(1) const u32, messages: usize, or
 const Pending = enum { none, pairs };
 
 // Every pair costs one unit. Only different labels need column probes.
-fn pairWork(rows: usize, messages: usize, width: usize, pairs: u128) struct { min: u128, max: u128 } {
+fn pairWork(
+    rows: usize,
+    messages: usize,
+    width: usize,
+    pairs: u128,
+) struct { min: u128, max: u128 } {
     // Each message needs a row. Concentrating all extra rows in one
     // group maximizes equal-label pairs. The first column may suffice.
     const largest: u128 = rows - messages + 1;
@@ -113,11 +146,22 @@ fn pairWork(rows: usize, messages: usize, width: usize, pairs: u128) struct { mi
     };
 }
 
-fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits, comptime supplied: bool) !Pending {
+fn fund(
+    source: Support,
+    labels: []align(1) const u32,
+    cells: usize,
+    order: d.context.Order,
+    path_len: ?usize,
+    limits: *Limits,
+    comptime supplied: bool,
+) !Pending {
     try limits.charge(1);
     const w = source.columns;
-    if (w == 0 or source.answers.len % w != 0 or cells == 0 or cells > source.answers.len or cells % w != 0)
+    if (w == 0 or source.answers.len % w != 0 or cells == 0 or
+        cells > source.answers.len or cells % w != 0)
+    {
         return invalid;
+    }
     const rows = source.answers.len / w;
     if (labels.len != rows) return invalid;
     if (cells > limits.max_frontier_bytes) return error.Exhausted;
@@ -131,7 +175,9 @@ fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.co
     } else if (cells > w) {
         const pairs = @as(u128, rows) * (rows - 1) / 2;
         const work = pairWork(rows, cells / w, w, pairs);
-        if (pairs > limits.max_pairs or decoder + work.min > limits.max_work) return error.Exhausted;
+        if (pairs > limits.max_pairs or decoder + work.min > limits.max_work) {
+            return error.Exhausted;
+        }
         // Check a supplied decoder first if every possible column probe
         // fits. Otherwise price the actual proof before any allocation.
         if (supplied and decoder + work.max <= limits.max_work) {
@@ -148,23 +194,52 @@ fn fund(source: Support, labels: []align(1) const u32, cells: usize, order: d.co
 
 /// The compiler only has labels at this point. Finish the variable-cost
 /// proof before it allocates and emits the decoder.
-pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, order: d.context.Order, path_len: ?usize, limits: *Limits) !void {
+pub fn prepare(
+    source: Support,
+    labels: []align(1) const u32,
+    cells: usize,
+    order: d.context.Order,
+    path_len: ?usize,
+    limits: *Limits,
+) !void {
     const pending = try fund(source, labels, cells, order, path_len, limits, false);
     std.debug.assert(pending == .none);
 }
 
-fn checkDimensions(source: Support, table: d.context.SupportTable, result: d.context.SupportResult) !void {
+fn checkDimensions(
+    source: Support,
+    table: d.context.SupportTable,
+    result: d.context.SupportResult,
+) !void {
     const rows = table.labels.len;
-    if (source.columns == 0 or table.columns != source.columns or rows != source.answers.len / source.columns) return invalid;
+    if (source.columns == 0 or
+        table.columns != source.columns or
+        rows != source.answers.len / source.columns)
+    {
+        return invalid;
+    }
     const cells = table.answers.len;
     if (cells == 0 or cells > source.answers.len or cells % source.columns != 0) return invalid;
     if (result == .no_least) {
         const w = result.no_least;
-        if (w.rows != rows or w.column >= source.columns or w.path.len < 3 or w.path.len > rows) return invalid;
+        if (w.rows != rows or
+            w.column >= source.columns or
+            w.path.len < 3 or
+            w.path.len > rows)
+        {
+            return invalid;
+        }
     }
 }
 
-pub fn finish(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+pub fn finish(
+    alloc: std.mem.Allocator,
+    source: Support,
+    table: d.context.SupportTable,
+    order: d.context.Order,
+    result: d.context.SupportResult,
+    limits: *Limits,
+) !void {
     // Compiler output first becomes available after the partition proof.
     try checkDimensions(source, table, result);
     const rows = table.labels.len;
@@ -175,12 +250,21 @@ pub fn finish(alloc: std.mem.Allocator, source: Support, table: d.context.Suppor
         const scratch = try alloc.alloc(u8, bytes);
         defer alloc.free(scratch);
         try checkDecoder(source, table, scratch[0..cells], limits);
-        if (result == .no_least) try checkPath(source, order, result.no_least, scratch[0..rows], limits);
+        if (result == .no_least) {
+            try checkPath(source, order, result.no_least, scratch[0..rows], limits);
+        }
     }
     try limits.charge(0);
 }
 
-pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+pub fn verify(
+    alloc: std.mem.Allocator,
+    source: Support,
+    table: d.context.SupportTable,
+    order: d.context.Order,
+    result: d.context.SupportResult,
+    limits: *Limits,
+) !void {
     // Use the source validation pass to check every supplied assignment.
     // Only after this can it be worth proving the partition is least.
     try checkDimensions(source, table, result);
@@ -188,5 +272,13 @@ pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.Suppor
     const len = if (result == .no_least) result.no_least.path.len else null;
     const pending = try fund(source, table.labels, table.answers.len, order, len, limits, true);
     try finish(alloc, source, table, order, result, limits);
-    if (pending == .pairs) try checkLeast(source, table.labels, table.answers.len / source.columns, order, limits);
+    if (pending == .pairs) {
+        try checkLeast(
+            source,
+            table.labels,
+            table.answers.len / source.columns,
+            order,
+            limits,
+        );
+    }
 }

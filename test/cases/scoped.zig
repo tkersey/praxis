@@ -21,12 +21,21 @@ fn exercise(source: p.language.Scope) !void {
     for (0..256) |word| {
         var history: [4]u16 = undefined;
         var cut = start;
-        var manual = control.Scoped{ .handlers = source.handlers, .outer = outer, .show_receiver = source.show_receiver };
+        var manual = control.Scoped{
+            .handlers = source.handlers,
+            .outer = outer,
+            .show_receiver = source.show_receiver,
+        };
         var packed_word = word;
         for (&history, 1..) |*action, n| {
             action.* = @intCast(packed_word & 3);
             packed_word >>= 2;
-            const expected = oracle.scoped(source.handlers, outer, source.show_receiver, history[0..n]);
+            const expected = oracle.scoped(
+                source.handlers,
+                outer,
+                source.show_receiver,
+                history[0..n],
+            );
             try equal(expected.output, manual.step(action.*));
             try equal(expected.phase, manual.phase());
             const direct = try p.run.step(plan, cut, action.*);
@@ -56,7 +65,11 @@ test "P1.5 scoped suffix routes through the selected installation and preserves 
 }
 
 test "equal answers do not identify a receiver when the observer can see the installation" {
-    var source = p.language.Scope{ .handlers = .{ 1, 1, 1 }, .target = .scoped, .show_receiver = true };
+    var source = p.language.Scope{
+        .handlers = .{ 1, 1, 1 },
+        .target = .scoped,
+        .show_receiver = true,
+    };
     var bytes: [512]u8 = undefined;
     const compiled = try p.compiler.compileScope(alloc, source, .{}, &bytes);
     const plan = try p.check.admit(alloc, compiled.bytes, compiled.entry.identity, .{});
@@ -78,11 +91,18 @@ test "scoped scratch is reusable after short output and exhausted derivation" {
     var region = std.heap.FixedBufferAllocator.init(&storage);
     const scratch = region.allocator();
     for ([_]bool{ false, true }) |show| {
-        const source = p.language.Scope{ .handlers = .{ 1, 1, 1 }, .target = .scoped, .show_receiver = show };
+        const source = p.language.Scope{
+            .handlers = .{ 1, 1, 1 },
+            .target = .scoped,
+            .show_receiver = show,
+        };
         var out: [512]u8 = @splat(0xa5);
         try fails(error.ShortOutput, p.compiler.compileScope(scratch, source, .{}, out[0..1]));
         try equal(0, region.end_index);
-        try fails(error.Exhausted, p.compiler.compileScope(scratch, source, .{ .max_work = 30 }, &out));
+        try fails(
+            error.Exhausted,
+            p.compiler.compileScope(scratch, source, .{ .max_work = 30 }, &out),
+        );
         for (out) |byte| try equal(0xa5, byte);
         const compiled = try p.compiler.compileScope(scratch, source, .{}, &out);
         const plan = try p.check.admit(alloc, compiled.bytes, compiled.entry.identity, .{});

@@ -57,7 +57,11 @@ pub const Word = opaque {
 
     pub fn init(alloc: Allocator, limits: Limits) !*Word {
         const owner = try alloc.alignedCreate(State, .@"1");
-        owner.* = .{ .alloc = alloc, .remaining = limits.max_labels, .max_states = limits.max_states };
+        owner.* = .{
+            .alloc = alloc,
+            .remaining = limits.max_labels,
+            .max_states = limits.max_states,
+        };
         return @ptrCast(owner);
     }
 

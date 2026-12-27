@@ -18,7 +18,7 @@ fn restored(plan: *const p.run.context.LatePlan, state: Late) !Late {
     return Late.restore(plan, try state.freeze(&bytes));
 }
 
-test "§7.3 table 59 promised join separates five actions by legal contexts and composes every triple" {
+test "§7.3 table 59 promised join separates five actions by context and composes every triple" {
     const words = [_][]const u8{ "", "a", "b", "aa", "ab" };
     var limits: p.data.DerivationLimits = .{};
     const joined = blk: {
@@ -27,13 +27,21 @@ test "§7.3 table 59 promised join separates five actions by legal contexts and 
         const raw = try p.check.admit(alloc, image.bytes, image.expected.identity, .{});
         defer raw.deinit();
         try equal(words.len + 1, raw.machine().states.len);
-        break :blk try p.run.context.admitLateJoin(alloc, image.bytes, image.expected, .{}, &limits);
+        break :blk try p.run.context.admitLateJoin(
+            alloc,
+            image.bytes,
+            image.expected,
+            .{},
+            &limits,
+        );
     };
     defer joined.deinit();
 
     const empty = Late.initial(joined.plan);
     var states: [words.len]Late = undefined;
-    for (&states, words) |*state, word| state.* = try restored(joined.plan, try append(empty, word));
+    for (&states, words) |*state, word| {
+        state.* = try restored(joined.plan, try append(empty, word));
+    }
     try equal(2, joined.index.maxLength());
     var scratch: [2]u8 = undefined;
     var signatures: [words.len]u32 = @splat(0);
@@ -50,7 +58,11 @@ test "§7.3 table 59 promised join separates five actions by legal contexts and 
                 try equal(try append(pair, words[k]), result);
 
                 var buf: [6]u8 = undefined;
-                const word = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{ words[i], words[j], words[k] });
+                const word = try std.fmt.bufPrint(
+                    &buf,
+                    "{s}{s}{s}",
+                    .{ words[i], words[j], words[k] },
+                );
                 var trial = result;
                 const answer = try trial.finish(0);
                 try equal(oracle.scan(2, 59, word).matches >= 2, answer);
@@ -79,12 +91,21 @@ test "§§7.3–4 online and promised table 59 bind different observations to di
     const expected = binding.finalResult();
     try equal(expected, action.expected.identity.binding);
     try std.testing.expect(!std.mem.eql(u8, &expected, &online.expected.binding));
-    try reject(error.WrongPlan, p.run.context.admitLateJoin(alloc, online.bytes, action.expected, .{}, &limits));
+    try reject(
+        error.WrongPlan,
+        p.run.context.admitLateJoin(alloc, online.bytes, action.expected, .{}, &limits),
+    );
     try reject(error.WrongPlan, p.run.context.admitLate(alloc, action.bytes, online.expected, .{}));
 
     const plain = try p.run.context.admitLate(alloc, online.bytes, online.expected, .{});
     defer plain.deinit();
-    const joined = try p.run.context.admitLateJoin(alloc, action.bytes, action.expected, .{}, &limits);
+    const joined = try p.run.context.admitLateJoin(
+        alloc,
+        action.bytes,
+        action.expected,
+        .{},
+        &limits,
+    );
     defer joined.deinit();
     const plain_a = try append(Late.initial(plain), "a");
     try equal(plain_a, try append(Late.initial(plain), "b"));
@@ -104,9 +125,19 @@ test "§§7.3–4 online and promised table 59 bind different observations to di
 
 test "§7.3 the caller can still choose an ordinal after two chunks join" {
     var limits: p.data.DerivationLimits = .{};
-    var image = try p.compiler.context.compileLateJoin(alloc, .{ .tables = &.{ 179, 59, 179 } }, &limits);
+    var image = try p.compiler.context.compileLateJoin(
+        alloc,
+        .{ .tables = &.{ 179, 59, 179 } },
+        &limits,
+    );
     defer image.deinit();
-    const joined = try p.run.context.admitLateJoin(alloc, image.bytes, image.expected, .{}, &limits);
+    const joined = try p.run.context.admitLateJoin(
+        alloc,
+        image.bytes,
+        image.expected,
+        .{},
+        &limits,
+    );
     defer joined.deinit();
     const empty = Late.initial(joined.plan);
     const a = try append(empty, "a");
@@ -174,19 +205,35 @@ test "§7.3 a compatible family keeps its compact machine under a separate promi
     defer image.deinit();
     try equal(2928, image.report.states);
     try equal(6_061_060, image.bytes.len);
-    const joined = try p.run.context.admitLateJoin(alloc, image.bytes, image.expected, .{}, &limits);
+    const joined = try p.run.context.admitLateJoin(
+        alloc,
+        image.bytes,
+        image.expected,
+        .{},
+        &limits,
+    );
     defer joined.deinit();
     try equal(17, joined.index.maxLength());
 }
 
-test "§7.3 every two-control table admits the promised operation across every split through six letters" {
+test "§7.3 every two-control table admits promised operation across splits through six letters" {
     for (0..256) |id| {
         const table: u8 = @intCast(id);
         errdefer std.debug.print("classifier {d}\n", .{id});
         var limits = p.data.DerivationLimits{};
-        var image = try p.compiler.context.compileLateJoin(alloc, .{ .tables = &.{table} }, &limits);
+        var image = try p.compiler.context.compileLateJoin(
+            alloc,
+            .{ .tables = &.{table} },
+            &limits,
+        );
         defer image.deinit();
-        const owner = try p.run.context.admitLateJoin(alloc, image.bytes, image.expected, .{}, &limits);
+        const owner = try p.run.context.admitLateJoin(
+            alloc,
+            image.bytes,
+            image.expected,
+            .{},
+            &limits,
+        );
         defer owner.deinit();
         const empty = Late.initial(owner.plan);
         var buf: [6]u8 = undefined;
@@ -220,7 +267,10 @@ test "§10.3 the raw graph overlaps the online candidate before discovering a fi
     for ([_]usize{ 28, 31 }) |limit| {
         var short = p.data.DerivationLimits{ .max_frontier_bytes = limit };
         var none = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        try reject(error.Exhausted, p.quotient.minimizeFor(none.allocator(), raw, &short, .intermediate));
+        try reject(
+            error.Exhausted,
+            p.quotient.minimizeFor(none.allocator(), raw, &short, .intermediate),
+        );
         try std.testing.expect(!none.has_induced_failure);
     }
     var both = p.data.DerivationLimits{ .max_frontier_bytes = 32 };
@@ -251,7 +301,10 @@ test "§10.3 the raw graph overlaps the online candidate before discovering a fi
     }
     var empty = p.data.DerivationLimits{ .max_work = 1 };
     var fault = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    try reject(error.Exhausted, p.quotient.minimizeFor(fault.allocator(), raw, &empty, .intermediate));
+    try reject(
+        error.Exhausted,
+        p.quotient.minimizeFor(fault.allocator(), raw, &empty, .intermediate),
+    );
     try std.testing.expect(!fault.has_induced_failure);
 
     // 16 raw rows and 6 online rows, each with two letters and six selectors.
@@ -310,7 +363,10 @@ test "§10.3 an incompatible minimum needs another open row beyond the terminal"
     for ([_]p.data.DerivationLimits{ .{ .max_states = 5 }, .{ .max_edges = 17 } }) |ceiling| {
         var fixed = std.heap.FixedBufferAllocator.init(&storage);
         var limits = ceiling;
-        try reject(error.Exhausted, p.compiler.context.compileLateJoin(fixed.allocator(), source, &limits));
+        try reject(
+            error.Exhausted,
+            p.compiler.context.compileLateJoin(fixed.allocator(), source, &limits),
+        );
         try equal(0, fixed.end_index);
     }
     var exact = p.data.DerivationLimits{ .max_states = 6, .max_edges = 18 };
@@ -324,20 +380,44 @@ test "§10.3 admission checks the five-row join index before requesting decoded 
     var image = try p.compiler.context.compileLateJoin(alloc, source, &limits);
     defer image.deinit();
     const admit = p.run.context.admitLateJoin;
-    const exact = p.data.DerivationLimits{ .max_states = 5, .max_edges = 10, .max_work = 37, .max_frontier_bytes = 60 };
+    const exact = p.data.DerivationLimits{
+        .max_states = 5,
+        .max_edges = 10,
+        .max_work = 37,
+        .max_frontier_bytes = 60,
+    };
     var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-    inline for (.{ "max_states", "max_edges", "max_work", "max_frontier_bytes", "max_proof_bytes" }) |field| {
+    const fields = .{
+        "max_states",
+        "max_edges",
+        "max_work",
+        "max_frontier_bytes",
+        "max_proof_bytes",
+    };
+    inline for (fields) |field| {
         var short = exact;
-        @field(short, field) = if (comptime std.mem.eql(u8, field, "max_proof_bytes")) 0 else @field(short, field) - 1;
-        try reject(error.Exhausted, admit(fail.allocator(), image.bytes, image.expected, .{}, &short));
+        @field(short, field) = if (comptime std.mem.eql(u8, field, "max_proof_bytes"))
+            0
+        else
+            @field(short, field) - 1;
+        try reject(
+            error.Exhausted,
+            admit(fail.allocator(), image.bytes, image.expected, .{}, &short),
+        );
         try equal(false, fail.has_induced_failure);
     }
     var empty = p.data.DerivationLimits{ .max_work = 0 };
     try reject(error.Exhausted, admit(fail.allocator(), image.bytes, image.expected, .{}, &empty));
     try equal(false, fail.has_induced_failure);
     var funded = exact;
-    try reject(error.LimitExceeded, admit(fail.allocator(), image.bytes, image.expected, .{ .max_states = 5 }, &funded));
-    try reject(error.OutOfMemory, admit(fail.allocator(), image.bytes, image.expected, .{}, &funded));
+    try reject(
+        error.LimitExceeded,
+        admit(fail.allocator(), image.bytes, image.expected, .{ .max_states = 5 }, &funded),
+    );
+    try reject(
+        error.OutOfMemory,
+        admit(fail.allocator(), image.bytes, image.expected, .{}, &funded),
+    );
     var at = exact;
     const joined = try admit(alloc, image.bytes, image.expected, .{}, &at);
     defer joined.deinit();
@@ -351,7 +431,9 @@ test "§10.3 refinement reserves whole blocks and only the emitted graph rows" {
     // four buckets per byte remain live until emission finishes.
     const width = 4 * @sizeOf(u32);
     const stride = @sizeOf(p.data.State) + 3 * @sizeOf(p.data.Edge);
-    const frontier = (5 + 6) * stride + 7 * (width + 3 * @sizeOf(u32)) + width * (1 + 4 * @sizeOf(u32));
+    const frontier = (5 + 6) * stride +
+        7 * (width + 3 * @sizeOf(u32)) +
+        width * (1 + 4 * @sizeOf(u32));
     var buffer: [640]u8 align(8) = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
     var short = p.data.DerivationLimits{ .max_frontier_bytes = frontier - 1 };

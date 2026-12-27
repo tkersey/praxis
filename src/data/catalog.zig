@@ -28,5 +28,20 @@ pub const Kind = enum(u16) {
 
 pub const finite_profile: u16 = 1;
 pub const header = .{ "PRAX", "version:u16", "kind:u16", "body_bytes:u64", "digest:[32]u8" };
-pub const runtime_v1 = .{ "profile:u16", "binding:[32]u8", "action_count:u16", "states:vec(sort:u16,view:u32)", "edges:vec(output:u32,target:u32)" };
-pub const guest_cut_v1 = .{ "profile:u16", "binding:[32]u8", "runtime_kind:u16", "runtime_version:u16", "runtime_digest:[32]u8", "phase:u16", "payload_tag:u16", "class:u32" };
+pub const runtime_v1 = .{
+    "profile:u16",
+    "binding:[32]u8",
+    "action_count:u16",
+    "states:vec(sort:u16,view:u32)",
+    "edges:vec(output:u32,target:u32)",
+};
+pub const guest_cut_v1 = .{
+    "profile:u16",
+    "binding:[32]u8",
+    "runtime_kind:u16",
+    "runtime_version:u16",
+    "runtime_digest:[32]u8",
+    "phase:u16",
+    "payload_tag:u16",
+    "class:u32",
+};

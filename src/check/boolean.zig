@@ -24,10 +24,57 @@ const Simulation = struct {
     }
 };
 
-pub fn verify(term: law.Term, promise: law.Promise, binding: [32]u8, m: d.Machine, map: []const u32, budget: *d.DerivationLimits) !void {
+fn verifyTransitions(
+    sim: Simulation,
+    promise: law.Promise,
+    truth: *const [4][4][2]u1,
+    menus: *const [64]u8,
+    admitted: usize,
+) !void {
+    var j: usize = 0;
+    for (menus, 0..) |menu, i| {
+        for (0..4) |y| {
+            if (menu & (@as(u8, 1) << @intCast(y)) == 0) {
+                try sim.edge(i, @intCast(y), 2, i);
+                continue;
+            }
+            const armed = 64 + j;
+            try sim.edge(i, @intCast(y), 1, armed);
+            try sim.view(armed, 1, 16);
+            try sim.replay(armed, y);
+            for (0..2) |r| {
+                const terminal = 64 + admitted + 2 * j + r;
+                const z = truth[i / 16][y][r];
+                const bit: usize = if ((promise.visible >> @intCast(r)) & 1 == 1) z else 2;
+                const output: u32 = @intCast(6 + 3 * r + bit);
+                try sim.edge(armed, @intCast(4 + r), output, terminal);
+                try sim.view(terminal, 2, 17);
+                try sim.edge(terminal, @intCast(4 + r), output, terminal);
+                try sim.edge(terminal, @intCast(5 - r), 3, terminal);
+                try sim.replay(terminal, y);
+            }
+            j += 1;
+        }
+        for (4..10) |a| try sim.edge(i, @intCast(a), 4, i);
+        for (10..sim.m.action_count) |a| {
+            const atom = @as(usize, 1) << @intCast((a - 10) % 4);
+            try sim.edge(i, @intCast(a), 5, if (a < 14) i & ~atom else i | atom);
+        }
+    }
+}
+
+pub fn verify(
+    term: law.Term,
+    promise: law.Promise,
+    binding: [32]u8,
+    m: d.Machine,
+    map: []const u32,
+    budget: *d.DerivationLimits,
+) !void {
     try budget.charge(1 + 2 * @as(u64, term.len));
     if (!std.mem.eql(u8, &binding, &try term.binding(promise))) return invalid;
-    if (m.action_count != promise.profile.actionCount() or map.len < 64 or map.len > 832 or m.states.len > map.len or m.edges.len != m.states.len * m.action_count) return invalid;
+    if (m.action_count != promise.profile.actionCount() or map.len < 64 or map.len > 832 or
+        m.states.len > map.len or m.edges.len != m.states.len * m.action_count) return invalid;
     try budget.charge(map.len);
     var seen: usize = 0;
     for (map) |class| {
@@ -66,35 +113,7 @@ pub fn verify(term: law.Term, promise: law.Promise, binding: [32]u8, m: d.Machin
         return budget.charge(0);
     }
     if (map.len != 64 + 3 * admitted) return invalid;
-    var j: usize = 0;
-    for (menus, 0..) |menu, i| {
-        for (0..4) |y| {
-            if (menu & (@as(u8, 1) << @intCast(y)) == 0) {
-                try sim.edge(i, @intCast(y), 2, i);
-                continue;
-            }
-            const armed = 64 + j;
-            try sim.edge(i, @intCast(y), 1, armed);
-            try sim.view(armed, 1, 16);
-            try sim.replay(armed, y);
-            for (0..2) |r| {
-                const terminal = 64 + admitted + 2 * j + r;
-                const z = truth[i / 16][y][r];
-                const output: u32 = @intCast(6 + 3 * r + if ((promise.visible >> @intCast(r)) & 1 == 1) @as(usize, z) else 2);
-                try sim.edge(armed, @intCast(4 + r), output, terminal);
-                try sim.view(terminal, 2, 17);
-                try sim.edge(terminal, @intCast(4 + r), output, terminal);
-                try sim.edge(terminal, @intCast(5 - r), 3, terminal);
-                try sim.replay(terminal, y);
-            }
-            j += 1;
-        }
-        for (4..10) |a| try sim.edge(i, @intCast(a), 4, i);
-        for (10..m.action_count) |a| {
-            const atom = @as(usize, 1) << @intCast((a - 10) % 4);
-            try sim.edge(i, @intCast(a), 5, if (a < 14) i & ~atom else i | atom);
-        }
-    }
+    try verifyTransitions(sim, promise, &truth, &menus, admitted);
     try budget.charge(0);
 }
 pub const action = @import("action_proof.zig");

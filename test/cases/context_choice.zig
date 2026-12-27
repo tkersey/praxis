@@ -69,7 +69,11 @@ test "§9.7 the choice of A or B cannot answer A followed by B" {
     try checkImage(&rows, &extended, 19);
 
     const after_a_only = a ++ [_]u64{64};
-    const skip_a = try Domain.derive(&after_a_only, &extended, .{ .complete = &.{ rows[0x100], rows[0x700] } });
+    const skip_a = try Domain.derive(
+        &after_a_only,
+        &extended,
+        .{ .complete = &.{ rows[0x100], rows[0x700] } },
+    );
     try equal(.impossible, std.meta.activeTag(skip_a));
     try equal(5, skip_a.impossible.question);
 
@@ -125,7 +129,11 @@ test "§9.7 losing the source before save blocks C in each split class" {
         _ = try fiber.record(right);
         try equal(null, fiber.resolve(null));
         try equal(left, fiber.resolve(retained).?);
-        const unsupported = try Domain.derive(&either, &extended, .{ .complete = &.{ left, right } });
+        const unsupported = try Domain.derive(
+            &either,
+            &extended,
+            .{ .complete = &.{ left, right } },
+        );
         try equal(.impossible, std.meta.activeTag(unsupported));
     }
 }

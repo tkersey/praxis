@@ -57,14 +57,26 @@ fn project(proto: Codec, actor: Decision.Actor, disclose: bool, limits: *Limits)
         if (verdict != .success) continue;
         const rows = try game.project(index, actor_id, work, &scratch.local);
         if (rows.len != count) return error.InvalidProjection;
-        var result = Decision{ .actor = actor, .disclosed = disclose, .lanes = @splat(0), .beliefs = beliefs };
+        var result = Decision{
+            .actor = actor,
+            .disclosed = disclose,
+            .lanes = @splat(0),
+            .beliefs = beliefs,
+        };
         for (rows) |row| result.lanes[@backingInt(row.history)] = @intCast(row.action);
         return result;
     }
     return null;
 }
 
-fn offer(menu: *d.context.Menu, first: Route.First, grants: u3, cost: u16, accepted: Decision, denial: ?Route) void {
+fn offer(
+    menu: *d.context.Menu,
+    first: Route.First,
+    grants: u3,
+    cost: u16,
+    accepted: Decision,
+    denial: ?Route,
+) void {
     var route = Route{
         .first = first,
         .initial_cost = cost,
@@ -82,8 +94,12 @@ fn offer(menu: *d.context.Menu, first: Route.First, grants: u3, cost: u16, accep
 
 pub fn build(proto: Codec, limits: *Limits) !d.context.Routes {
     if (!proto.public_lane) return error.UnpermittedReceipt;
-    if (limits.max_states < 7 or limits.max_edges < 12 or limits.max_frontier_bytes < @sizeOf(Scratch))
+    if (limits.max_states < 7 or
+        limits.max_edges < 12 or
+        limits.max_frontier_bytes < @sizeOf(Scratch))
+    {
         return error.Exhausted;
+    }
     try limits.charge(1);
     var direct = d.context.Menu{};
     if (try project(proto, .source, false, limits)) |decision|
@@ -104,7 +120,9 @@ pub fn build(proto: Codec, limits: *Limits) !d.context.Routes {
             if (proto.read == .reliable) {
                 offer(&menu, .read, 1, proto.read_cost, decision, null);
             } else {
-                for (direct.items()) |fallback| offer(&menu, .read, 1, proto.read_cost, decision, fallback);
+                for (direct.items()) |fallback| {
+                    offer(&menu, .read, 1, proto.read_cost, decision, fallback);
+                }
             }
         }
     }

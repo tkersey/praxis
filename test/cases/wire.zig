@@ -30,9 +30,11 @@ const cut_hex = "50524158010005004e00000000000000" ++
     "0100" ++ binding_hex ++ "0b000100" ++ digest_hex ++ "3412010000000000";
 
 fn fixture(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
+    return comptime blk: {
+        var out: [hex.len / 2]u8 = undefined;
+        _ = std.fmt.hexToBytes(&out, hex) catch @compileError("invalid fixture hex");
+        break :blk out;
+    };
 }
 
 fn seal(bytes: []u8) void {
@@ -54,13 +56,21 @@ test "PRAX runtime and cut agree with independent byte fixtures and detach from 
     @memset(bytes, 0);
     try t.expect(expected.eql(plan.identity()));
     try t.expectEqualDeep(model, plan.machine());
-    try t.expectEqualSlices(u8, &fixture(model_hex), try check.encodeInto(plan.machine(), binding, bytes));
+    try t.expectEqualSlices(
+        u8,
+        &fixture(model_hex),
+        try check.encodeInto(plan.machine(), binding, bytes),
+    );
 
     const first = try run.enter(plan, .{ .identity = expected, .class = 0 });
     var frozen: [run.cut_size]u8 = undefined;
     try t.expectEqualSlices(u8, &fixture(cut_hex), try run.freeze(plan, first, &frozen));
     try t.expectEqual(first, try run.restore(plan, &frozen));
-    try t.expectEqualSlices(u8, &fixture(cut_hex), try run.freeze(plan, try run.restore(plan, &frozen), &frozen));
+    try t.expectEqualSlices(
+        u8,
+        &fixture(cut_hex),
+        try run.freeze(plan, try run.restore(plan, &frozen), &frozen),
+    );
     for (model.states, 0..) |state, i| {
         const cut = try run.enter(plan, .{ .identity = expected, .class = @intCast(i) });
         try t.expectEqual(state, try run.view(plan, cut));
@@ -68,8 +78,14 @@ test "PRAX runtime and cut agree with independent byte fixtures and detach from 
             const edge = model.edges[i * model.action_count + action];
             const result = try run.step(plan, cut, @intCast(action));
             try t.expectEqual(edge.output, result.output);
-            try t.expectEqual(try run.enter(plan, .{ .identity = expected, .class = edge.target }), result.cut);
-            try t.expectEqual(result.cut, try run.restore(plan, try run.freeze(plan, result.cut, &frozen)));
+            try t.expectEqual(
+                try run.enter(plan, .{ .identity = expected, .class = edge.target }),
+                result.cut,
+            );
+            try t.expectEqual(
+                result.cut,
+                try run.restore(plan, try run.freeze(plan, result.cut, &frozen)),
+            );
         }
     }
 }
@@ -103,7 +119,9 @@ test "reject all proper prefixes, trailing octets and one-bit changes" {
         try t.expectError(error.Malformed, run.restore(plan, cut[0..i]));
         for (0..8) |bit| {
             cut[i] ^= @as(u8, 1) << @intCast(bit);
-            if (run.restore(plan, cut[0 .. cut.len - 1])) |_| return error.AcceptedMutation else |_| {}
+            if (run.restore(plan, cut[0 .. cut.len - 1])) |_| {
+                return error.AcceptedMutation;
+            } else |_| {}
             cut[i] ^= @as(u8, 1) << @intCast(bit);
         }
     }
@@ -171,7 +189,10 @@ test "equal dimensions do not transfer a class between runtime identities" {
     changed_edges[3].output += 1;
     var changed_model = model;
     changed_model.edges = &changed_edges;
-    for ([_]d.Machine{ model, changed_model }, [_][32]u8{ @splat(0x42), binding }) |table, promise| {
+    for (
+        [_]d.Machine{ model, changed_model },
+        [_][32]u8{ @splat(0x42), binding },
+    ) |table, promise| {
         const other_id = try check.identity(table, promise);
         const bytes = try check.encode(t.allocator, table, promise);
         defer t.allocator.free(bytes);
@@ -199,8 +220,12 @@ test "invalid models, short writes and overlapping table storage preserve prior 
     const plan = try check.admit(t.allocator, &fixture(model_hex), id, .{});
     defer plan.deinit();
     const cut = try run.enter(plan, .{ .identity = id, .class = 0 });
-    for (0..size) |len| try t.expectError(error.ShortOutput, check.encodeInto(model, binding, out[0..len]));
-    for (0..run.cut_size) |len| try t.expectError(error.ShortOutput, run.freeze(plan, cut, out[0..len]));
+    for (0..size) |len| {
+        try t.expectError(error.ShortOutput, check.encodeInto(model, binding, out[0..len]));
+    }
+    for (0..run.cut_size) |len| {
+        try t.expectError(error.ShortOutput, run.freeze(plan, cut, out[0..len]));
+    }
     var bad = model;
     bad.states = &.{};
     try t.expectError(error.EmptyMachine, check.encodeInto(bad, binding, &out));
@@ -261,7 +286,10 @@ test "reject over-budget runtimes before allocation and clean up partial allocat
         .{ .max_states = model.states.len - 1 },
         .{ .max_edges = model.edges.len - 1 },
     }) |limits| {
-        try t.expectError(error.LimitExceeded, check.admit(t.failing_allocator, &bytes, id, limits));
+        try t.expectError(
+            error.LimitExceeded,
+            check.admit(t.failing_allocator, &bytes, id, limits),
+        );
     }
     var oversized = bytes;
     std.mem.writeInt(u64, oversized[84..92], std.math.maxInt(u32), .little);

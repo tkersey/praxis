@@ -158,7 +158,12 @@ pub fn separate(left: u8, right: u8, execute: bool, amend: bool) ?Separator {
         const b = signature(right, m, execute);
         for (a, b, ids) |u, v, y| {
             if (u == v) continue;
-            const reply: ?u8 = if (u == 0 or v == 0) null else if ((u - 1) >> 1 != (v - 1) >> 1) 0 else 1;
+            const reply: ?u8 = if (u == 0 or v == 0)
+                null
+            else if ((u - 1) >> 1 != (v - 1) >> 1)
+                0
+            else
+                1;
             return .{ .additions = m, .policy = y, .reply = reply };
         }
     }
@@ -334,7 +339,12 @@ test "proposal races preserve the prospective argument and recompute eligibility
     try equal(128, newly_eligible);
 }
 
-pub fn scoped(handlers: [3]u2, outer: bool, show_receiver: bool, history: []const u16) struct { phase: u16, output: u32 } {
+pub fn scoped(
+    handlers: [3]u2,
+    outer: bool,
+    show_receiver: bool,
+    history: []const u16,
+) struct { phase: u16, output: u32 } {
     for (history, 0..) |choice, i| {
         if (choice > 1) continue;
         for (history[i + 1 ..], i + 1..) |perform, j| {

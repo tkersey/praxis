@@ -20,6 +20,12 @@ test "a second build can replace a fixture while the first is reading it" {
     const current = try tmp.dir.openFile(io, "runtime", .{});
     defer current.close(io);
     var buf: [16]u8 = undefined;
-    try std.testing.expectEqualStrings("original", buf[0..try prior.readPositionalAll(io, &buf, 0)]);
-    try std.testing.expectEqualStrings("next", buf[0..try current.readPositionalAll(io, &buf, 0)]);
+    try std.testing.expectEqualStrings(
+        "original",
+        buf[0..try prior.readPositionalAll(io, &buf, 0)],
+    );
+    try std.testing.expectEqualStrings(
+        "next",
+        buf[0..try current.readPositionalAll(io, &buf, 0)],
+    );
 }

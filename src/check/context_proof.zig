@@ -22,7 +22,12 @@ const Rows = struct {
         const bytes = try alloc.alloc(u8, @intCast(size));
         const slots = std.mem.bytesAsSlice(u32, bytes[0..@intCast(index_size)]);
         @memset(slots, 0);
-        return .{ .bytes = bytes, .slots = slots, .keys = bytes[@intCast(index_size)..], .width = width };
+        return .{
+            .bytes = bytes,
+            .slots = slots,
+            .keys = bytes[@intCast(index_size)..],
+            .width = width,
+        };
     }
 
     fn row(self: Rows, i: usize) []u8 {
@@ -61,7 +66,13 @@ fn edges(m: d.Machine, id: usize) []const d.Edge {
     return m.edges[id * m.action_count ..][0..m.action_count];
 }
 
-fn simulate(alloc: Allocator, source: Late, machine: d.Machine, classes: []const u32, limits: *Limits) !usize {
+fn simulate(
+    alloc: Allocator,
+    source: Late,
+    machine: d.Machine,
+    classes: []const u32,
+    limits: *Limits,
+) !usize {
     const open = classes[0 .. classes.len - 1];
     const terminal = machine.states.len - 1;
     if (classes[open.len] != terminal) return invalid;
@@ -106,7 +117,15 @@ fn signature(machine: d.Machine, id: usize, key: []u8) void {
     const after_a = edges(machine, a);
     const after_b = edges(machine, b);
     var bit: usize = 0;
-    for ([_]usize{ id, a, b, after_a[0].target, after_a[1].target, after_b[0].target, after_b[1].target }) |suffix| {
+    for ([_]usize{
+        id,
+        a,
+        b,
+        after_a[0].target,
+        after_a[1].target,
+        after_b[0].target,
+        after_b[1].target,
+    }) |suffix| {
         for (edges(machine, suffix)[2..]) |edge| {
             if (edge.output == 2) key[bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
             bit += 1;
@@ -139,7 +158,11 @@ fn separate(alloc: Allocator, machine: d.Machine, limits: *Limits) !usize {
         keys.width = 3 * @sizeOf(u32);
         for (next, 0..) |*label, i| {
             const actions = edges(machine, i);
-            const key = [_]u32{ current[i], current[actions[0].target], current[actions[1].target] };
+            const key = [_]u32{
+                current[i],
+                current[actions[0].target],
+                current[actions[1].target],
+            };
             @memcpy(keys.row(keys.count), std.mem.asBytes(&key));
             label.* = try keys.intern(limits);
         }
@@ -149,16 +172,33 @@ fn separate(alloc: Allocator, machine: d.Machine, limits: *Limits) !usize {
     return storage.len + keys.bytes.len;
 }
 
-pub fn verifyLate(alloc: Allocator, source: Late, machine: d.Machine, classes: []const u32, limits: *Limits) !usize {
+pub fn verifyLate(
+    alloc: Allocator,
+    source: Late,
+    machine: d.Machine,
+    classes: []const u32,
+    limits: *Limits,
+) !usize {
     try limits.charge(1);
     source.validate() catch return invalid;
-    if (machine.action_count != source.tables.len + 2 or classes.len < 2 or classes.len > std.math.maxInt(u32)) return invalid;
+    if (machine.action_count != source.tables.len + 2 or
+        classes.len < 2 or
+        classes.len > std.math.maxInt(u32))
+    {
+        return invalid;
+    }
     if (machine.states.len < 2 or machine.states.len > classes.len) return invalid;
     if (machine.edges.len != @as(u64, machine.states.len) * machine.action_count) return invalid;
-    if (classes.len > limits.max_states or @as(u64, classes.len) * machine.action_count > limits.max_edges) return error.Exhausted;
+    if (classes.len > limits.max_states or
+        @as(u64, classes.len) * machine.action_count > limits.max_edges)
+    {
+        return error.Exhausted;
+    }
     for (machine.states, 0..) |state, i| {
         try limits.charge(1);
-        if (state.view != 0 or state.sort != @intFromBool(i == machine.states.len - 1)) return invalid;
+        if (state.view != 0 or state.sort != @intFromBool(i == machine.states.len - 1)) {
+            return invalid;
+        }
     }
     const replay = try simulate(alloc, source, machine, classes, limits);
     const refinement = try separate(alloc, machine, limits);

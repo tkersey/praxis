@@ -20,5 +20,10 @@ pub fn main(init: std.process.Init) !void {
 
     var first: [p.run.cut_size]u8 = undefined;
     var second: [p.run.cut_size]u8 = undefined;
-    try publish(init.io, std.Io.Dir.cwd(), args[1], &.{ try ab.freeze(&first), try ba.freeze(&second), image.bytes });
+    try publish(
+        init.io,
+        std.Io.Dir.cwd(),
+        args[1],
+        &.{ try ab.freeze(&first), try ba.freeze(&second), image.bytes },
+    );
 }

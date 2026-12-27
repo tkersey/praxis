@@ -21,7 +21,17 @@ pub const Promise = struct {
         return 6 + 3 * @as(u32, r) + (if (shown) @as(u32, z) else 2);
     }
 };
-pub const Op = enum(u8) { reply = 1, zero = 2, one = 3, first = 4, second = 5, negate = 6, xor_bits = 7, both = 8, either = 9 };
+pub const Op = enum(u8) {
+    reply = 1,
+    zero = 2,
+    one = 3,
+    first = 4,
+    second = 5,
+    negate = 6,
+    xor_bits = 7,
+    both = 8,
+    either = 9,
+};
 pub const max_ops = 64;
 pub const Error = error{ InvalidTerm, InvalidBinding };
 pub const Term = struct {
@@ -35,7 +45,8 @@ pub const Term = struct {
         return term;
     }
     pub fn xor() Term {
-        return init(&.{ .reply, .first, .reply, .second, .xor_bits }) catch unreachable;
+        return comptime init(&.{ .reply, .first, .reply, .second, .xor_bits }) catch
+            @compileError("invalid Term.xor");
     }
     pub fn validate(self: *const Term) Error!void {
         if (self.len > max_ops) return error.InvalidTerm;
@@ -156,7 +167,9 @@ pub fn derive(term: Term) Error!Port {
     var port: Port = undefined;
     for (0..16) |i| {
         const row = stack[0] >> @intCast(2 * i);
-        port.demands[i / 4][i % 4] = (@as(u8, 1) << @intCast(row & 1)) | (@as(u8, 4) << @intCast((row >> 1) & 1));
+        const low = @as(u8, 1) << @intCast(row & 1);
+        const high = @as(u8, 4) << @intCast((row >> 1) & 1);
+        port.demands[i / 4][i % 4] = low | high;
     }
     return port;
 }
@@ -228,7 +241,13 @@ pub const Scope = struct {
     pub fn binding(self: Scope) [32]u8 {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("Praxis/Scope/1");
-        hash.update(&.{ self.handlers[0], self.handlers[1], self.handlers[2], @intFromBool(self.target == .outer), @intFromBool(self.show_receiver) });
+        hash.update(&.{
+            self.handlers[0],
+            self.handlers[1],
+            self.handlers[2],
+            @intFromBool(self.target == .outer),
+            @intFromBool(self.show_receiver),
+        });
         return hash.finalResult();
     }
 };

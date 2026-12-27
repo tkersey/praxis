@@ -76,7 +76,10 @@ fn checkRows(n: usize, result: q.Result, actions: usize) !void {
 test "all permission tables, idempotent edits, row labels and refinements" {
     const counts = [_][]const u32{ &.{4}, &.{ 10, 16 }, &.{ 28, 55, 64 }, &.{ 82, 190, 244, 256 } };
     for (counts, 1..) |expected, n| {
-        for ([_]amendments.Mode{ .inspect, .remove, .edit }, [_]usize{ 0, 2 * n, 4 * n }) |mode, actions| {
+        for (
+            [_]amendments.Mode{ .inspect, .remove, .edit },
+            [_]usize{ 0, 2 * n, 4 * n },
+        ) |mode, actions| {
             var result = try amendments.compile(alloc, @intCast(n), mode, .{});
             defer result.deinit();
             const rounds = if (mode == .edit) expected else expected[0..1];
@@ -101,10 +104,18 @@ test "each strict refinement first separates exactly the pairs at that distance"
             for (result.classes[0..y], 0..) |left, x| {
                 const added = leastAdditions(n, x, y);
                 const distance = @popCount(added);
-                for (result.rounds, 0..) |round, i| try equal(i < distance, round.classes[x] == round.classes[y]);
+                for (result.rounds, 0..) |round, i| {
+                    try equal(i < distance, round.classes[x] == round.classes[y]);
+                }
                 if (distance == 0) continue;
                 var memory = std.heap.FixedBufferAllocator.init(&buffer);
-                var w = (try q.separate(memory.allocator(), result.machine, left, right, .{})) orelse return error.MissingWitness;
+                var w = (try q.separate(
+                    memory.allocator(),
+                    result.machine,
+                    left,
+                    right,
+                    .{},
+                )) orelse return error.MissingWitness;
                 defer w.deinit();
                 try equal(distance, w.actions.len);
                 var atoms = added;
@@ -156,7 +167,9 @@ test "fixed demand probes require twice the reply count even with compressed sto
                 const policy = graph(n, f);
                 for (0..2 * n) |i| {
                     if (policy & bit(i) == 0) continue;
-                    if (probe & policy == probe and probe & (policy & ~bit(i)) != probe) covered += 1;
+                    if (probe & policy == probe and probe & (policy & ~bit(i)) != probe) {
+                        covered += 1;
+                    }
                 }
             }
             const k = @popCount(probe);
@@ -220,10 +233,19 @@ test "admission compares every source member, action, target and class" {
     changed.action_count = 0;
     try expectError(error.InvalidCertificate, q.verify(changed, result.machine, result.classes));
     try expectError(error.InvalidCertificate, q.verify(source, source, result.classes));
-    try expectError(error.InvalidCertificate, q.verify(source, result.machine, result.classes[0..5]));
-    try expectError(error.InvalidCertificate, q.verify(source, result.machine, &.{ 0, 1, 2, 3, 4, 6 }));
+    try expectError(
+        error.InvalidCertificate,
+        q.verify(source, result.machine, result.classes[0..5]),
+    );
+    try expectError(
+        error.InvalidCertificate,
+        q.verify(source, result.machine, &.{ 0, 1, 2, 3, 4, 6 }),
+    );
     try expectError(error.InvalidMachine, q.separate(alloc, source, 6, 0, .{}));
-    try expectError(error.InvalidMachine, q.minimize(alloc, .{ .action_count = 0, .states = &.{}, .edges = &.{} }, .{}));
+    try expectError(
+        error.InvalidMachine,
+        q.minimize(alloc, .{ .action_count = 0, .states = &.{}, .edges = &.{} }, .{}),
+    );
 }
 
 test "exhaustion cannot stand in for equivalence or a completed quotient" {
@@ -241,10 +263,19 @@ test "exhaustion cannot stand in for equivalence or a completed quotient" {
     }
     try expectError(error.Exhausted, q.separate(alloc, source, 0, 1, .{ .max_pairs = 1 }));
     const three_rounds = 3 * (@sizeOf(q.Round) + states.len * @sizeOf(u32));
-    try expectError(error.Exhausted, q.minimize(alloc, source, .{ .max_proof_bytes = three_rounds - 1 }));
+    try expectError(
+        error.Exhausted,
+        q.minimize(alloc, source, .{ .max_proof_bytes = three_rounds - 1 }),
+    );
     var exact = try q.minimize(alloc, source, .{ .max_proof_bytes = three_rounds });
     defer exact.deinit();
-    var witness = (try q.separate(alloc, source, 0, 1, .{ .max_pairs = 2, .max_proof_bytes = 4 })).?;
+    var witness = (try q.separate(
+        alloc,
+        source,
+        0,
+        1,
+        .{ .max_pairs = 2, .max_proof_bytes = 4 },
+    )).?;
     defer witness.deinit();
     try std.testing.expectEqualSlices(u16, &.{ 0, 0 }, witness.actions);
     try expectError(error.Exhausted, amendments.compile(alloc, 4, .edit, .{ .max_states = 255 }));
@@ -383,13 +414,17 @@ test "refinement can retry after any work cutoff and release a completed proof" 
     var storage: [2048]u8 align(8) = undefined;
     for (1..labels.len + 1) |n| {
         for (moves[0..n], 0..) |*edge, i| {
-            edge.* = .{ .output = @intFromBool(i == n - 1), .target = @intCast(@min(i + 1, n - 1)) };
+            edge.* = .{
+                .output = @intFromBool(i == n - 1),
+                .target = @intCast(@min(i + 1, n - 1)),
+            };
         }
         const raw = d.Machine{ .action_count = 1, .states = labels[0..n], .edges = moves[0..n] };
         const proof_bytes = n * (@sizeOf(q.Round) + n * @sizeOf(u32));
         var region = std.heap.FixedBufferAllocator.init(if (n == 2) storage[0..120] else &storage);
-        var work: u64 = 0;
-        while (true) : (work += 1) {
+        const work_limit_max: u64 = 100_000;
+        var converged = false;
+        for (0..work_limit_max) |work| {
             var result = q.minimize(region.allocator(), raw, .{
                 .max_work = work,
                 .max_proof_bytes = proof_bytes,
@@ -408,8 +443,10 @@ test "refinement can retry after any work cutoff and release a completed proof" 
             var again = try q.minimize(region.allocator(), raw, .{});
             again.deinit();
             try equal(0, region.end_index);
+            converged = true;
             break;
         }
+        try std.testing.expect(converged);
         for (1..5) |offset| {
             var prefixed = std.heap.FixedBufferAllocator.init(&storage);
             const prefix = try prefixed.allocator().alloc(u8, offset);
@@ -479,7 +516,13 @@ test "all 1728 binary labelled unary transducers on three states" {
                 const y = unaryTrace(raw, @intCast(j));
                 const common = std.mem.indexOfDiff(u32, &x, &y);
                 try equal(common == null, result.classes[i] == result.classes[j]);
-                if (try q.separate(memory.allocator(), raw, @intCast(i), @intCast(j), .{})) |witness| {
+                if (try q.separate(
+                    memory.allocator(),
+                    raw,
+                    @intCast(i),
+                    @intCast(j),
+                    .{},
+                )) |witness| {
                     var w = witness;
                     defer w.deinit();
                     const diff = common orelse return error.FalseSeparation;
@@ -499,12 +542,17 @@ test "equivalent cycles need at most one link per joined state" {
             const next = if (i < k) (i + 1) % k else k + (i + 1 - k) % (k + 1);
             edge.* = .{ .output = 0, .target = @intCast(next) };
         }
-        const machine = d.Machine{ .action_count = 1, .states = labels[0..n], .edges = moves[0..n] };
+        const machine = d.Machine{
+            .action_count = 1,
+            .states = labels[0..n],
+            .edges = moves[0..n],
+        };
         const limits = q.Limits{ .max_work = 32 * n, .max_pairs = n - 1, .max_proof_bytes = 4 * k };
         try expect(try q.separate(alloc, machine, 0, @intCast(k), limits) == null);
         moves[k - 1].output = 1;
         moves[2 * k - 1].output = 1;
-        var w = (try q.separate(alloc, machine, 0, @intCast(k), limits)) orelse return error.MissingWitness;
+        var w = (try q.separate(alloc, machine, 0, @intCast(k), limits)) orelse
+            return error.MissingWitness;
         defer w.deinit();
         try equal(2 * k, w.actions.len);
         for (w.actions) |action| try equal(0, action);

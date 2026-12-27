@@ -21,3 +21,25 @@ jobs:
           echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
       - run: zig build check test test-wasm --summary all
       - run: zig build test -Doptimize=ReleaseSafe --summary all
+  tiger-style:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned Zig
+        run: |
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o "$RUNNER_TEMP/zig.tar.xz"
+          cd "$RUNNER_TEMP"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  zig.tar.xz" | sha256sum -c -
+          tar -xf zig.tar.xz
+          echo "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Test TigerStyle runner
+        run: zig test tools/tiger_style.zig
+      - name: Enforce TigerStyle on committed Zig sources
+        env:
+          TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: zig run tools/tiger_style.zig -- audit --head "$TIGER_HEAD"

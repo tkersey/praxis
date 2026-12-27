@@ -54,7 +54,7 @@ fn enumerate(empty: Late, words: *Words) !void {
     }
 }
 
-test "§7.3 both prepend maps commute with every push and ordered regrouping preserves each selector" {
+test "§7.3 both prepend maps commute with pushes and ordered regrouping preserves each selector" {
     var tables: [256]u8 = undefined;
     for (&tables, 0..) |*table, i| table.* = @intCast(i);
     const plan = try compile(&tables);
@@ -136,7 +136,12 @@ const reject = std.testing.expectError;
 const Limits = p.data.DerivationLimits;
 
 test "§7.3 each of the two prepend equations can fail alone" {
-    for ([_]u8{ 3, 18 }, [_][]const u8{ "a", "b" }, [_][]const u8{ "b", "ba" }, [_][]const u8{ "a", "a" }) |id, x, v, y| {
+    for (
+        [_]u8{ 3, 18 },
+        [_][]const u8{ "a", "b" },
+        [_][]const u8{ "b", "ba" },
+        [_][]const u8{ "a", "a" },
+    ) |id, x, v, y| {
         const plan = try compile(&.{id});
         defer plan.deinit();
         const empty = Late.initial(plan);
@@ -152,7 +157,11 @@ test "§7.3 each of the two prepend equations can fail alone" {
 
 fn pure(ids: []const u8) !*const p.run.context.LatePlan {
     var budget = Limits{};
-    var image = try p.compiler.context.compileLate(alloc, .{ .controls = 1, .tables = ids }, &budget);
+    var image = try p.compiler.context.compileLate(
+        alloc,
+        .{ .controls = 1, .tables = ids },
+        &budget,
+    );
     defer image.deinit();
     return p.run.context.admitLate(alloc, image.bytes, image.expected, .{});
 }
@@ -226,8 +235,21 @@ test "§10.3 index allocation, expiration and exact work limits leave the input 
     var stopped = std.atomic.Value(bool).init(true);
     var cancelled = Limits{ .expired = &stopped };
     try reject(error.Exhausted, plan.prepareJoin(alloc, &cancelled));
-    var exact = Limits{ .max_states = 9, .max_edges = 18, .max_proof_bytes = retained, .max_frontier_bytes = 108, .max_work = 65 };
-    inline for (.{ "max_states", "max_edges", "max_frontier_bytes", "max_work", "max_proof_bytes" }) |field| {
+    var exact = Limits{
+        .max_states = 9,
+        .max_edges = 18,
+        .max_proof_bytes = retained,
+        .max_frontier_bytes = 108,
+        .max_work = 65,
+    };
+    const fields = .{
+        "max_states",
+        "max_edges",
+        "max_frontier_bytes",
+        "max_work",
+        "max_proof_bytes",
+    };
+    inline for (fields) |field| {
         var short = exact;
         @field(short, field) -= 1;
         try reject(error.Exhausted, plan.prepareJoin(alloc, &short));
@@ -251,9 +273,23 @@ test "§7.3 reject unreachable classes and a different graph with the same bindi
     const end = p.data.Edge{ .target = 2, .output = 3 };
     const stay = p.data.Edge{ .target = 0, .output = 0 };
     const next = p.data.Edge{ .target = 1, .output = 0 };
-    var rows = [_]p.data.Edge{ next, stay, .{ .target = 2, .output = 1 }, next, next, .{ .target = 2, .output = 2 }, end, end, end };
+    var rows = [_]p.data.Edge{
+        next,
+        stay,
+        .{ .target = 2, .output = 1 },
+        next,
+        next,
+        .{ .target = 2, .output = 2 },
+        end,
+        end,
+        end,
+    };
     const machine = p.data.Machine{
-        .states = &.{ .{ .sort = 0, .view = 0 }, .{ .sort = 0, .view = 0 }, .{ .sort = 1, .view = 0 } },
+        .states = &.{
+            .{ .sort = 0, .view = 0 },
+            .{ .sort = 0, .view = 0 },
+            .{ .sort = 1, .view = 0 },
+        },
         .action_count = 3,
         .edges = &rows,
     };

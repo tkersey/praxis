@@ -17,7 +17,9 @@ const Rows = struct {
             var target: [4]u64 = undefined;
             for (demands, 0..) |demand, y| target[y] = demand;
             const cover = (try factor.lift(&.{ 1, 2, 4, 8 }, &target)).exact;
-            for (0..16) |s| rows.menus[x * 16 + s] = @intCast(try factor.answers(s, cover.groups()));
+            for (0..16) |s| {
+                rows.menus[x * 16 + s] = @intCast(try factor.answers(s, cover.groups()));
+            }
             for (cover.groups(), 0..) |group, y| {
                 rows.outputs[x][y] = .{ @truncate(group >> 1), @truncate(group >> 3) };
             }
@@ -26,7 +28,14 @@ const Rows = struct {
     }
 };
 
-fn active(row: []d.Edge, here: u32, choice: u16, receipts: [2]u32, terminals: u32, consumed: ?u1) void {
+fn active(
+    row: []d.Edge,
+    here: u32,
+    choice: u16,
+    receipts: [2]u32,
+    terminals: u32,
+    consumed: ?u1,
+) void {
     for (row, 0..) |*edge, a| {
         if (a < 4) {
             edge.* = .{ .target = here, .output = if (a == choice) 1 else 3 };
@@ -40,7 +49,12 @@ fn active(row: []d.Edge, here: u32, choice: u16, receipts: [2]u32, terminals: u3
     }
 }
 
-pub fn lower(alloc: std.mem.Allocator, term: law.Term, promise: law.Promise, budget: *q.Limits) !q.Result {
+pub fn lower(
+    alloc: std.mem.Allocator,
+    term: law.Term,
+    promise: law.Promise,
+    budget: *q.Limits,
+) !q.Result {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
     var result = try emitMachine(&workspace, term, promise, budget);
@@ -48,7 +62,49 @@ pub fn lower(alloc: std.mem.Allocator, term: law.Term, promise: law.Promise, bud
     return result;
 }
 
-fn emitMachine(workspace: *Workspace, term: law.Term, promise: law.Promise, budget: *q.Limits) !q.Result {
+fn populateArmed(
+    states: []d.State,
+    edges: []d.Edge,
+    actions: usize,
+    armed: u32,
+    terminal: u32,
+    choice: u16,
+    outputs: [2]u1,
+    promise: law.Promise,
+) void {
+    const receipts = [2]u32{
+        promise.receipt(0, outputs[0]),
+        promise.receipt(1, outputs[1]),
+    };
+    states[armed] = .{ .sort = 1, .view = 16 };
+    active(
+        edges[@as(usize, armed) * actions ..][0..actions],
+        armed,
+        choice,
+        receipts,
+        terminal,
+        null,
+    );
+    for (0..2) |r| {
+        const done = terminal + @as(u32, @intCast(r));
+        states[done] = .{ .sort = 2, .view = 17 };
+        active(
+            edges[@as(usize, done) * actions ..][0..actions],
+            done,
+            choice,
+            receipts,
+            terminal,
+            @intCast(r),
+        );
+    }
+}
+
+fn emitMachine(
+    workspace: *Workspace,
+    term: law.Term,
+    promise: law.Promise,
+    budget: *q.Limits,
+) !q.Result {
     const rows = try Rows.lower(term, budget);
     const actions = promise.profile.actionCount();
     var armed_count: u32 = 0;
@@ -80,15 +136,16 @@ fn emitMachine(workspace: *Workspace, term: law.Term, promise: law.Promise, budg
                     continue;
                 }
                 edge.* = .{ .target = armed, .output = 1 };
-                const outputs = rows.outputs[i / 16][a];
-                const receipts = [2]u32{ promise.receipt(0, outputs[0]), promise.receipt(1, outputs[1]) };
-                states[armed] = .{ .sort = 1, .view = 16 };
-                active(edges[armed * actions ..][0..actions], armed, @intCast(a), receipts, terminal, null);
-                for (0..2) |r| {
-                    const done = terminal + @as(u32, @intCast(r));
-                    states[done] = .{ .sort = 2, .view = 17 };
-                    active(edges[done * actions ..][0..actions], done, @intCast(a), receipts, terminal, @intCast(r));
-                }
+                populateArmed(
+                    states,
+                    edges,
+                    actions,
+                    armed,
+                    terminal,
+                    @intCast(a),
+                    rows.outputs[i / 16][a],
+                    promise,
+                );
                 armed += 1;
                 terminal += 2;
             } else if (a < 10) {
@@ -100,7 +157,11 @@ fn emitMachine(workspace: *Workspace, term: law.Term, promise: law.Promise, budg
         }
     }
     if (armed != terminal_base or terminal != count) return error.InvalidMachine;
-    return q.minimizeWithin(workspace.allocator(), .{ .states = states, .edges = edges, .action_count = actions }, budget);
+    return q.minimizeWithin(
+        workspace.allocator(),
+        .{ .states = states, .edges = edges, .action_count = actions },
+        budget,
+    );
 }
 
 pub fn scoped(alloc: std.mem.Allocator, source: law.Scope, budget: *q.Limits) !q.Result {
@@ -114,8 +175,15 @@ pub fn scoped(alloc: std.mem.Allocator, source: law.Scope, budget: *q.Limits) !q
         rows[i] = .{ .sort = state.phase(), .view = 0 };
         for (actions, 0..) |action, j| {
             const step = source.advance(state, action);
-            edges[i * actions.len + j] = .{ .target = @backingInt(step.state), .output = step.output };
+            edges[i * actions.len + j] = .{
+                .target = @backingInt(step.state),
+                .output = step.output,
+            };
         }
     }
-    return q.minimizeWithin(alloc, .{ .states = &rows, .action_count = actions.len, .edges = &edges }, budget);
+    return q.minimizeWithin(
+        alloc,
+        .{ .states = &rows, .action_count = actions.len, .edges = &edges },
+        budget,
+    );
 }

@@ -41,7 +41,11 @@ test "§7.2 reachable redundant table 1 simulates but cannot certify minimality"
     const one = d.Edge{ .output = 0, .target = 1 };
     const no = d.Edge{ .output = 1, .target = 2 };
     const stop = d.Edge{ .output = 3, .target = 2 };
-    const raw = d.Machine{ .states = &.{ open, open, done }, .action_count = 3, .edges = &.{ one, zero, no, zero, zero, no, stop, stop, stop } };
+    const raw = d.Machine{
+        .states = &.{ open, open, done },
+        .action_count = 3,
+        .edges = &.{ one, zero, no, zero, zero, no, stop, stop, stop },
+    };
     const source = Source{ .tables = &.{1} };
     const identity = [_]u32{ 0, 1, 2 };
     try p.quotient.verify(raw, raw, &identity);
@@ -50,27 +54,48 @@ test "§7.2 reachable redundant table 1 simulates but cannot certify minimality"
     var minimum = try p.quotient.minimize(alloc, raw, .{});
     defer minimum.deinit();
     try verify(alloc, source, minimum.machine, minimum.classes, &limits);
-    try reject(error.InvalidCertificate, verify(alloc, source, minimum.machine, &.{ 1, 0, 1 }, &limits));
-    try reject(error.InvalidCertificate, verify(alloc, source, minimum.machine, &.{ 0, 1 }, &limits));
-    try reject(error.InvalidCertificate, verify(alloc, source, minimum.machine, &.{ 0, 0, 0, 1 }, &limits));
-    try reject(error.InvalidCertificate, verify(alloc, .{ .tables = &.{193} }, minimum.machine, minimum.classes, &limits));
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, source, minimum.machine, &.{ 1, 0, 1 }, &limits),
+    );
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, source, minimum.machine, &.{ 0, 1 }, &limits),
+    );
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, source, minimum.machine, &.{ 0, 0, 0, 1 }, &limits),
+    );
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, .{ .tables = &.{193} }, minimum.machine, minimum.classes, &limits),
+    );
     var wrong = minimum.machine;
     var changed = wrong.edges[0..6].*;
     wrong.edges = &changed;
     for (&changed) |*edge| {
         const old = edge.*;
         edge.target ^= 1;
-        try reject(error.InvalidCertificate, verify(alloc, source, wrong, minimum.classes, &limits));
+        try reject(
+            error.InvalidCertificate,
+            verify(alloc, source, wrong, minimum.classes, &limits),
+        );
         edge.* = old;
         edge.output ^= 1;
-        try reject(error.InvalidCertificate, verify(alloc, source, wrong, minimum.classes, &limits));
+        try reject(
+            error.InvalidCertificate,
+            verify(alloc, source, wrong, minimum.classes, &limits),
+        );
         edge.* = old;
     }
     changed[0].target = 1;
     const binding = try source.binding();
     const bytes = try p.check.encode(alloc, wrong, binding);
     defer alloc.free(bytes);
-    try reject(error.InvalidLatePlan, p.run.context.admitLate(alloc, bytes, try p.check.identity(wrong, binding), .{}));
+    try reject(
+        error.InvalidLatePlan,
+        p.run.context.admitLate(alloc, bytes, try p.check.identity(wrong, binding), .{}),
+    );
 }
 
 fn issueAndRead(a: std.mem.Allocator) !void {
@@ -128,9 +153,19 @@ test "§10.3 all passes share the remaining work and honor exact resource limits
     var cancelled = std.atomic.Value(bool).init(true);
     var stopped = d.DerivationLimits{ .expired = &cancelled };
     try reject(error.Exhausted, compile(alloc, example, &stopped));
-    inline for (.{ "max_states", "max_edges", "max_proof_bytes", "max_frontier_bytes", "max_work" }) |field| {
+    const fields = .{
+        "max_states",
+        "max_edges",
+        "max_proof_bytes",
+        "max_frontier_bytes",
+        "max_work",
+    };
+    inline for (fields) |field| {
         var low: u64 = 0;
-        var high: u64 = if (comptime std.mem.eql(u8, field, "max_work")) used else @field(limits, field);
+        var high: u64 = if (comptime std.mem.eql(u8, field, "max_work"))
+            used
+        else
+            @field(limits, field);
         while (high - low > 1) {
             const mid = low + (high - low) / 2;
             var trial = d.DerivationLimits{};
@@ -152,8 +187,12 @@ test "§10.3 all passes share the remaining work and honor exact resource limits
         try std.testing.expectEqualSlices(u8, image.bytes, same.bytes);
         try equal(used, before - at.max_work);
         try equal(image.report, same.report);
-        if (comptime std.mem.eql(u8, field, "max_frontier_bytes")) try equal(high, image.report.frontier_bytes);
-        if (comptime std.mem.eql(u8, field, "max_proof_bytes")) try equal(high, image.report.proof_bytes);
+        if (comptime std.mem.eql(u8, field, "max_frontier_bytes")) {
+            try equal(high, image.report.frontier_bytes);
+        }
+        if (comptime std.mem.eql(u8, field, "max_proof_bytes")) {
+            try equal(high, image.report.proof_bytes);
+        }
         var short = d.DerivationLimits{};
         @field(short, field) = @intCast(low);
         try reject(error.Exhausted, compile(alloc, example, &short));

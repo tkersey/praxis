@@ -35,8 +35,12 @@ const Scratch = struct {
 test "§2.6 selected events retain commitments, wildcards, evidence and unresolved work" {
     var moves = [_]s.Move{ move(alice, 7, 2), move(bob, 0, 2) };
     const nodes = [_]s.Node{
-        .success,                          .failure,                          .unresolved,
-        choose(1, &.{ node(0), node(2) }), choose(0, &.{ node(3), node(1) }), .{ .all = &.{ node(4), node(4) } },
+        .success,
+        .failure,
+        .unresolved,
+        choose(1, &.{ node(0), node(2) }),
+        choose(0, &.{ node(3), node(1) }),
+        .{ .all = &.{ node(4), node(4) } },
     };
     const game = s.Game{ .moves = &moves, .nodes = &nodes };
     var scratch: Scratch = .{};
@@ -49,7 +53,11 @@ test "§2.6 selected events retain commitments, wildcards, evidence and unresolv
     try equal(2, first.checked.len);
     const complete = try game.enumerate(work, &results);
     try equal(.partial, complete.status());
-    try std.testing.expectEqualSlices(s.Verdict, &.{ .success, .failure, .unresolved, .failure }, complete.checked);
+    try std.testing.expectEqualSlices(
+        s.Verdict,
+        &.{ .success, .failure, .unresolved, .failure },
+        complete.checked,
+    );
     try equal(.failure, try game.inspect(1, work));
     try expect(work.nodes[4].reached and work.nodes[1].reached);
     try expect(!work.nodes[3].reached and !work.bindings[1].reached);
@@ -61,7 +69,10 @@ test "§2.6 selected events retain commitments, wildcards, evidence and unresolv
     try equal(.exact, restricted.status());
     try std.testing.expectEqualSlices(s.Verdict, &.{ .failure, .failure }, restricted.checked);
     try expectError(error.InvalidProgram, game.inspect(2, work));
-    const both = s.Game{ .moves = &.{}, .nodes = &.{ .failure, .unresolved, .{ .all = &.{ node(1), node(0) } } } };
+    const both = s.Game{
+        .moves = &.{},
+        .nodes = &.{ .failure, .unresolved, .{ .all = &.{ node(1), node(0) } } },
+    };
     try equal(.failure, try both.inspect(0, work));
 }
 
@@ -199,7 +210,9 @@ fn play(
     right: []const s.Local,
 ) ![2]u8 {
     var a = Player{ .view = w.a };
-    var b = Player{ .view = if (channel == .shared) w.b * 2 + @as(u8, @intFromBool(w.a == 2)) else w.b };
+    var b = Player{
+        .view = if (channel == .shared) w.b * 2 + @as(u8, @intFromBool(w.a == 2)) else w.b,
+    };
     if (schedule == .parked or schedule == .restored) {
         a = Player.restore(a.save());
         b = Player.restore(b.save());
@@ -219,7 +232,13 @@ fn play(
     return .{ try a.commit(left), y };
 }
 
-fn checkRound(worlds: []const World, side: usize, channel: Channel, total: u64, expected: usize) !void {
+fn checkRound(
+    worlds: []const World,
+    side: usize,
+    channel: Channel,
+    total: u64,
+    expected: usize,
+) !void {
     var tree: Round = .{};
     const game = tree.game(worlds, side, channel);
     var scratch: Scratch = .{};
@@ -263,7 +282,11 @@ fn checkRound(worlds: []const World, side: usize, channel: Channel, total: u64, 
         const uniform = s.Observation{ .allowed = policies[0..worlds.len], .goal = .one };
         const all = bit(worlds.len) - 1;
         const decision = try uniform.decide(all);
-        if (winners == 0) try equal(all, decision.conflict) else try equal(winners, @popCount(decision.menu));
+        if (winners == 0) {
+            try equal(all, decision.conflict);
+        } else {
+            try equal(winners, @popCount(decision.menu));
+        }
     }
 }
 
@@ -306,7 +329,9 @@ fn available(allowed: []const u64, worlds: u64) u64 {
 }
 
 test "E3 all 512 relations and five partitions agree on every program and minimal conflict" {
-    const partitions = [_][3]u8{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 } };
+    const partitions = [_][3]u8{
+        .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ 0, 1, 0 }, .{ 0, 1, 1 }, .{ 0, 1, 2 },
+    };
     const moves = [_]s.Move{ move(alice, 0, 3), move(alice, 1, 3), move(alice, 2, 3) };
     var solvable: usize = 0;
     var impossible: usize = 0;
@@ -334,7 +359,9 @@ test "E3 all 512 relations and five partitions agree on every program and minima
                         try expect(core != 0 and core & ~worlds == 0);
                         try equal(0, available(&allowed, core));
                         for (0..3) |w| {
-                            if (core & bit(w) != 0) try expect(available(&allowed, core ^ bit(w)) != 0);
+                            if (core & bit(w) != 0) {
+                                try expect(available(&allowed, core ^ bit(w)) != 0);
+                            }
                         }
                         product = 0;
                     },
@@ -371,7 +398,7 @@ test "E3 all 512 relations and five partitions agree on every program and minima
     try equal(1271, impossible);
 }
 
-test "§7.3 E3 retain all minimal permissions by price including adverse and inconclusive outcomes" {
+test "§7.3 E3 retain minimal permissions by price including adverse and inconclusive outcomes" {
     const problem = s.Observation{ .allowed = &.{ 6, 5, 3 }, .goal = .one };
     try equal(7, (try problem.decide(7)).conflict);
     for (0..3) |w| try equal(bit(w), (try problem.decide(7 ^ bit(w))).menu);
@@ -410,7 +437,8 @@ test "§7.3 E3 retain all minimal permissions by price including adverse and inc
     const sealed = try problem.plans(7, &.{}, 5, 1, &steps, &output);
     try equal(sealed.checked, sealed.total);
     try equal(0, sealed.alternatives.len);
-    try expectError(error.InvalidProbe, problem.derive(7, &.{.{ .outcomes = &.{ 1, 2 }, .price = 0 }}, 1, &steps));
+    const incomplete = [_]s.Probe{.{ .outcomes = &.{ 1, 2 }, .price = 0 }};
+    try expectError(error.InvalidProbe, problem.derive(7, &incomplete, 1, &steps));
     try expectError(error.InvalidProbe, problem.derive(7, &probes, 16, &steps));
     try expectError(error.InvalidObservation, problem.decide(8));
     try expectError(error.InsufficientSpace, problem.derive(7, &probes, 1, steps[0..7]));
@@ -431,7 +459,10 @@ test "§7.3 two active worlds always take four scratch entries" {
         try equal(1, plans.alternatives.len);
         try equal(s.Alternative{ .probes = 1, .cost = 7 }, plans.alternatives[0]);
         const short = steps[0..3];
-        try expectError(error.InsufficientSpace, problem.plans(active, &probes, 7, 2, short, &output));
+        try expectError(
+            error.InsufficientSpace,
+            problem.plans(active, &probes, 7, 2, short, &output),
+        );
         const cheap = try problem.plans(active, &probes, 6, 2, &steps, &output);
         try equal(.exact, cheap.status());
         try equal(0, cheap.alternatives.len);
@@ -550,7 +581,8 @@ test "§7.3 deciding the empty set needs no subset table writes" {
     try equal(.exact, all.status());
     try equal(s.Alternative{ .probes = 0, .cost = 0 }, all.alternatives[0]);
     for (steps) |step| try std.testing.expectEqualDeep(s.Step{ .menu = 42 }, step);
-    try expectError(error.InvalidProbe, problem.plans(3, &.{.{ .outcomes = &.{1}, .price = 1 }}, 1, 1, &steps, &output));
+    const incomplete = [_]s.Probe{.{ .outcomes = &.{1}, .price = 1 }};
+    try expectError(error.InvalidProbe, problem.plans(3, &incomplete, 1, 1, &steps, &output));
     try expectError(error.InsufficientSpace, problem.plans(3, &probes, 1, 1, steps[0..3], &output));
 }
 
@@ -675,7 +707,7 @@ test "§7.3 overlapping pairs exclude expensive probes and preserve the numeric 
     };
 }
 
-test "§7.3 interchangeable probes retain distinct choices without searching redundant combinations" {
+test "§7.3 interchangeable probes keep distinct choices without searching redundant combinations" {
     const problem = s.Observation{ .allowed = &.{ 1, 2, 4, 8 }, .goal = .full_menu };
     const pairs = [_]u64{ 5, 6, 9, 10 };
     var probes: [63]s.Probe = @splat(.{ .outcomes = &.{ 1, 14 }, .price = 1 });
@@ -712,7 +744,10 @@ test "§7.3 interchangeable probes retain distinct choices without searching red
         for ([_]usize{ 1, 0 }) |i| {
             var k = i;
             while (k < cap) : (k += 2) {
-                try equal(s.Alternative{ .probes = bit(2 + k / 2) | bit(i), .cost = 2 - i }, plans.alternatives[index]);
+                try equal(
+                    s.Alternative{ .probes = bit(2 + k / 2) | bit(i), .cost = 2 - i },
+                    plans.alternatives[index],
+                );
                 index += 1;
             }
         }
@@ -743,7 +778,11 @@ test "§7.3 interleaved substitutes enumerate every product in numeric order" {
     for ([_]u64{ cut, cut + 1, bit(probes.len) }) |limit| {
         const prefix = try problem.plans(127, &probes, 6, limit, &steps, &partial);
         try equal(cut, prefix.checked);
-        try std.testing.expectEqualSlices(s.Alternative, output[0..partial.len], prefix.alternatives);
+        try std.testing.expectEqualSlices(
+            s.Alternative,
+            output[0..partial.len],
+            prefix.alternatives,
+        );
     }
 }
 
@@ -807,11 +846,16 @@ test "§7.3 cheaper policies that use extra probes do not replace minimal triple
         @memset(probes[2 * i ..][0..2], .{ .price = 1, .outcomes = pair });
     }
     for (&answers, 0..) |*row, i| row.* = common ++ [_]u64{ left[i % 8], right[i / 8] };
-    for ([_]usize{ 16, probes.len }) |n| for ([_]enum { repeated, distinct, priced }{ .repeated, .distinct, .priced }) |variant| {
+    const Variant = enum { repeated, distinct, priced };
+    const variants = [_]Variant{ .repeated, .distinct, .priced };
+    for ([_]usize{ 16, probes.len }) |n| for (variants) |variant| {
         const priced = variant == .priced;
         for (0..3) |j| probes[2 * j + 1].price = if (priced) @intCast(1 + bit(j)) else 1;
-        for (probes[6..], &answers) |*probe, *row| probe.outcomes = if (variant == .repeated) &common else row;
-        const plans = try problem.plans(255, probes[0..n], if (priced) 10 else 3, bit(n), &steps, &output);
+        for (probes[6..], &answers) |*probe, *row| {
+            probe.outcomes = if (variant == .repeated) &common else row;
+        }
+        const max_cost: u64 = if (priced) 10 else 3;
+        const plans = try problem.plans(255, probes[0..n], max_cost, bit(n), &steps, &output);
         try equal(bit(n), plans.checked);
         try equal(output.len, plans.alternatives.len);
         for (plans.alternatives, 0..) |choice, i| {
@@ -840,7 +884,9 @@ test "§7.3 cheaper policies that use extra probes do not replace minimal triple
     var rows: [probes.len - 7][shared.len + 2]u64 = undefined;
     for (&rows, 0..) |*row, i| row.* = shared ++ [_]u64{ left[i % 8], right[i / 8] };
     for ([_]usize{ 15, 21, probes.len }) |n| {
-        for (probes[6 .. n - 1], rows[0 .. n - 7]) |*probe, *row| probe.* = .{ .price = 2, .outcomes = row };
+        for (probes[6 .. n - 1], rows[0 .. n - 7]) |*probe, *row| {
+            probe.* = .{ .price = 2, .outcomes = row };
+        }
         probes[n - 1] = .{ .price = 5, .outcomes = &shared };
         for ([_]usize{ n - 1, 6 }) |position| {
             std.mem.swap(s.Probe, &probes[n - 1], &probes[position]);
@@ -848,7 +894,10 @@ test "§7.3 cheaper policies that use extra probes do not replace minimal triple
             try equal(bit(n), plans.checked);
             try equal(output.len, plans.alternatives.len);
             for (plans.alternatives, [_]u64{ 21, 22, 25, 37, 26, 38, 41, 42 }) |choice, triple| {
-                try equal(s.Alternative{ .probes = triple, .cost = 3 + @popCount(triple & 42) }, choice);
+                try equal(
+                    s.Alternative{ .probes = triple, .cost = 3 + @popCount(triple & 42) },
+                    choice,
+                );
             }
             try expect(plans.visited <= n * n);
         }
@@ -927,14 +976,22 @@ test "§7.3 duplicating a conditional choice changes the output without repeatin
         try equal(count, plans.alternatives.len);
         for (plans.alternatives, 0..) |choice, i| {
             const start = width * (i / variants);
-            const expected = bit(start) | bit(start + 1 + i % left) | bit(start + 1 + left + i % variants / left);
+            const right_bit = bit(start + 1 + left + i % variants / left);
+            const expected = bit(start) | bit(start + 1 + i % left) | right_bit;
             try equal(s.Alternative{ .probes = expected, .cost = 5 }, choice);
         }
         if (width == 3) visits = plans.visited else try equal(visits, plans.visited);
         var partial: [output.len]s.Alternative = undefined;
         for (0..count) |cap| {
             const cut = output[cap].probes;
-            const prefix = try problem.plans(255, probes[0..n], 5, cut + 1, &steps, partial[0..cap]);
+            const prefix = try problem.plans(
+                255,
+                probes[0..n],
+                5,
+                cut + 1,
+                &steps,
+                partial[0..cap],
+            );
             try equal(cut, prefix.checked);
             try std.testing.expectEqualSlices(s.Alternative, output[0..cap], prefix.alternatives);
         }
@@ -963,8 +1020,64 @@ test "§7.3 affordable uses reached by a cheap probe do not erase a higher path 
     }
 }
 
+fn checkDisjointPairSearchCount(
+    problem: s.Observation,
+    probes: *[62]s.Probe,
+    outcomes: *[62][6]u64,
+    expensive: s.Probe,
+    nested: *[30]u64,
+    n: usize,
+) !void {
+    var steps: [512]s.Step = undefined;
+    var output: [31]s.Alternative = undefined;
+    const plans = try problem.plans(511, probes[0..n], 2, bit(n), &steps, &output);
+    try equal(.exact, plans.status());
+    try equal(n / 2, plans.alternatives.len);
+    for (plans.alternatives, 0..) |choice, i| {
+        try equal(s.Alternative{ .probes = 3 * bit(2 * i), .cost = 2 }, choice);
+    }
+    try expect(plans.visited <= n * n);
+    var repeated = probes.*;
+    for (repeated[0..n], outcomes[0..n]) |*probe, *row| {
+        row[5] = row[4];
+        probe.outcomes = row;
+    }
+    var other: [output.len]s.Alternative = undefined;
+    const duplicate = try problem.plans(511, repeated[0..n], 2, bit(n), &steps, &other);
+    try std.testing.expectEqualDeep(plans, duplicate);
+    for (outcomes[0..n], 0..) |*row, i| row[5] = row[0] | outcomes[i ^ 1][i % 2];
+    const mixed = try problem.plans(511, repeated[0..n], 2, bit(n), &steps, &other);
+    try equal(bit(n), mixed.checked);
+    try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, mixed.alternatives);
+    try expect(mixed.visited <= n * n);
+    var extended: [63]s.Probe = undefined;
+    @memcpy(extended[0..n], probes[0..n]);
+    extended[n] = expensive;
+    const priced = try problem.plans(511, extended[0 .. n + 1], 2, bit(n + 1), &steps, &other);
+    try equal(bit(n + 1), priced.checked);
+    try expect(priced.visited <= (n + 1) * (n + 1));
+    try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, priced.alternatives);
+    try compareFreeAnswers(probes[0..n]);
+    try compareRepeatedWorld(probes[0..n]);
+    extended[0].outcomes = nested;
+    for (0..2) |_| {
+        const redundant = try problem.plans(511, extended[0..n], 2, bit(n), &steps, &other);
+        try equal(bit(n), redundant.checked);
+        try expect(redundant.visited <= n * n);
+        try std.testing.expectEqualSlices(
+            s.Alternative,
+            plans.alternatives,
+            redundant.alternatives,
+        );
+        std.mem.swap(u64, &nested[4], &nested[nested.len - 1]);
+    }
+}
+
 test "§7.3 disjoint pair search preserves solutions across redundant and mixed outcomes" {
-    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, .goal = .full_menu };
+    const problem = s.Observation{
+        .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9 },
+        .goal = .full_menu,
+    };
     var probes: [62]s.Probe = undefined;
     var outcomes: [probes.len][6]u64 = undefined;
     var count: usize = 0;
@@ -1001,46 +1114,8 @@ test "§7.3 disjoint pair search preserves solutions across redundant and mixed 
     try equal(pairs.len, pair_count);
     try equal(nested.len, next);
     const expensive = s.Probe{ .outcomes = &pairs, .price = 2 };
-    var steps: [512]s.Step = undefined;
-    var output: [probes.len / 2]s.Alternative = undefined;
     for ([_]usize{ 16, probes.len }) |n| {
-        const plans = try problem.plans(511, probes[0..n], 2, bit(n), &steps, &output);
-        try equal(.exact, plans.status());
-        try equal(n / 2, plans.alternatives.len);
-        for (plans.alternatives, 0..) |choice, i| {
-            try equal(s.Alternative{ .probes = 3 * bit(2 * i), .cost = 2 }, choice);
-        }
-        try expect(plans.visited <= n * n);
-        var repeated = probes;
-        for (repeated[0..n], outcomes[0..n]) |*probe, *row| {
-            row[5] = row[4];
-            probe.outcomes = row;
-        }
-        var other: [output.len]s.Alternative = undefined;
-        const duplicate = try problem.plans(511, repeated[0..n], 2, bit(n), &steps, &other);
-        try std.testing.expectEqualDeep(plans, duplicate);
-        for (outcomes[0..n], 0..) |*row, i| row[5] = row[0] | outcomes[i ^ 1][i % 2];
-        const mixed = try problem.plans(511, repeated[0..n], 2, bit(n), &steps, &other);
-        try equal(bit(n), mixed.checked);
-        try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, mixed.alternatives);
-        try expect(mixed.visited <= n * n);
-        var extended: [probes.len + 1]s.Probe = undefined;
-        @memcpy(extended[0..n], probes[0..n]);
-        extended[n] = expensive;
-        const priced = try problem.plans(511, extended[0 .. n + 1], 2, bit(n + 1), &steps, &other);
-        try equal(bit(n + 1), priced.checked);
-        try expect(priced.visited <= (n + 1) * (n + 1));
-        try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, priced.alternatives);
-        try compareFreeAnswers(probes[0..n]);
-        try compareRepeatedWorld(probes[0..n]);
-        extended[0].outcomes = &nested;
-        for (0..2) |_| {
-            const redundant = try problem.plans(511, extended[0..n], 2, bit(n), &steps, &other);
-            try equal(bit(n), redundant.checked);
-            try expect(redundant.visited <= n * n);
-            try std.testing.expectEqualSlices(s.Alternative, plans.alternatives, redundant.alternatives);
-            std.mem.swap(u64, &nested[4], &nested[nested.len - 1]);
-        }
+        try checkDisjointPairSearchCount(problem, &probes, &outcomes, expensive, &nested, n);
     }
     var singleton: [8][2]u64 = undefined;
     var adaptive: [9]s.Probe = undefined;
@@ -1049,6 +1124,8 @@ test "§7.3 disjoint pair search preserves solutions across redundant and mixed 
         adaptive[i] = .{ .outcomes = answers, .price = 1 };
     }
     adaptive[8] = expensive;
+    var steps: [512]s.Step = undefined;
+    var output: [probes.len / 2]s.Alternative = undefined;
     const possible = try problem.plans(511, &adaptive, 3, bit(adaptive.len), &steps, &output);
     try equal(.exact, possible.status());
     try equal(1, possible.alternatives.len);
@@ -1056,7 +1133,10 @@ test "§7.3 disjoint pair search preserves solutions across redundant and mixed 
 }
 
 fn compareRepeatedWorld(pairs: []const s.Probe) !void {
-    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 9 }, .goal = .full_menu };
+    const problem = s.Observation{
+        .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 9 },
+        .goal = .full_menu,
+    };
     var probes: [63]s.Probe = undefined;
     var rows: [62][5]u64 = undefined;
     var free: [63]u64 = undefined;
@@ -1093,7 +1173,11 @@ test "equal menus still need different observations after distinct answers" {
         const problem = s.Observation{ .allowed = &.{ 1, 1, 2 }, .goal = goal };
         const plans = try problem.plans(7, &probes, 5, 4, &steps, &output);
         try equal(.exact, plans.status());
-        try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 3, .cost = 5 }}, plans.alternatives);
+        try std.testing.expectEqualSlices(
+            s.Alternative,
+            &.{.{ .probes = 3, .cost = 5 }},
+            plans.alternatives,
+        );
         const policy = try problem.policy(7, &probes, 3, &steps);
         try equal(1, (try policy.lookup(5)).probe.index);
         try equal(0, (try policy.lookup(6)).probe.index);
@@ -1101,7 +1185,10 @@ test "equal menus still need different observations after distinct answers" {
 }
 
 fn compareFreeAnswers(pairs: []const s.Probe) !void {
-    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, .goal = .full_menu };
+    const problem = s.Observation{
+        .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 },
+        .goal = .full_menu,
+    };
     var probes: [63]s.Probe = undefined;
     var rows: [62][5]u64 = undefined;
     var free: [64]u64 = undefined;
@@ -1333,9 +1420,16 @@ test "§7.3 mandatory free observations preserve exclusions and independent bran
         .{ .price = 1, .outcomes = &.{ 1, 2, 12 } },
         .{ .price = 1, .outcomes = &.{ 3, 4, 8 } },
     }, 1, 8, &scratch, &output);
-    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 7, .cost = 1 }}, policy.alternatives);
+    try std.testing.expectEqualSlices(
+        s.Alternative,
+        &.{.{ .probes = 7, .cost = 1 }},
+        policy.alternatives,
+    );
 
-    const problem = s.Observation{ .allowed = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 2 }, .goal = .one };
+    const problem = s.Observation{
+        .allowed = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 2 },
+        .goal = .one,
+    };
     var halves: [22]u64 = undefined;
     var count: usize = 0;
     for (1..128) |x| {
@@ -1439,6 +1533,45 @@ test "§7.3 renumbering worlds preserves exclusions between sibling choices" {
     }
 }
 
+fn checkExtendedDischarge(
+    problem: s.Observation,
+    probes: *[31]s.Probe,
+    n: usize,
+    parity: usize,
+    steps: *[1024]s.Step,
+) !void {
+    probes[0] = .{ .price = 0, .outcomes = &.{ 255, 256, 512 } };
+    probes[n] = .{ .price = 1, .outcomes = &.{ 255, 768 } };
+    var extended: [30]s.Alternative = undefined;
+    for ([_]u32{ 13, 14 }) |price| {
+        probes[n + 1] = .{
+            .price = price,
+            .outcomes = &.{ 257, 2, 4, 8, 16, 32, 64, 128, 512 },
+        };
+        const result = try problem.plans(
+            1023,
+            probes[0 .. n + 2],
+            14,
+            bit(n + 2),
+            steps,
+            &extended,
+        );
+        try equal(bit(n + 2), result.checked);
+        try equal(4 * parity + (15 - price), result.alternatives.len);
+        try equal(
+            s.Alternative{ .probes = 1 | bit(n + 1), .cost = price },
+            extended[4 * parity],
+        );
+        if (price == 13) {
+            try equal(
+                s.Alternative{ .probes = bit(n) | bit(n + 1), .cost = 14 },
+                extended[4 * parity + 1],
+            );
+        }
+        try expect(result.visited <= 3 * n);
+    }
+}
+
 test "§7.3 only a complete answer can discharge another branch" {
     var steps: [1024]s.Step = undefined;
     var output: [14]s.Alternative = undefined;
@@ -1448,9 +1581,16 @@ test "§7.3 only a complete answer can discharge another branch" {
         .{ .price = 1, .outcomes = &.{ 17, 98, 4, 8 } },
         .{ .price = 1, .outcomes = &.{ 63, 64 } },
     }, 2, 8, &steps, &output);
-    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 7, .cost = 2 }}, required.alternatives);
+    try std.testing.expectEqualSlices(
+        s.Alternative,
+        &.{.{ .probes = 7, .cost = 2 }},
+        required.alternatives,
+    );
 
-    const problem = s.Observation{ .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, .goal = .full_menu };
+    const problem = s.Observation{
+        .allowed = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 },
+        .goal = .full_menu,
+    };
     var probes: [31]s.Probe = undefined;
     var rows: [probes.len][5]u64 = undefined;
     for (1..8) |parity| {
@@ -1487,18 +1627,7 @@ test "§7.3 only a complete answer can discharge another branch" {
             }
             try expect(plans.visited <= 2 * n);
         }
-        probes[0] = .{ .price = 0, .outcomes = &.{ 255, 256, 512 } };
-        probes[n] = .{ .price = 1, .outcomes = &.{ 255, 768 } };
-        var extended: [30]s.Alternative = undefined;
-        for ([_]u32{ 13, 14 }) |price| {
-            probes[n + 1] = .{ .price = price, .outcomes = &.{ 257, 2, 4, 8, 16, 32, 64, 128, 512 } };
-            const result = try problem.plans(1023, probes[0 .. n + 2], 14, bit(n + 2), &steps, &extended);
-            try equal(bit(n + 2), result.checked);
-            try equal(4 * parity + (15 - price), result.alternatives.len);
-            try equal(s.Alternative{ .probes = 1 | bit(n + 1), .cost = price }, extended[4 * parity]);
-            if (price == 13) try equal(s.Alternative{ .probes = bit(n) | bit(n + 1), .cost = 14 }, extended[4 * parity + 1]);
-            try expect(result.visited <= 3 * n);
-        }
+        try checkExtendedDischarge(problem, &probes, n, parity, &steps);
     }
 }
 
@@ -1516,11 +1645,18 @@ test "§7.3 permuting a resolved answer cannot displace an unresolved sibling" {
     var steps: [256]s.Step = undefined;
     var output: [2]s.Alternative = undefined;
     var baseline: ?u64 = null;
-    for ([_][3]u64{ .{ 15, 48, 225 }, .{ 15, 225, 48 }, .{ 48, 15, 225 }, .{ 48, 225, 15 }, .{ 225, 15, 48 }, .{ 225, 48, 15 } }) |answers| {
+    for ([_][3]u64{
+        .{ 15, 48, 225 }, .{ 15, 225, 48 }, .{ 48, 15, 225 },
+        .{ 48, 225, 15 }, .{ 225, 15, 48 }, .{ 225, 48, 15 },
+    }) |answers| {
         probes[0] = .{ .price = 0, .outcomes = &answers };
         const plans = try problem.plans(255, &probes, 5, 128, &steps, &output);
         try equal(128, plans.checked);
-        try std.testing.expectEqualSlices(s.Alternative, &.{ .{ .probes = 23, .cost = 5 }, .{ .probes = 29, .cost = 5 } }, plans.alternatives);
+        try std.testing.expectEqualSlices(
+            s.Alternative,
+            &.{ .{ .probes = 23, .cost = 5 }, .{ .probes = 29, .cost = 5 } },
+            plans.alternatives,
+        );
         if (baseline) |calls| try equal(calls, plans.visited);
         baseline = plans.visited;
     }
@@ -1548,7 +1684,11 @@ test "§7.3 repeated projections preserve both continuations of a free split" {
         for (0..probes.len) |_| {
             const plans = try problem.plans(15, &probes, 1, 8, &steps, &output);
             try equal(8, plans.checked);
-            try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 7, .cost = 1 }}, plans.alternatives);
+            try std.testing.expectEqualSlices(
+                s.Alternative,
+                &.{.{ .probes = 7, .cost = 1 }},
+                plans.alternatives,
+            );
             std.mem.rotate(s.Probe, &probes, 1);
         }
     }
@@ -1564,7 +1704,8 @@ test "§7.3 companion probes must fit their own split including later decisions"
         .{ .price = 2, .outcomes = &.{ 1, 2, 12, 48 } },
         .{ .price = 2, .outcomes = &.{ 3, 4, 8, 48 } },
     }, 3, 16, &steps, &output);
-    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 15, .cost = 3 }}, later.alternatives);
+    const later_expected = [_]s.Alternative{.{ .probes = 15, .cost = 3 }};
+    try std.testing.expectEqualSlices(s.Alternative, &later_expected, later.alternatives);
 
     const forced = try nested.plans(63, &.{
         .{ .price = 0, .outcomes = &.{ 15, 48 } },
@@ -1573,9 +1714,13 @@ test "§7.3 companion probes must fit their own split including later decisions"
         .{ .price = 2, .outcomes = &.{ 3, 4, 8, 48 } },
         .{ .price = 3, .outcomes = &.{ 15, 16, 32 } },
     }, 3, 32, &steps, &output);
-    try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 31, .cost = 3 }}, forced.alternatives);
+    const forced_expected = [_]s.Alternative{.{ .probes = 31, .cost = 3 }};
+    try std.testing.expectEqualSlices(s.Alternative, &forced_expected, forced.alternatives);
 
-    const problem = s.Observation{ .allowed = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16 }, .goal = .one };
+    const problem = s.Observation{
+        .allowed = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16 },
+        .goal = .one,
+    };
     var probes: [21]s.Probe = undefined;
     probes[0..4].* = .{
         .{ .price = 17, .outcomes = &.{ 511, 512, 1024, 2048 } },
@@ -1597,14 +1742,17 @@ test "§7.3 companion probes must fit their own split including later decisions"
         for ([_]u64{ bit(n) + 8, bit(n + 1) }) |limit| {
             const plans = try problem.plans(4095, probes[0 .. n + 1], 30, limit, &steps, &output);
             try equal(limit, plans.checked);
-            try equal(n - 2 + @as(usize, @intFromBool(limit == bit(n + 1))), plans.alternatives.len);
+            const extra: usize = @intFromBool(limit == bit(n + 1));
+            try equal(n - 2 + extra, plans.alternatives.len);
             try equal(s.Alternative{ .probes = 6, .cost = 26 }, output[0]);
             try equal(s.Alternative{ .probes = 9, .cost = 26 }, output[1]);
             for (output[2 .. n - 2], 0..) |plan, i| {
                 const pair = 3 * bit(4 + 2 * (i / 2));
                 try equal(s.Alternative{ .probes = pair | bit(i % 2), .cost = 29 }, plan);
             }
-            if (limit == bit(n + 1)) try equal(s.Alternative{ .probes = bit(n) | 12, .cost = 30 }, output[n - 2]);
+            if (limit == bit(n + 1)) {
+                try equal(s.Alternative{ .probes = bit(n) | 12, .cost = 30 }, output[n - 2]);
+            }
             try expect(plans.visited <= 2 * n);
         }
         if (n == 20) break;
@@ -1635,7 +1783,11 @@ test "§7.3 wide splits keep the same plan in either answer order" {
         for (0..2) |_| {
             const result = try problem.plans(worlds, &probes, 2, bit(63), &steps, &output);
             try equal(bit(63), result.checked);
-            try std.testing.expectEqualSlices(s.Alternative, &.{.{ .probes = 1 | bit(62), .cost = 2 }}, result.alternatives);
+            try std.testing.expectEqualSlices(
+                s.Alternative,
+                &.{.{ .probes = 1 | bit(62), .cost = 2 }},
+                result.alternatives,
+            );
             std.mem.reverse(u64, answers[0..count]);
         }
     }

@@ -53,7 +53,8 @@ fn checkWitness(answers: Answers, order: Order, witness: anytype) !void {
     try expect(path.len >= 3 and witness.column < 2);
     for (path) |row| try expect(row < 3);
     const left = answers[2 * path[0] + witness.column] orelse return error.UnreachableLeft;
-    const right = answers[2 * path[path.len - 1] + witness.column] orelse return error.UnreachableRight;
+    const right = answers[2 * path[path.len - 1] + witness.column] orelse
+        return error.UnreachableRight;
     try expect(left != right);
     for (path[1..], 0..) |b, step| {
         const a = path[step];
@@ -78,9 +79,17 @@ test "§3.4 both orders agree with all five partitions on 512 partial Boolean ta
         var missing: usize = 0;
         for (0..512) |i| {
             const answers = rows[i / 64] ++ rows[i / 8 % 8] ++ rows[i % 8];
-            errdefer std.debug.print("order {s}, table {d}: {any}\n", .{ @tagName(order), i, answers });
+            errdefer std.debug.print(
+                "order {s}, table {d}: {any}\n",
+                .{ @tagName(order), i, answers },
+            );
             var limits = p.data.DerivationLimits{};
-            var solution = try p.compiler.context.compileSupport(std.testing.allocator, .{ .columns = 2, .answers = &answers }, order, &limits);
+            var solution = try p.compiler.context.compileSupport(
+                std.testing.allocator,
+                .{ .columns = 2, .answers = &answers },
+                order,
+                &limits,
+            );
             defer solution.deinit();
             var code: Code = undefined;
             for (&code, 0..) |*message, x| message.* = try solution.table.encode(x);
@@ -91,7 +100,10 @@ test "§3.4 both orders agree with all five partitions on 512 partial Boolean ta
             }
             const least = leastKernel(answers, order);
             switch (solution.result) {
-                .least => try equal(least orelse return error.SpuriousLeast, kernel(answers, code, order)),
+                .least => try equal(
+                    least orelse return error.SpuriousLeast,
+                    kernel(answers, code, order),
+                ),
                 .no_least => |witness| {
                     try expect(least == null);
                     try checkWitness(answers, order, witness);
@@ -125,27 +137,53 @@ test "§3.4 supported joint views, payload views and filling a missing observati
         try reject(error.InvalidRow, wide.encode(0, last + 1));
         try reject(error.InvalidStep, wide.encode(2, last + 1));
     }
-    try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .least, &limits));
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, example, obstruction.table, .joint, .least, &limits),
+    );
     var wrong = witness;
     wrong.column = example.columns;
-    try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits));
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits),
+    );
     wrong.column = 0;
-    try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits));
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits),
+    );
     wrong = witness;
     wrong.path = &.{ 0, 2, 1 };
-    try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits));
-    var filled = try compile(alloc, .{ .columns = 2, .answers = &.{ 0, 0, 0, 0, 0, 1 } }, .joint, &limits);
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, example, obstruction.table, .joint, .{ .no_least = wrong }, &limits),
+    );
+    var filled = try compile(
+        alloc,
+        .{ .columns = 2, .answers = &.{ 0, 0, 0, 0, 0, 1 } },
+        .joint,
+        &limits,
+    );
     defer filled.deinit();
     try expect(filled.result == .least);
-    const disjoint = p.law.context.Support{ .columns = 2, .answers = &.{ 0, null, null, 0, 1, null } };
+    const disjoint = p.law.context.Support{
+        .columns = 2,
+        .answers = &.{ 0, null, null, 0, 1, null },
+    };
     var joint = try compile(alloc, disjoint, .joint, &limits);
     defer joint.deinit();
     try expect(joint.result == .least);
-    try reject(error.InvalidCertificate, verify(alloc, disjoint, joint.table, .payload, .least, &limits));
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, disjoint, joint.table, .payload, .least, &limits),
+    );
     var payload = try compile(alloc, disjoint, .payload, &limits);
     defer payload.deinit();
     try expect(payload.result == .no_least);
-    try reject(error.InvalidCertificate, verify(alloc, disjoint, payload.table, .joint, payload.result, &limits));
+    try reject(
+        error.InvalidCertificate,
+        verify(alloc, disjoint, payload.table, .joint, payload.result, &limits),
+    );
 }
 
 test "§3.4 erased row observations persist exactly where some row supports the message" {
@@ -178,13 +216,34 @@ test "§10.3 exact boundaries, malformed support and failure cleanup" {
     try load(fixed.allocator());
     try equal(0, fixed.end_index);
     var limits = d.DerivationLimits{};
-    try reject(error.InvalidSupport, compile(alloc, .{ .columns = 2, .answers = &.{ 0, 0, 0 } }, .payload, &limits));
-    try reject(error.InvalidSupport, compile(alloc, .{ .columns = 2, .answers = &.{ 0, 0, null, null } }, .payload, &limits));
+    try reject(
+        error.InvalidSupport,
+        compile(alloc, .{ .columns = 2, .answers = &.{ 0, 0, 0 } }, .payload, &limits),
+    );
+    try reject(
+        error.InvalidSupport,
+        compile(alloc, .{ .columns = 2, .answers = &.{ 0, 0, null, null } }, .payload, &limits),
+    );
     const start = limits.max_work;
     var issued = try compile(alloc, example, .payload, &limits);
     defer issued.deinit();
-    var exact = d.DerivationLimits{ .max_work = start - limits.max_work, .max_states = 3, .max_pairs = 3, .max_edges = 6, .max_frontier_bytes = 24, .max_proof_bytes = 12 };
-    inline for (.{ "max_work", "max_states", "max_pairs", "max_edges", "max_frontier_bytes", "max_proof_bytes" }) |field| {
+    var exact = d.DerivationLimits{
+        .max_work = start - limits.max_work,
+        .max_states = 3,
+        .max_pairs = 3,
+        .max_edges = 6,
+        .max_frontier_bytes = 24,
+        .max_proof_bytes = 12,
+    };
+    const fields = .{
+        "max_work",
+        "max_states",
+        "max_pairs",
+        "max_edges",
+        "max_frontier_bytes",
+        "max_proof_bytes",
+    };
+    inline for (fields) |field| {
         var short = exact;
         @field(short, field) -= 1;
         try reject(error.Exhausted, compile(alloc, example, .payload, &short));
@@ -234,7 +293,10 @@ test "§10.3 verification observes expiration during scratch release even for wi
         defer solution.deinit();
         var timer = @import("oracle").ExpireOnFree{};
         var limits = d.DerivationLimits{ .expired = &timer.signal };
-        try reject(error.Exhausted, verify(timer.allocator(), source, solution.table, .joint, solution.result, &limits));
+        try reject(
+            error.Exhausted,
+            verify(timer.allocator(), source, solution.table, .joint, solution.result, &limits),
+        );
         try expect(timer.signal.load(.monotonic));
         try verify(alloc, source, solution.table, .joint, solution.result, &budget);
     }
@@ -264,7 +326,10 @@ test "§10.3 each support stage must fund its scans before requesting storage" {
     try equal(0, exact.max_work);
     var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     var short = d.DerivationLimits{ .max_work = 31 };
-    try reject(error.Exhausted, verify(fail.allocator(), example, solution.table, .payload, solution.result, &short));
+    try reject(
+        error.Exhausted,
+        verify(fail.allocator(), example, solution.table, .payload, solution.result, &short),
+    );
     try expect(!fail.has_induced_failure);
 }
 
@@ -343,7 +408,10 @@ test "§10.3 the shortest obstruction can cost less than any completed least tab
         try equal(0, limits.max_work);
         try equal(3, solution.result.no_least.path.len);
         limits = .{ .max_pairs = 2 };
-        try reject(error.Exhausted, verify(fail.allocator(), source, solution.table, order, solution.result, &limits));
+        try reject(
+            error.Exhausted,
+            verify(fail.allocator(), source, solution.table, order, solution.result, &limits),
+        );
         try expect(!fail.has_induced_failure);
         limits = .{ .max_pairs = 3 };
         try verify(alloc, source, solution.table, order, solution.result, &limits);
@@ -368,10 +436,16 @@ test "§10.3 equal message counts can require different proof work before alloca
         // Any split across two reachable messages needs at least three
         // column probes. A smaller budget rules out both shapes at once.
         limits = .{ .max_work = 22 };
-        try reject(error.Exhausted, verify(fail.allocator(), source, sol.table, .payload, sol.result, &limits));
+        try reject(
+            error.Exhausted,
+            verify(fail.allocator(), source, sol.table, .payload, sol.result, &limits),
+        );
         try equal(16, limits.max_work);
         limits = .{ .max_work = 20 + probes - 1 };
-        try reject(error.Exhausted, verify(fail.allocator(), source, sol.table, .payload, sol.result, &limits));
+        try reject(
+            error.Exhausted,
+            verify(fail.allocator(), source, sol.table, .payload, sol.result, &limits),
+        );
         try expect(!fail.has_induced_failure);
         limits = .{ .max_work = 20 + probes };
         try verify(alloc, source, sol.table, .payload, sol.result, &limits);
@@ -381,7 +455,11 @@ test "§10.3 equal message counts can require different proof work before alloca
 
 test "§10.3 check dimensions and every supplied row before comparing any pairs" {
     const source = p.law.context.Support{ .columns = 2, .answers = &.{ 0, 1, 0, 2, 0, 3 } };
-    const table = d.context.SupportTable{ .columns = 2, .labels = &.{ 0, 1, 2 }, .answers = source.answers };
+    const table = d.context.SupportTable{
+        .columns = 2,
+        .labels = &.{ 0, 1, 2 },
+        .answers = source.answers,
+    };
     var control = d.DerivationLimits{};
     try verify(alloc, source, table, .payload, .least, &control);
     var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -389,34 +467,56 @@ test "§10.3 check dimensions and every supplied row before comparing any pairs"
         var wrong = table;
         wrong.columns = columns;
         var limits = d.DerivationLimits{ .max_work = source.answers.len + 2, .max_pairs = 0 };
-        try reject(error.InvalidCertificate, verify(fail.allocator(), source, wrong, .payload, .least, &limits));
+        try reject(
+            error.InvalidCertificate,
+            verify(fail.allocator(), source, wrong, .payload, .least, &limits),
+        );
     }
     for ([_]Order{ .payload, .joint }) |order| {
         const scan = d.DerivationLimits{ .max_work = source.answers.len + 1, .max_pairs = 0 };
         var limits = scan;
         var wrong = table;
         wrong.labels = &.{ 0, 1, 3 };
-        try reject(error.InvalidCertificate, verify(fail.allocator(), source, wrong, order, .least, &limits));
+        try reject(
+            error.InvalidCertificate,
+            verify(fail.allocator(), source, wrong, order, .least, &limits),
+        );
         wrong = table;
         wrong.answers = &.{ 0, 1, 0, 2, 0, null };
         limits = scan;
-        try reject(error.InvalidCertificate, verify(fail.allocator(), source, wrong, order, .least, &limits));
-        const empty = p.law.context.Support{ .columns = 2, .answers = &.{ 0, 1, 0, 2, null, null } };
+        try reject(
+            error.InvalidCertificate,
+            verify(fail.allocator(), source, wrong, order, .least, &limits),
+        );
+        const empty = p.law.context.Support{
+            .columns = 2,
+            .answers = &.{ 0, 1, 0, 2, null, null },
+        };
         limits = scan;
-        try reject(error.InvalidSupport, verify(fail.allocator(), empty, table, order, .least, &limits));
+        try reject(
+            error.InvalidSupport,
+            verify(fail.allocator(), empty, table, order, .least, &limits),
+        );
 
         const sparse = p.law.context.Support{ .columns = 2, .answers = &.{ null, 1, 0, 2, 0, 3 } };
         wrong.labels = &.{ 2, 0, 1 };
         wrong.answers = &.{ 0, 2, 0, 3, 42, 1 };
         limits = scan;
-        try reject(error.InvalidCertificate, verify(fail.allocator(), sparse, wrong, order, .least, &limits));
+        try reject(
+            error.InvalidCertificate,
+            verify(fail.allocator(), sparse, wrong, order, .least, &limits),
+        );
     }
     try expect(!fail.has_induced_failure);
 }
 
 test "§10.3 shared messages accept only answers supplied by a peer" {
     const source = p.law.context.Support{ .columns = 2, .answers = &.{ null, 0, 42, 0, null, 1 } };
-    var table = d.context.SupportTable{ .columns = 2, .labels = &.{ 1, 1, 0 }, .answers = &.{ null, 1, 42, 0 } };
+    var table = d.context.SupportTable{
+        .columns = 2,
+        .labels = &.{ 1, 1, 0 },
+        .answers = &.{ null, 1, 42, 0 },
+    };
     for ([_]Order{ .payload, .joint }) |order| {
         // 22 units for the scans, 3 pairs and at most 4 column probes.
         for ([_]u64{ 29, 30, 31 }) |budget| {
@@ -426,7 +526,10 @@ test "§10.3 shared messages accept only answers supplied by a peer" {
         }
         var limits = d.DerivationLimits{ .max_work = 28 };
         var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
-        try reject(error.Exhausted, verify(fail.allocator(), source, table, order, .least, &limits));
+        try reject(
+            error.Exhausted,
+            verify(fail.allocator(), source, table, order, .least, &limits),
+        );
         try expect(!fail.has_induced_failure);
 
         const original = table.answers;
@@ -434,7 +537,10 @@ test "§10.3 shared messages accept only answers supplied by a peer" {
         table.answers = &.{ 42, 1, 42, 0 };
         for ([_]u64{ 29, 30, 31 }) |budget| {
             limits = .{ .max_work = budget };
-            try reject(error.InvalidCertificate, verify(alloc, source, table, order, .least, &limits));
+            try reject(
+                error.InvalidCertificate,
+                verify(alloc, source, table, order, .least, &limits),
+            );
             try expect(budget - limits.max_work <= 22);
         }
     }

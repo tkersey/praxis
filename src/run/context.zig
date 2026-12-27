@@ -124,17 +124,26 @@ pub const LatePlan = opaque {
     }
 };
 
-pub fn admitLate(alloc: std.mem.Allocator, bytes: []const u8, expected: check.Identity, limits: check.Limits) !*const LatePlan {
+pub fn admitLate(
+    alloc: std.mem.Allocator,
+    bytes: []const u8,
+    expected: check.Identity,
+    limits: check.Limits,
+) !*const LatePlan {
     return asLate(try check.admit(alloc, bytes, expected, limits));
 }
 
 fn asLate(plan: *const check.CheckedPlan) !*const LatePlan {
     errdefer plan.deinit();
     const m = plan.machine();
-    if (m.states.len < 2 or m.action_count < 3 or m.action_count > 258) return error.InvalidLatePlan;
+    if (m.states.len < 2 or m.action_count < 3 or m.action_count > 258) {
+        return error.InvalidLatePlan;
+    }
     const terminal = m.states.len - 1;
     for (m.states, 0..) |state, i| {
-        if (state.view != 0 or state.sort != @intFromBool(i == terminal)) return error.InvalidLatePlan;
+        if (state.view != 0 or state.sort != @intFromBool(i == terminal)) {
+            return error.InvalidLatePlan;
+        }
         for (m.edges[i * m.action_count ..][0..m.action_count], 0..) |edge, action| {
             if (i == terminal) {
                 if (edge.output != 3 or edge.target != terminal) return error.InvalidLatePlan;
@@ -213,7 +222,13 @@ pub const JoinedPlan = struct {
     }
 };
 
-pub fn admitLateJoin(alloc: Allocator, bytes: []const u8, expected: JoinIdentity, limits: check.Limits, budget: *Limits) !JoinedPlan {
+pub fn admitLateJoin(
+    alloc: Allocator,
+    bytes: []const u8,
+    expected: JoinIdentity,
+    limits: check.Limits,
+    budget: *Limits,
+) !JoinedPlan {
     try budget.charge(0);
     // A promised join must visit every open row. Two root pushes,
     // one parent initialization and six pushes per row. The actual
@@ -221,7 +236,14 @@ pub fn admitLateJoin(alloc: Allocator, bytes: []const u8, expected: JoinIdentity
     const work_rows = (budget.max_work -| 2) / (1 + Index.pushes_per_row);
     const rows: usize = @intCast(@min(Index.capacity(budget), work_rows));
     if (rows == 0) return error.Exhausted;
-    const plan = try asLate(try check.admitWithin(alloc, bytes, expected.identity, limits, rows + 1));
+    const checked = try check.admitWithin(
+        alloc,
+        bytes,
+        expected.identity,
+        limits,
+        rows + 1,
+    );
+    const plan = try asLate(checked);
     errdefer plan.deinit();
     return .{ .plan = plan, .index = try plan.prepareJoin(alloc, budget) };
 }
