@@ -45,7 +45,9 @@ fn emit(workspace: *Workspace, online: d.Machine, limits: *d.DerivationLimits) !
     const n = online.states.len - 1;
     const actions: usize = online.action_count;
     const capacity = @min(std.math.maxInt(u32), limits.max_states, limits.max_edges / actions);
-    if (capacity <= n or n > limits.max_frontier_bytes / @sizeOf(u32)) return error.Exhausted;
+    // An incompatible prepend splits at least one open class. Both
+    // machines also need the terminal row.
+    if (capacity <= online.states.len or n > limits.max_frontier_bytes / @sizeOf(u32)) return error.Exhausted;
     const width = n * @sizeOf(u32);
     var product = try Product.init(workspace, limits, limits.max_frontier_bytes - width, width, capacity - 1);
     defer product.deinit();

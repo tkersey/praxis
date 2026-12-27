@@ -102,6 +102,8 @@ This contract uses the binding domain `Praxis/LateJoin/1`. The compiler reuses t
 
 The report counts raw states, refinement rounds and proof bytes for the online reduction. Its final states and edges describe the issued graph. Promising a join charges the online candidate to the frontier while the raw graph is still live, through verification and during any further refinement. The signature scratch is released before the candidate is allocated.
 
+For a promised join with `n` open rows, `admitLateJoin` needs `7n + 2` work units for the index. The decoder checks the row budget before allocating plan storage. An exhausted index budget returns `Exhausted`. Independent format limits still apply to the entire image, including the terminal row.
+
 
 The baseline is commit `b7d794d8071c5d8852baf9aa0f7f9a620d120857`, also the tree merged in `5209a47`. With Zig 0.17.1 on `aarch64-macos.27.4...27.4-none` in Debug, `zig build bench` produced the versioned inventory above, SHA-256 `1db38d6199928667050e27309fcf72d78512c56b8097b78d929e5221c790615f`.
 

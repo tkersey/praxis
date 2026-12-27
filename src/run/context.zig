@@ -15,13 +15,27 @@ const Index = struct {
     longest: usize = 0,
     total: u64 = 0,
 
+    const header = @sizeOf(Index) + @alignOf(Index) - 1;
+    const row_bytes = @sizeOf(u32) + 1;
+    const scratch_bytes = 3 * @sizeOf(u32);
+    const pushes_per_row = 6;
+
+    fn capacity(budget: *const Limits) usize {
+        return @min(
+            budget.max_states,
+            budget.max_edges / 2,
+            budget.max_frontier_bytes / scratch_bytes,
+            (budget.max_proof_bytes -| header) / row_bytes,
+        );
+    }
+
     fn push(m: d.Machine, state: u32, letter: usize) u32 {
         return m.edges[@as(usize, state) * m.action_count + letter].target;
     }
 
     fn prove(self: *Index, m: d.Machine, budget: *Limits) !void {
         const n = self.parent.len;
-        const temp = try self.alloc.alloc(u8, 3 * n * @sizeOf(u32));
+        const temp = try self.alloc.alloc(u8, n * scratch_bytes);
         defer self.alloc.free(temp);
         const words = std.mem.bytesAsSlice(u32, temp);
         const queue = words[0..n];
@@ -38,7 +52,7 @@ const Index = struct {
         while (cursor < count) : (depth += 1) {
             const end = count;
             while (cursor < end) : (cursor += 1) {
-                try budget.charge(6);
+                try budget.charge(pushes_per_row);
                 const s = queue[cursor];
                 for (0..2) |y| {
                     const t = push(m, s, y);
@@ -85,14 +99,11 @@ pub const LatePlan = opaque {
     pub fn prepareJoin(self: *const LatePlan, alloc: Allocator, budget: *Limits) !*const JoinIndex {
         const m = self.checked().machine();
         const n = m.states.len - 1;
-        const header = @sizeOf(Index) + @alignOf(Index) - 1;
-        const bytes = header + @as(u64, n) * (@sizeOf(u32) + 1);
-        if (n > budget.max_states or n > budget.max_edges / 2 or
-            n > budget.max_frontier_bytes / (3 * @sizeOf(u32)) or bytes > budget.max_proof_bytes)
-            return error.Exhausted;
+        if (n > Index.capacity(budget)) return error.Exhausted;
+        const bytes = Index.header + n * Index.row_bytes;
         // Reserve the parent initialization and both root pushes before either allocation.
         try budget.charge(n + 2);
-        const storage = try alloc.alloc(u8, @intCast(bytes));
+        const storage = try alloc.alloc(u8, bytes);
         errdefer alloc.free(storage);
         const offset = std.mem.alignPointerOffset(storage.ptr, @alignOf(Index)).?;
         const owner: *Index = @ptrCast(@alignCast(storage[offset..].ptr));
@@ -100,7 +111,7 @@ pub const LatePlan = opaque {
             .alloc = alloc,
             .storage = storage,
             .id = self.checked().identity(),
-            .parent = std.mem.bytesAsSlice(u32, storage[header..][0 .. n * @sizeOf(u32)]),
+            .parent = std.mem.bytesAsSlice(u32, storage[Index.header..][0 .. n * @sizeOf(u32)]),
             .label = storage[storage.len - n ..],
         };
         try owner.prove(m, budget);
@@ -114,7 +125,10 @@ pub const LatePlan = opaque {
 };
 
 pub fn admitLate(alloc: std.mem.Allocator, bytes: []const u8, expected: check.Identity, limits: check.Limits) !*const LatePlan {
-    const plan = try check.admit(alloc, bytes, expected, limits);
+    return asLate(try check.admit(alloc, bytes, expected, limits));
+}
+
+fn asLate(plan: *const check.CheckedPlan) !*const LatePlan {
     errdefer plan.deinit();
     const m = plan.machine();
     if (m.states.len < 2 or m.action_count < 3 or m.action_count > 258) return error.InvalidLatePlan;
@@ -201,7 +215,13 @@ pub const JoinedPlan = struct {
 
 pub fn admitLateJoin(alloc: Allocator, bytes: []const u8, expected: JoinIdentity, limits: check.Limits, budget: *Limits) !JoinedPlan {
     try budget.charge(0);
-    const plan = try admitLate(alloc, bytes, expected.identity, limits);
+    // A promised join must visit every open row. Two root pushes,
+    // one parent initialization and six pushes per row. The actual
+    // debits stay in prepareJoin so a failed decode spends no index work.
+    const work_rows = (budget.max_work -| 2) / (1 + Index.pushes_per_row);
+    const rows: usize = @intCast(@min(Index.capacity(budget), work_rows));
+    if (rows == 0) return error.Exhausted;
+    const plan = try asLate(try check.admitWithin(alloc, bytes, expected.identity, limits, rows + 1));
     errdefer plan.deinit();
     return .{ .plan = plan, .index = try plan.prepareJoin(alloc, budget) };
 }

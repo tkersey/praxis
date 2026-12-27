@@ -260,3 +260,42 @@ test "§10.3 exhausting the last work unit on action buckets leaves the map unal
     try equal(0, budget.max_work);
     try equal(null, probe.refused);
 }
+
+test "§10.3 an incompatible minimum needs another open row beyond the terminal" {
+    var storage: [640]u8 align(8) = undefined;
+    for ([_]p.data.DerivationLimits{ .{ .max_states = 5 }, .{ .max_edges = 17 } }) |ceiling| {
+        var fixed = std.heap.FixedBufferAllocator.init(&storage);
+        var limits = ceiling;
+        try reject(error.Exhausted, p.compiler.context.compileLateJoin(fixed.allocator(), source, &limits));
+        try equal(0, fixed.end_index);
+    }
+    var exact = p.data.DerivationLimits{ .max_states = 6, .max_edges = 18 };
+    var image = try p.compiler.context.compileLateJoin(alloc, source, &exact);
+    defer image.deinit();
+    try equal(6, image.report.states);
+}
+
+test "§10.3 admission checks the five-row join index before requesting decoded storage" {
+    var limits = p.data.DerivationLimits{};
+    var image = try p.compiler.context.compileLateJoin(alloc, source, &limits);
+    defer image.deinit();
+    const admit = p.run.context.admitLateJoin;
+    const exact = p.data.DerivationLimits{ .max_states = 5, .max_edges = 10, .max_work = 37, .max_frontier_bytes = 60 };
+    var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    inline for (.{ "max_states", "max_edges", "max_work", "max_frontier_bytes", "max_proof_bytes" }) |field| {
+        var short = exact;
+        @field(short, field) = if (comptime std.mem.eql(u8, field, "max_proof_bytes")) 0 else @field(short, field) - 1;
+        try reject(error.Exhausted, admit(fail.allocator(), image.bytes, image.expected, .{}, &short));
+        try equal(false, fail.has_induced_failure);
+    }
+    var empty = p.data.DerivationLimits{ .max_work = 0 };
+    try reject(error.Exhausted, admit(fail.allocator(), image.bytes, image.expected, .{}, &empty));
+    try equal(false, fail.has_induced_failure);
+    var funded = exact;
+    try reject(error.LimitExceeded, admit(fail.allocator(), image.bytes, image.expected, .{ .max_states = 5 }, &funded));
+    try reject(error.OutOfMemory, admit(fail.allocator(), image.bytes, image.expected, .{}, &funded));
+    var at = exact;
+    const joined = try admit(alloc, image.bytes, image.expected, .{}, &at);
+    defer joined.deinit();
+    try equal(0, at.max_work);
+}
