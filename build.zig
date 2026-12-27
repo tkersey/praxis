@@ -90,12 +90,16 @@ pub fn build(b: *Build) void {
     const conventional = b.createModule(.{ .root_source_file = b.path("test/conventional/root.zig"), .target = target, .optimize = optimize });
     const oracle = b.createModule(.{ .root_source_file = b.path("test/oracle/bits.zig"), .target = target, .optimize = optimize });
     const audit_step = b.step("check", "Check formatting, imports, inventory and downstream use");
-    const fmt = b.addFmt(.{ .paths = &.{ b.path("src"), b.path("apps"), b.path("test"), b.path("tools"), b.path("build.zig"), b.path("build.zig.zon") }, .check = true });
+    const outputs = [_]Build.LazyPath{ Build.LazyPath.cache_root, b.graph.path(.global_cache, ""), b.graph.path(.install_bin, "") };
+    const fmt = b.addFmt(.{
+        .paths = &.{ b.path("src"), b.path("apps"), b.path("test"), b.path("tools"), b.path("build.zig"), b.path("build.zig.zon") },
+        .exclude_paths = &outputs,
+        .check = true,
+    });
     audit_step.dependOn(&fmt.step);
     const audit_root = b.createModule(.{ .root_source_file = b.path("tools/check.zig"), .target = b.graph.host, .optimize = optimize });
     const audit = b.addRunArtifact(b.addTest(.{ .root_module = audit_root }));
     audit.has_side_effects = true;
-    audit.setCwd(b.path("."));
     audit_step.dependOn(&audit.step);
     const consumer = b.createModule(.{ .root_source_file = b.path("test/consumer/main.zig"), .target = target, .optimize = optimize });
     consumer.addImport("praxis", lib);
@@ -169,6 +173,9 @@ pub fn build(b: *Build) void {
 
     const suite_list = b.addOptions();
     suite_list.addOption([]const []const u8, "suites", &paths);
+    suite_list.addOptionPathUntracked("source", b.path("."));
+    for (outputs, [_][]const u8{ "local", "global", "bin" }) |output, name|
+        suite_list.addOptionPathUntracked(name, output);
     audit_root.addOptions("suite_list", suite_list);
 
     const demo = b.step("demo", "Compile a fresh open program and continue in an isolated process");

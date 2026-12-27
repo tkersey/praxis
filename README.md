@@ -299,6 +299,8 @@ Use each stream session from one caller at a time. All stream types in the modul
 
 Run `zig build test` for all local controls. The build checks the files in `test/cases` against its suite registry. Each control in the assumptions file names its fixture directly. The measurement manifest identifies the generator by the exact build command at the recorded commit.
 
+Use dedicated directories for Zig’s local cache, global cache and installed binaries. The format and source checks exclude these active outputs even inside a source tree. Keep source files out of those directories. If you switch to another custom cache, move the previous one outside the source tree first.
+
 From the repository root, run `zig build tools` followed by `zig-out/bin/praxis-reference` to check the inventory alone. To verify the exact commits and fixture paths, supply four clean checkouts in this order.
 
 ```sh

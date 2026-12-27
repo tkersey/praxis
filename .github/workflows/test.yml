@@ -32,6 +32,6 @@ jobs:
           tar -xf wasmtime.tar.xz
           echo "$RUNNER_TEMP/wasmtime-v52.0.1-x86_64-linux" >> "$GITHUB_PATH"
       - run: zig build check test wasm test-wasm --cache-dir "$RUNNER_TEMP/praxis" --summary all
-      - name: Run ReleaseSafe from the parent directory
+      - name: Run ReleaseSafe from the parent with a cache under tools
         working-directory: ..
-        run: zig build --build-file "${GITHUB_WORKSPACE##*/}/build.zig" test -Doptimize=ReleaseSafe --summary all
+        run: zig build --build-file "${GITHUB_WORKSPACE##*/}/build.zig" test -Doptimize=ReleaseSafe --cache-dir "$GITHUB_WORKSPACE/tools/build-cache" --summary all

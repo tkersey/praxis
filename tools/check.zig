@@ -70,19 +70,51 @@ test "complete imports keep their meaning across formatting and literal escapes"
     try imports(oracle, "// @import(\"praxis_data\")\nconst text = \"@embedFile\"; const s = @import(\"std\");");
 }
 
+const layout = @import("suite_list");
+
+// Resolve both sides in the invocation directory. An install destination can
+// appear while the audit runs, even if it was absent at build configuration.
+fn output(parent: std.Io.Dir, name: Text) !bool {
+    var a: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const actual = a[0..try parent.realPathFile(io, name, &a)];
+    for ([_]Text{ layout.local, layout.global, layout.bin }) |path| {
+        const n = std.Io.Dir.cwd().realPathFile(io, path, &b) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (mem.eql(u8, actual, b[0..n])) return true;
+    }
+    return false;
+}
+
 test "every Zig source respects its layer and case files match registered suites" {
-    const cwd = std.Io.Dir.cwd();
-    const suites = @import("suite_list").suites;
+    const source_dir = try std.Io.Dir.cwd().openDir(io, layout.source, .{});
+    defer source_dir.close(io);
+    const suites = layout.suites;
     var seen: [suites.len]bool = @splat(false);
     for ([_]Text{ "test/oracle/bits.zig", "test/consumer/main.zig", "test/fixtures/boolean-v1.jsonl" }) |required| {
-        if ((try cwd.statFile(io, required, .{})).size == 0) return error.EmptyFixture;
+        if ((try source_dir.statFile(io, required, .{})).size == 0) return error.EmptyFixture;
     }
     for ([_]Text{ "src", "test", "apps", "tools" }) |root| {
-        var dir = try cwd.openDir(io, root, .{ .iterate = true });
+        if (try output(source_dir, root)) return error.OutputOverlapsSource;
+        var dir = try source_dir.openDir(io, root, .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walkSelectively(alloc);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
+            if ((entry.kind == .directory or entry.kind == .sym_link) and try output(entry.dir, entry.basename)) {
+                // A source layer cannot become an opaque cache by passing
+                // its directory to --cache-dir.
+                const dest = try entry.dir.openDir(io, entry.basename, .{ .iterate = true });
+                defer dest.close(io);
+                var it = dest.iterate();
+                while (try it.next(io)) |child| {
+                    if (among(std.fs.path.extension(child.name), &.{ ".zig", ".zon", ".json", ".jsonl" }))
+                        return error.OutputOverlapsSource;
+                }
+                continue;
+            }
             if (entry.kind == .directory) {
                 if (!among(entry.basename, &.{ ".zig-cache", "zig-out" })) try walker.enter(io, entry);
                 continue;
