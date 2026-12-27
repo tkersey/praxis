@@ -23,9 +23,11 @@ pub const Witness = struct {
     column: usize,
 
     pub fn encode(self: Witness, step: usize, row: usize) !u32 {
+        const std = @import("std");
         if (step >= self.path.len -| 1) return error.InvalidStep;
         if (row >= self.rows) return error.InvalidRow;
-        return if (row == self.path[step + 1]) self.path[step] else @intCast(row);
+        const id = std.math.cast(u32, row) orelse return error.InvalidRow;
+        return if (id == self.path[step + 1]) self.path[step] else id;
     }
 };
 

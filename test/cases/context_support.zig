@@ -118,6 +118,13 @@ test "§3.4 supported joint views, payload views and filling a missing observati
     const witness = obstruction.result.no_least;
     try reject(error.InvalidStep, witness.encode(witness.path.len - 1, 0));
     try reject(error.InvalidRow, witness.encode(0, 3));
+    if (@bitSizeOf(usize) > 32) {
+        const last = std.math.maxInt(u32);
+        const wide = d.context.Witness{ .rows = last + 2, .path = &.{ 0, 1, 2 }, .column = 0 };
+        try equal(last, try wide.encode(0, last));
+        try reject(error.InvalidRow, wide.encode(0, last + 1));
+        try reject(error.InvalidStep, wide.encode(2, last + 1));
+    }
     try reject(error.InvalidCertificate, verify(alloc, example, obstruction.table, .joint, .least, &limits));
     var wrong = witness;
     wrong.column = example.columns;
