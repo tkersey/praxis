@@ -20,11 +20,11 @@ pub const compiler = struct {
         pub const verifyRefinement = @import("simulation").refinement.verify;
 
         pub fn compileRefinement(alloc: Allocator, source: []const data.context.Pair, limits: *data.DerivationLimits) !derive.refinement.Solution {
-            var solution = try derive.refinement.build(alloc, source, limits);
-            errdefer solution.deinit();
-            try verifyRefinement(alloc, source, solution.table, limits);
+            var prepared = try derive.refinement.build(alloc, source, limits);
+            errdefer prepared.solution.deinit();
+            try @import("simulation").refinement.verifyWithin(alloc, source, prepared.solution.table, limits, prepared.work);
             try limits.charge(0);
-            return solution;
+            return prepared.solution;
         }
 
         pub fn verifySupport(alloc: Allocator, source: law.context.Support, table: data.context.SupportTable, order: law.context.Order, result: data.context.SupportResult, limits: *data.DerivationLimits) !void {

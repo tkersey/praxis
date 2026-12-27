@@ -270,6 +270,23 @@ test "§10.3 duplicate sources pay only for the midpoint probes they need" {
         budget = .{ .max_work = checks };
         try verify(alloc, &pairs, result.table, &budget);
         try equal(0, budget.max_work);
+
+        // At 45 the checker must count six probes before allocating.
+        // At 46 it can afford every depth without searching first.
+        const probes: u64 = if (checks == 45) 6 else 0;
+        fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        budget = .{ .max_work = checks };
+        try reject(error.OutOfMemory, verify(fail.allocator(), &pairs, result.table, &budget));
+        try equal(checks - probes - 3, budget.max_work);
+        try reject(error.Exhausted, verify(alloc, &pairs, result.table, &budget));
+        for ([_]usize{ 1, 2 }) |index| {
+            fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = index });
+            budget = .{ .max_work = 51 + checks };
+            try reject(error.OutOfMemory, compile(fail.allocator(), &pairs, &budget));
+            const init: u64 = if (index == 2) 3 else 0;
+            try equal(checks - probes - init, budget.max_work);
+        }
+
         // A missing pair may take more probes than a valid duplicate.
         // Its rejection does not need the remaining rank replays.
         var missing = pairs;

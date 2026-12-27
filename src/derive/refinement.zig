@@ -52,7 +52,12 @@ fn copy(dest: []align(1) Pair, source: []const Pair, limits: *d.DerivationLimits
     }
 }
 
-pub fn build(alloc: std.mem.Allocator, source: []const Pair, limits: *d.DerivationLimits) !Solution {
+const Prepared = struct {
+    solution: Solution,
+    work: d.context.Refinement.CheckWork,
+};
+
+pub fn build(alloc: std.mem.Allocator, source: []const Pair, limits: *d.DerivationLimits) !Prepared {
     if (source.len == 0) return error.EmptySupport;
     if (limits.max_states == 0 or source.len > limits.max_edges or source.len > std.math.maxInt(u32) or
         source.len > limits.max_frontier_bytes / @sizeOf(Pair)) return error.Exhausted;
@@ -64,14 +69,14 @@ pub fn build(alloc: std.mem.Allocator, source: []const Pair, limits: *d.Derivati
     if (2 * @as(u64, source.len) + 9 > limits.max_work) return error.Exhausted;
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
-    var result = Solution{ .allocator = alloc, .table = try collect(&workspace, source, limits) };
-    workspace.finish(&result);
-    errdefer result.deinit();
+    var result = try collect(&workspace, source, limits);
+    workspace.finish(&result.solution);
+    errdefer result.solution.deinit();
     try limits.charge(0);
     return result;
 }
 
-fn collect(workspace: *Workspace, source: []const Pair, limits: *d.DerivationLimits) !d.context.Refinement {
+fn collect(workspace: *Workspace, source: []const Pair, limits: *d.DerivationLimits) !Prepared {
     const sorted = try workspace.temporary(Pair, source.len);
     defer workspace.release(sorted);
     try copy(sorted, source, limits);
@@ -92,9 +97,15 @@ fn collect(workspace: *Workspace, source: []const Pair, limits: *d.DerivationLim
         alphabet = @max(alphabet, count - start);
     }
     try limits.charge(count);
-    _ = try d.context.Refinement.admitCheck(source, sorted[0..count], limits);
+    const work = try d.context.Refinement.admitCheck(source, sorted[0..count], limits);
     const image = try workspace.allocator().alignedAlloc(Pair, .@"1", count);
     errdefer workspace.allocator().free(image);
     try copy(image, sorted[0..count], limits);
-    return .{ .image = image, .old_count = rows, .joint_count = count, .alphabet = alphabet };
+    return .{
+        .solution = .{
+            .allocator = workspace.parent,
+            .table = .{ .image = image, .old_count = rows, .joint_count = count, .alphabet = alphabet },
+        },
+        .work = work,
+    };
 }

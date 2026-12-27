@@ -63,10 +63,15 @@ pub const Refinement = struct {
         return error.InvalidCertificate;
     }
 
+    pub const CheckWork = struct {
+        replay: u64,
+        prepaid_probes: ?u64 = null,
+    };
+
     /// The image fixes the cost of replay but the depth of a repeated
     /// lookup depends on which pair repeats. Price the actual searches
     /// only when the budget cannot cover every possible depth.
-    pub fn admitCheck(source: []const Pair, image: []align(1) const Pair, limits: *Limits) !u64 {
+    pub fn admitCheck(source: []const Pair, image: []align(1) const Pair, limits: *Limits) !CheckWork {
         const std = @import("std");
         try limits.charge(0);
         const entries = image.len;
@@ -84,17 +89,17 @@ pub const Refinement = struct {
         const extra = source.len - entries;
         if (common > limits.max_work or extra > limits.max_work - common) return error.Exhausted;
         if (extra > (limits.max_work - common) / depth) {
-            // A missing pair ends the proof immediately. It need not pay
-            // for ranks that will never be replayed.
-            var left = limits.max_work;
-            errdefer limits.max_work = left;
+            // Debit probes as we go, even if a later allocation fails.
+            // A missing pair ends the proof before any rank replay.
+            const before = limits.max_work;
             for (source) |pair| {
                 try limits.charge(0);
-                _ = try find(image, pair, &left);
+                _ = try find(image, pair, &limits.max_work);
             }
-            if (left < fixed) return error.Exhausted;
+            if (limits.max_work < fixed) return error.Exhausted;
+            return .{ .replay = replay, .prepaid_probes = before - limits.max_work };
         }
-        return replay;
+        return .{ .replay = replay };
     }
 
     fn bound(self: Refinement, old: u64, upper: bool) usize {

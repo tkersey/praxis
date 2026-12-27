@@ -1,36 +1,46 @@
 const std = @import("std");
 const d = @import("praxis_data");
 const Pair = d.context.Pair;
+const CheckWork = d.context.Refinement.CheckWork;
 const invalid = error.InvalidCertificate;
 
 /// Check the exact image both ways, then replay its canonical local ranks.
 pub fn verify(alloc: std.mem.Allocator, source: []const Pair, table: d.context.Refinement, limits: *d.DerivationLimits) !void {
+    return verifyWithin(alloc, source, table, limits, null);
+}
+
+pub fn verifyWithin(alloc: std.mem.Allocator, source: []const Pair, table: d.context.Refinement, limits: *d.DerivationLimits, prepared: ?CheckWork) !void {
     const image = table.image;
     if (image.len == 0 or image.len > source.len or image.len != table.joint_count) return invalid;
     if (source.len > limits.max_edges or image.len > limits.max_states or
         image.len > std.math.maxInt(u32) or image.len > limits.max_frontier_bytes) return error.Exhausted;
 
-    const replay = try d.context.Refinement.admitCheck(source, image, limits);
+    const work = prepared orelse try d.context.Refinement.admitCheck(source, image, limits);
     try limits.charge(image.len);
     {
         const seen = try alloc.alloc(bool, image.len);
         defer alloc.free(seen);
-        try checkImage(source, table, seen, replay, limits);
+        try checkImage(source, table, seen, work, limits);
     }
     try limits.charge(0);
 }
 
-fn checkImage(source: []const Pair, table: d.context.Refinement, seen: []bool, replay_work: u64, limits: *d.DerivationLimits) !void {
+fn checkImage(source: []const Pair, table: d.context.Refinement, seen: []bool, work: CheckWork, limits: *d.DerivationLimits) !void {
     const image = table.image;
     for (seen, 0..) |*entry, index| {
         try limits.pollScan(index);
         entry.* = false;
     }
+    // Always check the retained image. When pricing already paid for the
+    // lookups, replay must use exactly those probes.
+    var prepaid = work.prepaid_probes;
+    const available = if (prepaid) |*amount| amount else &limits.max_work;
     for (source) |pair| {
         try limits.charge(0);
-        const i = try d.context.Refinement.find(image, pair, &limits.max_work);
+        const i = try d.context.Refinement.find(image, pair, available);
         seen[i] = true;
     }
+    if ((prepaid orelse 0) != 0) return invalid;
     var rows: usize = 0;
     var width: usize = 0;
     var i: usize = 0;
@@ -45,7 +55,7 @@ fn checkImage(source: []const Pair, table: d.context.Refinement, seen: []bool, r
         rows += 1;
         width = @max(width, i - start);
         for (image[start..i], 0..) |entry, rank| {
-            try limits.charge(replay_work);
+            try limits.charge(work.replay);
             const label: ?u32 = if (i - start == 1) null else @intCast(rank);
             if ((table.save(old, entry.target) catch return invalid) != label) return invalid;
             if ((table.resolve(old, label) catch return invalid) != entry.target) return invalid;
