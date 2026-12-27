@@ -16,12 +16,26 @@ pub const compiler = struct {
     pub const context = struct {
         const std = @import("std");
         const Allocator = std.mem.Allocator;
-        pub const verifyLate = @import("simulation").context.verifyLate;
+        const verify = @import("simulation").context.verifyLate;
+
+        pub fn verifyLate(alloc: Allocator, source: law.context.Late, machine: data.Machine, classes: []const u32, limits: *data.DerivationLimits) !void {
+            _ = try verify(alloc, source, machine, classes, limits);
+        }
+
+        pub const LateReport = struct {
+            raw_states: usize = 0,
+            rounds: usize = 0,
+            states: usize = 0,
+            edges: usize = 0,
+            proof_bytes: usize = 0,
+            frontier_bytes: usize = 0,
+        };
 
         pub const LateImage = struct {
             allocator: Allocator,
             bytes: []const u8,
             expected: check.Identity,
+            report: LateReport = .{},
 
             pub fn deinit(self: *LateImage) void {
                 self.allocator.free(self.bytes);
@@ -35,19 +49,28 @@ pub const compiler = struct {
             var storage = derive.Workspace.init(alloc);
             defer storage.deinit();
             const scratch = storage.allocator();
-            const image: LateImage = built: {
-                var result = try derive.late.lower(scratch, source, limits);
+            var image: LateImage = built: {
+                var peak: usize = undefined;
+                var result = try derive.late.lower(scratch, source, limits, &peak);
                 defer result.deinit();
                 const machine = result.machine;
-                try verifyLate(scratch, source, machine, result.classes, limits);
+                const checked_peak = try verify(scratch, source, machine, result.classes, limits);
                 try limits.charge(2 * @as(u64, machine.states.len) + 4 * @as(u64, machine.edges.len));
                 const expected = try check.identity(machine, binding);
                 const bytes = try check.encode(scratch, machine, binding);
                 errdefer scratch.free(bytes);
                 try limits.charge(0);
-                break :built .{ .allocator = alloc, .bytes = bytes, .expected = expected };
+                break :built .{ .allocator = alloc, .bytes = bytes, .expected = expected, .report = .{
+                    .raw_states = result.classes.len,
+                    .rounds = result.rounds.len,
+                    .states = machine.states.len,
+                    .edges = machine.edges.len,
+                    .proof_bytes = result.round_capacity * @sizeOf(quotient.Round) + result.rounds.len * std.mem.sliceAsBytes(result.classes).len,
+                    .frontier_bytes = @max(peak, checked_peak),
+                } };
             };
-            return .{ .allocator = alloc, .bytes = storage.keepBytes(image.bytes), .expected = image.expected };
+            image.bytes = storage.keepBytes(image.bytes);
+            return image;
         }
     };
 

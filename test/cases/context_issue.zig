@@ -151,6 +151,9 @@ test "§10.3 all passes share the remaining work and honor exact resource limits
         defer same.deinit();
         try std.testing.expectEqualSlices(u8, image.bytes, same.bytes);
         try equal(used, before - at.max_work);
+        try equal(image.report, same.report);
+        if (comptime std.mem.eql(u8, field, "max_frontier_bytes")) try equal(high, image.report.frontier_bytes);
+        if (comptime std.mem.eql(u8, field, "max_proof_bytes")) try equal(high, image.report.proof_bytes);
         var short = d.DerivationLimits{};
         @field(short, field) = @intCast(low);
         try reject(error.Exhausted, compile(alloc, example, &short));

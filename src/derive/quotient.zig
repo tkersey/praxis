@@ -35,6 +35,7 @@ pub const Result = struct {
     classes: []const u32,
     rounds: []const Round,
     round_capacity: usize,
+    frontier_bytes: usize = 0,
     storage: ?[]u8 = null,
 
     pub fn deinit(self: *Result) void {
@@ -156,7 +157,8 @@ pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Res
 fn refine(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
     try start(raw, work);
     const n = raw.states.len;
-    if (n > work.max_frontier_bytes / (3 * @sizeOf(u32))) return error.Exhausted;
+    const row_scratch = 3 * @sizeOf(u32);
+    if (n > work.max_frontier_bytes / row_scratch) return error.Exhausted;
     const round_bytes = @sizeOf(Round) + n * @sizeOf(u32);
     const max_rounds = @min(n, work.max_proof_bytes / round_bytes);
     if (max_rounds == 0) return error.Exhausted;
@@ -219,6 +221,7 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
         .classes = final.classes,
         .rounds = rounds[0..len],
         .round_capacity = rounds.len,
+        .frontier_bytes = n * row_scratch,
     };
 }
 
