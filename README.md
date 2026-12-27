@@ -182,6 +182,24 @@ For the once-only choice between A and B, 13 of the 16 old classes already deter
 
 This computes the supplement relative to the given complete support. If the encoder can see only a projection, use the side-information problem above. The tests derive both observations from the same 4,096 histories and check every observation bit independently.
 
+### Choose a route before observing private inputs
+
+`compiler.context.compileRoutes` takes a two-site protocol. The source owns bit `f` and the site owns bit `d`. The caller chooses a route before seeing either bit. The compiler derives a decision game from the lane expression and each permitted disclosure. All worlds with the same local observation must use the same decision. The protocol must explicitly permit a public lane receipt.
+
+The caller supplies grants and credits to `plan.offers`. The three grant bits authorize reading the site bit (1), sending the source bit (2) and delegating the choice to the site (4). A read can be reliable, deniable, mandatory before any other route, or absent. A denial spends the read price without revealing the site bit. A send includes delegation. Each returned route carries its chooser program for acceptance and, when applicable, its continuation for denial.
+
+For a lane equal to `f XOR d`, the default prices produce these minimum requirements.
+
+| Read policy | Minimal bundles |
+| --- | --- |
+| Reliable | Read with one credit, or send and delegate with two |
+| May deny | Send and delegate with two |
+| Try first, may deny | All three grants and three credits |
+
+With all grants and three credits, an optional deniable read and a direct send both remain available. `plan.minima()` compares resource requirements separately. To run the selected outcome, give `decision.choose` the chooser’s own bit and exactly the permitted disclosure. `decision.belief` reports which worlds remain possible from the same inputs. No joint world index is needed at execution.
+
+The finite model assumes two independent bits, public route selection, a single read attempt and the declared reliable delegation channel. It does not enforce physical delivery or custody of grants.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

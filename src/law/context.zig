@@ -83,3 +83,28 @@ pub const Support = struct {
         }
     }
 };
+
+/// Two private bits. The source initially owns the lane choice. Each enabled
+/// disclosure delivers only the other bit to the actor making the decision.
+pub const Codec = struct {
+    pub const Lane = enum { different, same, source, site, both };
+    pub const Read = enum { absent, reliable, may_deny, try_first };
+
+    lane: Lane = .different,
+    public_lane: bool,
+    read: Read = .reliable,
+    read_cost: u16 = 1,
+    delegate: bool = true,
+    send: bool = true,
+    delegate_cost: u16 = 2,
+
+    pub fn required(self: Codec, f: u1, d: u1) u1 {
+        return switch (self.lane) {
+            .different => f ^ d,
+            .same => ~(f ^ d),
+            .source => f,
+            .site => d,
+            .both => f & d,
+        };
+    }
+};

@@ -152,3 +152,97 @@ pub const Refinement = struct {
         return row[index].target;
     }
 };
+
+/// R, S and D occupy successive bits. Credits are a bound on expenditure
+/// along one execution, including a charged denial.
+pub const Bundle = struct {
+    grants: u3,
+    credits: u32,
+
+    pub fn fits(self: Bundle, available: Bundle) bool {
+        return self.grants & available.grants == self.grants and self.credits <= available.credits;
+    }
+};
+
+pub const Decision = struct {
+    pub const Actor = enum { source, site };
+    actor: Actor,
+    disclosed: bool,
+    lanes: [4]u1,
+    beliefs: [4]u4,
+
+    fn view(self: Decision, own: u1, other: ?u1) !usize {
+        if (self.disclosed != (other != null)) return error.InvalidObservation;
+        return if (other) |bit| 2 * @as(usize, own) + bit else own;
+    }
+
+    /// Bit 2*f + d denotes one possible joint history in this local view.
+    pub fn belief(self: Decision, own: u1, other: ?u1) !u4 {
+        return self.beliefs[try self.view(own, other)];
+    }
+
+    pub fn choose(self: Decision, own: u1, other: ?u1) !u1 {
+        return self.lanes[try self.view(own, other)];
+    }
+};
+
+pub const Route = struct {
+    pub const First = enum { local, read, delegate, send };
+    first: First,
+    need: Bundle,
+    accept: Decision,
+    denied: ?Decision = null,
+    initial_cost: u16,
+
+    pub fn charge(self: Route, denied: bool) !u32 {
+        if (!denied) return self.initial_cost;
+        if (self.denied == null) return error.UnexpectedDenial;
+        return self.need.credits;
+    }
+};
+
+fn List(comptime T: type) type {
+    return struct {
+        // Three direct choices and a read with up to three denial continuations.
+        entries: [6]T = undefined,
+        len: usize = 0,
+
+        pub fn items(self: *const @This()) []const T {
+            return self.entries[0..self.len];
+        }
+
+        fn append(self: *@This(), item: T) void {
+            self.entries[self.len] = item;
+            self.len += 1;
+        }
+    };
+}
+
+pub const Menu = List(Route);
+pub const Minima = List(Bundle);
+
+pub const Routes = struct {
+    programs: Menu,
+
+    /// Select the public route before either participant inspects a bit.
+    pub fn offers(self: *const Routes, available: Bundle) Menu {
+        var menu = Menu{};
+        for (self.programs.items()) |route| {
+            if (route.need.fits(available)) menu.append(route);
+        }
+        return menu;
+    }
+
+    /// Compare the complete guarantees independently of any one budget.
+    pub fn minima(self: *const Routes) Minima {
+        var result = Minima{};
+        const routes = self.programs.items();
+        outer: for (routes, 0..) |candidate, i| {
+            for (routes, 0..) |other, j| {
+                if (other.need.fits(candidate.need) and (j < i or !candidate.need.fits(other.need))) continue :outer;
+            }
+            result.append(candidate.need);
+        }
+        return result;
+    }
+};

@@ -17,6 +17,8 @@ pub const compiler = struct {
         const std = @import("std");
         const Allocator = std.mem.Allocator;
 
+        pub const compileRoutes = derive.routes.build;
+
         pub const verifyRefinement = @import("simulation").refinement.verify;
 
         pub fn compileRefinement(alloc: Allocator, source: []const data.context.Pair, limits: *data.DerivationLimits) !derive.refinement.Solution {
