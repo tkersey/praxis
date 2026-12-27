@@ -4,14 +4,10 @@ import { execFileSync } from "node:child_process"
 import { readFileSync, statfsSync } from "node:fs"
 import { cpus, totalmem, release, platform } from "node:os"
 import { fileURLToPath } from "node:url"
+import { checkout } from "./checkout.mjs"
 
 const cwd = fileURLToPath(new URL("../", import.meta.url))
 const command = (program, ...args) => execFileSync(program, args, { cwd, encoding: "utf8" }).trim()
-const git = (...args) => command("git", ...args)
-function revision() {
-  assert.equal(git("status", "--porcelain", "--untracked-files=all"), "", "Measure a clean checkout")
-  return { commit: git("rev-parse", "HEAD"), tree: git("rev-parse", "HEAD^{tree}") }
-}
 
 // Replay the source word directly after timing. Each table is a sequence
 // of base-(2 * controls) digits indexed by letter, then by current control.
@@ -39,8 +35,10 @@ const families = new Map([
   ["full", [2, ids(256)]],
 ])
 
-const source = revision()
 const workload = JSON.parse(readFileSync(cwd + "test/reference/measurement.v1.json", "utf8"))
+const inputs = [".zigversion", "build.zig", "build.zig.zon", "tools/measure.mjs", "tools/checkout.mjs",
+  "test/reference/measurement.v1.json", workload.generator]
+const source = checkout(cwd, inputs)
 const zig = command("zig", "version")
 assert.equal(zig, readFileSync(cwd + ".zigversion", "utf8").trim())
 const environment = {
@@ -59,7 +57,7 @@ assert.equal(workload.version, 1)
 assert.equal(args.join(" "), workload.command)
 const start = new Date().toISOString()
 const samples = command(...args).split("\n").map(line => JSON.parse(line))
-assert.deepEqual(revision(), source)
+assert.deepEqual(checkout(cwd, inputs), source)
 assert.deepEqual(workload.order, [...families.keys()])
 assert.deepEqual(samples.map(row => row.family), workload.order)
 const history = workload.history

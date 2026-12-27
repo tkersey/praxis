@@ -1,0 +1,50 @@
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import test from "node:test"
+import { checkout } from "../../tools/checkout.mjs"
+
+test("the reported commit describes the supplied directory and its actual inputs", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "praxis-checkout-"))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+  const git = (...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim()
+  git("init", "-q")
+  const file = join(cwd, "input")
+  writeFileSync(file, "original")
+  writeFileSync(join(cwd, ".gitignore"), "out/\n")
+  git("add", "input", ".gitignore")
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Fixture")
+  const expected = { commit: git("rev-parse", "HEAD"), tree: git("rev-parse", "HEAD^{tree}") }
+  const check = () => checkout(cwd, ["input"])
+  assert.deepEqual(check(), expected)
+  const nested = join(cwd, "out")
+  mkdirSync(nested)
+  assert.throws(() => checkout(nested, ["input"]), /checkout root/)
+  assert.throws(() => checkout(cwd, ["out/missing"]), /untracked input/)
+  for (const flag of ["assume-unchanged", "skip-worktree"]) {
+    git("update-index", "--" + flag, "input")
+    writeFileSync(file, "modified")
+    assert.equal(git("status", "--porcelain"), "")
+    assert.throws(check, /input/)
+    writeFileSync(file, "original")
+    git("update-index", "--no-" + flag, "input")
+    assert.deepEqual(check(), expected)
+  }
+  const peer = join(nested, "peer")
+  git("worktree", "add", "-q", "--detach", peer)
+  assert.deepEqual(checkout(peer, ["input"]), expected)
+  writeFileSync(join(peer, "input"), "changed")
+  const previous = process.env.GIT_WORK_TREE
+  try {
+    process.env.GIT_WORK_TREE = peer
+    assert.deepEqual(check(), expected)
+    assert.throws(() => checkout(peer, ["input"]), /clean checkout/)
+  } finally {
+    if (previous === undefined) delete process.env.GIT_WORK_TREE
+    else process.env.GIT_WORK_TREE = previous
+  }
+})

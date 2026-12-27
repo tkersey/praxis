@@ -301,6 +301,8 @@ Run `node tools/reference.mjs` to check the inventory alone. To verify the exact
 node tools/reference.mjs "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UPDATED"
 ```
 
+Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `node --test test/reference/checkout.test.mjs` to exercise these checks in a temporary repository.
+
 Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Kosmos needs `KOSMOS_PACKAGES` set to the install prefix produced by `zig build prefetch-recovery -p "$KOSMOS_PACKAGES"`. For each Protean checkout use its documented native setup with the matching archives and SQLite. Its package inventory includes permissions. Use a fresh package directory with the normal 022 creation mask. Keep reference builds outside the Praxis build graph.
 
 ### Capture a benchmark sample

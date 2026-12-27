@@ -1,6 +1,6 @@
 // Verify the comparison inputs without linking or executing a reference product.
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { checkout } from "./checkout.mjs"
 import { readFileSync, statSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
@@ -48,15 +48,9 @@ const dirs = process.argv.slice(2)
 if (dirs.length) {
   assert.equal(dirs.length, keys.length, "Supply Horos, Kosmos, original Protean and updated Protean checkouts in order")
   for (const [i, key] of keys.entries()) {
-    const git = (...args) => execFileSync("git", args, { cwd: dirs[i], encoding: "utf8" }).trim()
-    assert.equal(git("rev-parse", "--show-prefix"), "", key)
-    assert.equal(git("rev-parse", "HEAD"), revisions[key], key)
-    assert.equal(git("status", "--porcelain", "--untracked-files=all"), "", key + " has local changes")
-    const files = new Set(git("ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0"))
     const checks = key === "original" || key === "updated" ? protean.shared.concat(groups[key]) : groups[key]
-    for (const { fixture } of checks) {
-      assert(files.has(fixture) && statSync(dirs[i] + "/" + fixture).isFile(), key + " missing " + fixture)
-    }
+    const source = checkout(dirs[i], checks.map(row => row.fixture))
+    assert.equal(source.commit, revisions[key], key)
     console.log(key, revisions[key], checks.length, "fixture references verified")
   }
 }
