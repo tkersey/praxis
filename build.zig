@@ -93,6 +93,7 @@ pub fn build(b: *Build) void {
         .{ lineage, "wire" },
         .{ context, "context_late" },
         .{ context, "context_issue" },
+        .{ context, "context_stream" },
         .{ context, "context_choice" },
         .{ context, "context_coordination" },
     };
@@ -130,6 +131,15 @@ pub fn build(b: *Build) void {
     produce.has_side_effects = true;
     const saved = produce.addOutputFileArg2("snapshot", .{});
     protocol.dependOn(demo);
+
+    const bench_context = b.step("bench-context", "Measure issued classifier plans and detached updates");
+    const late_measure = b.createModule(.{ .root_source_file = b.path("apps/bench_context.zig"), .target = target, .optimize = optimize });
+    late_measure.addImport("praxis", lib);
+    const measure_context = b.addExecutable(.{ .name = "praxis-bench-context", .root_module = late_measure });
+    audit_step.dependOn(&measure_context.step);
+    const samples = b.addRunArtifact(measure_context);
+    samples.has_side_effects = true;
+    bench_context.dependOn(&samples.step);
 
     const late_demo = b.step("demo-context", "Choose a classifier after resuming in a second process");
     const late_driver = b.createModule(.{ .root_source_file = b.path("apps/late.zig"), .target = target, .optimize = optimize });

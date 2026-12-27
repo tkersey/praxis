@@ -63,6 +63,21 @@ The custodian supplies a trusted late-program identity to admission. The plan ow
 
 The baseline is commit `b7d794d8071c5d8852baf9aa0f7f9a620d120857`, also the tree merged in `5209a47`. With Zig 0.17.1 on `aarch64-macos.27.4...27.4-none` in Debug, `zig build bench` produced the versioned inventory above, SHA-256 `1db38d6199928667050e27309fcf72d78512c56b8097b78d929e5221c790615f`.
 
+### Measure the classifier families
+
+Run `zig build bench-context -Doptimize=ReleaseSafe` for one JSON record per family. Each run feeds `bab` then repeats `a` to 65,536 inputs. It measures compilation, admission, updates, one freeze, the first restore on the admitted plan and 4,096 restore-and-finish trials. The timings are single-run samples. Outputs include the target, mode, binding, image digest and logical work.
+
+| Family in selector order | Raw states including terminal | Open classes | Image bytes |
+| --- | ---: | ---: | ---: |
+| 193 | 6 | 5 | 280 |
+| 193, 59 | 11 | 10 | 518 |
+| All four one-control tables | 10 | 9 | 640 |
+| All 256 two-control tables | 4,376 | 2,927 | 6,061,060 |
+
+Each saved state takes 126 bytes. Share the immutable program across instances. The compiler report counts the peak frontier requested by discovery, refinement or verification, including overlapping scratch. Proof bytes count the allocated refinement descriptors and retained class maps at issue. Both exclude the emitted program, allocator overhead, stack and process costs. No proof map is needed at recovery.
+
+The full family has 1,541 distinct immediate answer vectors. Allow one more input and that becomes 2,635. Two further inputs suffice to distinguish all 2,927 open classes for this family. The independent stream comparison checks every answer and both successors at all 4,375 reachable stream states. Other families can need longer distinguishing inputs.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

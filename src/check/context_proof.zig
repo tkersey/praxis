@@ -61,7 +61,7 @@ fn edges(m: d.Machine, id: usize) []const d.Edge {
     return m.edges[id * m.action_count ..][0..m.action_count];
 }
 
-fn simulate(alloc: Allocator, source: Late, machine: d.Machine, classes: []const u32, limits: *Limits) !void {
+fn simulate(alloc: Allocator, source: Late, machine: d.Machine, classes: []const u32, limits: *Limits) !usize {
     const open = classes[0 .. classes.len - 1];
     const terminal = machine.states.len - 1;
     if (classes[open.len] != terminal) return invalid;
@@ -95,6 +95,7 @@ fn simulate(alloc: Allocator, source: Late, machine: d.Machine, classes: []const
         }
     }
     if (seen != terminal) return invalid;
+    return tuples.bytes.len;
 }
 
 fn signature(machine: d.Machine, id: usize, key: []u8) void {
@@ -113,7 +114,7 @@ fn signature(machine: d.Machine, id: usize, key: []u8) void {
     }
 }
 
-fn separate(alloc: Allocator, machine: d.Machine, limits: *Limits) !void {
+fn separate(alloc: Allocator, machine: d.Machine, limits: *Limits) !usize {
     const n = machine.states.len - 1;
     const bytes = @as(u64, n) * 2 * @sizeOf(u32);
     if (bytes > limits.max_frontier_bytes) return error.Exhausted;
@@ -145,9 +146,10 @@ fn separate(alloc: Allocator, machine: d.Machine, limits: *Limits) !void {
         if (keys.count == previous) return invalid;
         std.mem.swap(@TypeOf(current), &current, &next);
     }
+    return storage.len + keys.bytes.len;
 }
 
-pub fn verifyLate(alloc: Allocator, source: Late, machine: d.Machine, classes: []const u32, limits: *Limits) !void {
+pub fn verifyLate(alloc: Allocator, source: Late, machine: d.Machine, classes: []const u32, limits: *Limits) !usize {
     try limits.charge(1);
     source.validate() catch return invalid;
     if (machine.action_count != source.tables.len + 2 or classes.len < 2 or classes.len > std.math.maxInt(u32)) return invalid;
@@ -158,7 +160,8 @@ pub fn verifyLate(alloc: Allocator, source: Late, machine: d.Machine, classes: [
         try limits.charge(1);
         if (state.view != 0 or state.sort != @intFromBool(i == machine.states.len - 1)) return invalid;
     }
-    try simulate(alloc, source, machine, classes, limits);
-    try separate(alloc, machine, limits);
+    const replay = try simulate(alloc, source, machine, classes, limits);
+    const refinement = try separate(alloc, machine, limits);
     try limits.charge(0);
+    return @max(replay, refinement);
 }
