@@ -1,4 +1,5 @@
 const std = @import("std");
+const publish = @import("fixture.zig").publish;
 const p = @import("praxis");
 
 pub fn main(init: std.process.Init) !void {
@@ -57,6 +58,6 @@ pub fn main(init: std.process.Init) !void {
         defer plan.deinit();
         const cut = try p.run.enter(plan, try encoder.entry(x, allowed));
         _ = try p.run.freeze(plan, cut, buffer[64..offset]);
-        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = buffer });
+        try publish(init.io, std.Io.Dir.cwd(), args[1], &.{buffer});
     }
 }

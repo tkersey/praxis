@@ -1,4 +1,5 @@
 const std = @import("std");
+const publish = @import("fixture.zig").publish;
 const p = @import("praxis");
 
 pub fn main(init: std.process.Init) !void {
@@ -17,10 +18,7 @@ pub fn main(init: std.process.Init) !void {
     try ba.push(.b);
     try ba.push(.a);
 
-    const file = try std.Io.Dir.cwd().createFile(init.io, args[1], .{});
-    defer file.close(init.io);
-    var buf: [p.run.cut_size]u8 = undefined;
-    try file.writeStreamingAll(init.io, try ab.freeze(&buf));
-    try file.writeStreamingAll(init.io, try ba.freeze(&buf));
-    try file.writeStreamingAll(init.io, image.bytes);
+    var first: [p.run.cut_size]u8 = undefined;
+    var second: [p.run.cut_size]u8 = undefined;
+    try publish(init.io, std.Io.Dir.cwd(), args[1], &.{ try ab.freeze(&first), try ba.freeze(&second), image.bytes });
 }
