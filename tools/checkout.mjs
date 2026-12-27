@@ -1,10 +1,10 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { lstatSync, realpathSync } from "node:fs"
+import { constants, copyFileSync, lstatSync, mkdirSync, realpathSync } from "node:fs"
 import { join } from "node:path"
 
 // Git must answer for this checkout, even when invoked from another Git command.
-export function checkout(directory, required) {
+export function checkout(directory, required, snapshot) {
   const cwd = realpathSync(directory)
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
   const git = (...args) => execFileSync("git", ["--no-replace-objects", ...args], {
@@ -25,6 +25,7 @@ export function checkout(directory, required) {
     const stat = lstatSync(join(cwd, path))
     if (kind === "tree") {
       assert(stat.isDirectory(), path)
+      if (snapshot) mkdirSync(join(snapshot, path))
     } else {
       assert(kind === "blob" && stat.isFile(), path)
       assert.equal(stat.mode & 0o100 ? "100755" : "100644", mode, path)
@@ -36,7 +37,10 @@ export function checkout(directory, required) {
   for (let i = 0; i < paths.length; i += 128) {
     const batch = paths.slice(i, i + 128)
     const actual = git("hash-object", "--no-filters", "--", ...batch).split("\n")
-    for (const [j, path] of batch.entries()) assert.equal(actual[j], blobs.get(path), path)
+    for (const [j, path] of batch.entries()) {
+      assert.equal(actual[j], blobs.get(path), path)
+      if (snapshot) copyFileSync(join(cwd, path), join(snapshot, path), constants.COPYFILE_EXCL)
+    }
   }
   return { commit, tree }
 }

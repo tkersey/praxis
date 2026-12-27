@@ -307,7 +307,7 @@ Run each listed reference command separately from the corresponding project root
 
 ### Capture a benchmark sample
 
-From a clean Git checkout run `node tools/measure.mjs`. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The JSON report includes the host, source commit and tree, toolchain, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout.
+From a clean Git checkout run `node tools/measure.mjs`. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The script copies only verified tracked files to a temporary directory and builds there with a fresh Zig local cache. An ignored file cannot supply a missing import. The JSON report includes the host, build filesystem, source commit and tree, toolchain, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout.
 
 After timing, the script scans the original word once per classifier. It checks the family dimensions, first answer and total accepted across the round-robin trials. Two wrong answers can cancel in that total. The independent context tests compare individual selectors.
 

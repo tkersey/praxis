@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -15,7 +15,12 @@ test("the reported commit describes the supplied directory and its actual inputs
   const file = join(cwd, "input")
   writeFileSync(file, "original")
   writeFileSync(join(cwd, ".gitignore"), "out/\n")
-  git("add", "input", ".gitignore")
+  mkdirSync(join(cwd, "src"))
+  writeFileSync(join(cwd, "src/main.zig"), 'const dependency = @import("local.zig");')
+  mkdirSync(join(cwd, ".git/info"), { recursive: true })
+  writeFileSync(join(cwd, ".git/info/exclude"), "src/local.zig\n")
+  writeFileSync(join(cwd, "src/local.zig"), "pub const local = true;")
+  git("add", "input", ".gitignore", "src/main.zig")
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Fixture")
   const expected = { commit: git("rev-parse", "HEAD"), tree: git("rev-parse", "HEAD^{tree}") }
@@ -23,6 +28,11 @@ test("the reported commit describes the supplied directory and its actual inputs
   assert.deepEqual(check(), expected)
   const nested = join(cwd, "out")
   mkdirSync(nested)
+  const snapshot = mkdtempSync(join(nested, "snapshot-"))
+  assert.deepEqual(checkout(cwd, ["input"], snapshot), expected)
+  assert.deepEqual(readdirSync(join(snapshot, "src")), ["main.zig"])
+  assert.deepEqual(readFileSync(join(snapshot, "src/main.zig")), readFileSync(join(cwd, "src/main.zig")))
+  assert(!readdirSync(snapshot).includes("out"))
   assert.throws(() => checkout(nested, ["input"]), /checkout root/)
   assert.throws(() => checkout(cwd, ["out/missing"]), /untracked input/)
   for (const flag of ["assume-unchanged", "skip-worktree"]) {

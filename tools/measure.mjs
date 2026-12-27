@@ -1,13 +1,13 @@
 // A single offline sample of the finite implementation, with its environment.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { readFileSync, statfsSync } from "node:fs"
-import { cpus, totalmem, release, platform } from "node:os"
+import { mkdtempSync, readFileSync, rmSync, statfsSync } from "node:fs"
+import { cpus, totalmem, release, platform, tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { checkout } from "./checkout.mjs"
 
 const cwd = fileURLToPath(new URL("../", import.meta.url))
-const command = (program, ...args) => execFileSync(program, args, { cwd, encoding: "utf8" }).trim()
 
 // Replay the source word directly after timing. Each table is a sequence
 // of base-(2 * controls) digits indexed by letter, then by current control.
@@ -38,8 +38,7 @@ const families = new Map([
 const workload = JSON.parse(readFileSync(cwd + "test/reference/measurement.v1.json", "utf8"))
 const inputs = [".zigversion", "build.zig", "build.zig.zon", "tools/measure.mjs", "tools/checkout.mjs",
   "test/reference/measurement.v1.json", workload.generator]
-const source = checkout(cwd, inputs)
-const zig = command("zig", "version")
+const zig = execFileSync("zig", ["version"], { cwd, encoding: "utf8" }).trim()
 assert.equal(zig, readFileSync(cwd + ".zigversion", "utf8").trim())
 const environment = {
   cpu: cpus()[0].model,
@@ -47,7 +46,6 @@ const environment = {
   memory_bytes: totalmem(),
   os: platform(),
   release: release(),
-  filesystem_type: statfsSync(cwd).type,
   external_limits: process.env.PRAXIS_RESOURCE_LIMITS ?? "unspecified",
   zig,
   node: process.version,
@@ -55,8 +53,25 @@ const environment = {
 const args = ["zig", "build", "bench-context", "-Doptimize=ReleaseSafe"]
 assert.equal(workload.version, 1)
 assert.equal(args.join(" "), workload.command)
-const start = new Date().toISOString()
-const samples = command(...args).split("\n").map(line => JSON.parse(line))
+
+// An ignored file can satisfy a transitive import in an otherwise clean tree.
+// Give Zig only the checked files and a fresh local cache.
+function measure() {
+  const snapshot = mkdtempSync(join(tmpdir(), "praxis-measure-"))
+  try {
+    const source = checkout(cwd, inputs, snapshot)
+    const { ZIG_LOCAL_CACHE_DIR, ...env } = process.env
+    environment.filesystem_type = statfsSync(snapshot).type
+    const start = new Date().toISOString()
+    const output = execFileSync(args[0], args.slice(1), { cwd: snapshot, env, encoding: "utf8" })
+    const samples = output.trim().split("\n").map(line => JSON.parse(line))
+    return { start, source, samples }
+  } finally {
+    rmSync(snapshot, { recursive: true, force: true })
+  }
+}
+
+const { start, source, samples } = measure()
 assert.deepEqual(checkout(cwd, inputs), source)
 assert.deepEqual(workload.order, [...families.keys()])
 assert.deepEqual(samples.map(row => row.family), workload.order)
