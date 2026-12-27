@@ -16,6 +16,26 @@ pub const compiler = struct {
     pub const context = struct {
         const std = @import("std");
         const Allocator = std.mem.Allocator;
+        pub fn verifySupport(alloc: Allocator, source: law.context.Support, table: data.context.SupportTable, order: law.context.Order, result: data.context.SupportResult, limits: *data.DerivationLimits) !void {
+            try source.validateDimensions(limits);
+            try @import("simulation").support.verify(alloc, source, table, order, result, limits);
+        }
+
+        pub fn compileSupport(alloc: Allocator, source: law.context.Support, order: law.context.Order, limits: *data.DerivationLimits) !derive.support.Solution {
+            try source.validate(limits);
+            const proof = @import("simulation").support;
+            var solution = blk: {
+                const proposal = try derive.support.propose(alloc, source, order, limits);
+                errdefer alloc.free(proposal.labels);
+                try proof.prepare(source, proposal.labels, proposal.cells, order, proposal.pathLen(), limits);
+                break :blk try derive.support.emit(alloc, source, order, proposal, limits);
+            };
+            errdefer solution.deinit();
+            try proof.finish(alloc, source, solution.table, order, solution.result, limits);
+            try limits.charge(0);
+            return solution;
+        }
+
         const verify = @import("simulation").context.verifyLate;
 
         pub fn verifyLate(alloc: Allocator, source: law.context.Late, machine: data.Machine, classes: []const u32, limits: *data.DerivationLimits) !void {

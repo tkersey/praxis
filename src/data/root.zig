@@ -26,9 +26,15 @@ pub const DerivationLimits = struct {
     max_pairs: usize = 1 << 20,
     expired: ?*const std.atomic.Value(bool) = null,
 
+    /// Interrupt long, already charged scans without charging twice.
+    pub fn pollScan(self: *DerivationLimits, index: usize) error{Exhausted}!void {
+        if (index % 256 == 0) try self.charge(0);
+    }
+
     pub fn charge(self: *DerivationLimits, cost: u64) error{Exhausted}!void {
         if (self.expired) |signal| if (signal.load(.monotonic)) return error.Exhausted;
         if (self.max_work < cost) return error.Exhausted;
         self.max_work -= cost;
     }
 };
+pub const context = @import("context.zig");

@@ -98,3 +98,4 @@ pub fn verify(term: law.Term, promise: law.Promise, binding: [32]u8, m: d.Machin
     try budget.charge(0);
 }
 pub const action = @import("action_proof.zig");
+pub const support = @import("support.zig");
