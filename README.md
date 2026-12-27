@@ -146,6 +146,8 @@ while (true) {
 
 The allocator and optional `max_labels` and `max_states` bounds limit each instance. Invalid input, a rejected descriptor or a failed allocation leaves the previous prefix available. A successful `begin` commits the choice and closes ingestion.
 
+Use one owner per word. Keep the allocator alive through disposal and borrowed inputs stable until the call returns. A synchronous allocator callback that calls `append`, `begin` or `step` during ingestion or classifier selection receives `error.Busy`. Once the answer is committed, the same calls receive `error.Finished`, even during descriptor release. Call `deinit` once, outside all operations and callbacks. All aliases expire when disposal starts.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

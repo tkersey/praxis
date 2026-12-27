@@ -164,3 +164,94 @@ test "§10.3 abandoning a partial scan or failing one byte short returns the who
     try reject(error.OutOfMemory, pause(&fixed));
     try equal(0, fixed.end_index);
 }
+
+const counts_b = [_]w.Row{.{ .{ .target = 0, .match = 0 }, .{ .target = 0, .match = 1 } }};
+
+const Hook = struct {
+    backing: std.mem.Allocator,
+    word: *w.Word = undefined,
+    at: enum { off, acquire, release } = .off,
+    nested: enum { begin, step } = .begin,
+    fail: bool = false,
+    result: ?anyerror = null,
+    frees: usize = 0,
+
+    fn allocator(self: *Hook) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = acquire,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = release,
+        } };
+    }
+
+    fn invoke(self: *Hook) void {
+        self.at = .off;
+        self.result = error.UnexpectedSuccess;
+        switch (self.nested) {
+            .begin => self.word.begin(.{ .rows = &counts_b }) catch |err| {
+                self.result = err;
+            },
+            .step => _ = self.word.step(0) catch |err| {
+                self.result = err;
+                return;
+            },
+        }
+    }
+
+    fn acquire(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Hook = @ptrCast(@alignCast(ctx));
+        if (self.at == .acquire) {
+            self.invoke();
+            if (self.fail) return null;
+        }
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+
+    fn release(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *Hook = @ptrCast(@alignCast(ctx));
+        self.frees += 1;
+        if (self.at == .release) self.invoke();
+        self.backing.rawFree(bytes, alignment, ra);
+    }
+};
+
+test "allocator callbacks cannot capture an uncommitted prefix or replace a classifier" {
+    for ([_]bool{ false, true }) |fail| {
+        var hook = Hook{ .backing = alloc, .fail = fail };
+        const word = try w.Word.init(hook.allocator(), .{});
+        defer word.deinit();
+        hook.word = word;
+        hook.at = .acquire;
+        if (fail) {
+            try reject(error.OutOfMemory, word.append("bb"));
+            try word.append("bb");
+        } else try word.append("bb");
+        try equal(error.Busy, hook.result.?);
+
+        hook.result = null;
+        hook.at = .release;
+        try reject(error.InvalidLetter, word.append("x"));
+        try equal(error.Busy, hook.result.?);
+        hook.result = null;
+        hook.at = .acquire;
+        if (fail) {
+            try reject(error.OutOfMemory, word.begin(.{ .rows = &counts_b }));
+            try word.begin(.{ .rows = &counts_b });
+        } else try word.begin(.{ .rows = &counts_b });
+        try equal(error.Busy, hook.result.?);
+        try equal(true, (try word.step(2)).?);
+    }
+}
+
+test "the empty scan finishes before releasing its descriptor" {
+    var hook = Hook{ .backing = alloc, .nested = .step };
+    const word = try w.Word.init(hook.allocator(), .{});
+    defer word.deinit();
+    hook.word = word;
+    try word.begin(.{ .rows = &counts_b });
+    hook.at = .release;
+    try equal(false, (try word.step(0)).?);
+    try equal(error.Finished, hook.result.?);
+    try equal(1, hook.frees);
+}

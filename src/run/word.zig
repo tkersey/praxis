@@ -35,9 +35,21 @@ const State = struct {
     max_states: usize,
     first: ?*align(1) Chunk = null,
     last: ?*align(1) Chunk = null,
-    phase: union(enum) { open, scanning: Cursor, finished } = .open,
+    phase: union(enum) { open, busy, scanning: Cursor, finished } = .open,
+
+    // The allocator can synchronously call back into this word. Keep the
+    // reservation until any failed allocation or validation has unwound.
+    fn reserve(self: *align(1) State) !void {
+        switch (self.phase) {
+            .open => self.phase = .busy,
+            .busy => return error.Busy,
+            .scanning, .finished => return error.Finished,
+        }
+    }
 };
 
+/// Single owner. Keep borrowed inputs stable through each call. Deinitialize
+/// once, outside calls and allocator callbacks. No alias survives disposal.
 pub const Word = opaque {
     fn state(self: *Word) *align(1) State {
         return @ptrCast(self);
@@ -52,7 +64,10 @@ pub const Word = opaque {
     pub fn deinit(self: *Word) void {
         const owner = self.state();
         const alloc = owner.alloc;
-        if (owner.phase == .scanning) alloc.free(owner.phase.scanning.rows);
+        const phase = owner.phase;
+        std.debug.assert(phase != .busy);
+        owner.phase = .finished;
+        if (phase == .scanning) alloc.free(phase.scanning.rows);
         var last = owner.last;
         while (last) |chunk| {
             last = chunk.previous;
@@ -63,7 +78,8 @@ pub const Word = opaque {
 
     pub fn append(self: *Word, labels: []const u8) !void {
         const owner = self.state();
-        if (owner.phase != .open) return error.Finished;
+        try owner.reserve();
+        defer owner.phase = .open;
         if (labels.len > owner.remaining) return error.Exhausted;
         if (labels.len == 0) return;
 
@@ -85,7 +101,8 @@ pub const Word = opaque {
 
     pub fn begin(self: *Word, descriptor: Descriptor) !void {
         const owner = self.state();
-        if (owner.phase != .open) return error.Finished;
+        try owner.reserve();
+        errdefer owner.phase = .open;
         if (descriptor.rows.len == 0 or descriptor.initial != 0) return error.InvalidClassifier;
         if (descriptor.rows.len > owner.max_states) return error.Exhausted;
         const rows = try owner.alloc.alignedAlloc(Row, .@"1", descriptor.rows.len);
@@ -103,6 +120,7 @@ pub const Word = opaque {
         const owner = self.state();
         var cursor = switch (owner.phase) {
             .open => return error.NotStarted,
+            .busy => return error.Busy,
             .finished => return error.Finished,
             .scanning => |active| active,
         };
@@ -124,8 +142,8 @@ pub const Word = opaque {
             }
             remaining -= 1;
         }
-        owner.alloc.free(cursor.rows);
         owner.phase = .finished;
+        owner.alloc.free(cursor.rows);
         return cursor.matches == 2;
     }
 };
