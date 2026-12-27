@@ -38,6 +38,14 @@ pub fn main(init: std.process.Init) !u8 {
     if (eql(u8, args[1], "git-worker"))
         return wait(io, env.get("PRAXIS_GIT_CALLS").?);
     if (eql(u8, std.fs.path.basename(args[0]), "git")) {
+        if (eql(u8, mode, "diagnostic")) {
+            const log = std.Io.File.stderr();
+            try log.writeStreamingAll(io, "driver ready\n");
+            const block: [8192]u8 = @splat('x');
+            for (0..256) |_| try log.writeStreamingAll(io, &block);
+            try log.writeStreamingAll(io, "end of diagnostic\n");
+            return 1;
+        }
         // Only the helper can acknowledge TERM. Killing just Git cannot pass.
         posix.sigaction(.TERM, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
         var helper = try std.process.spawn(io, .{ .argv = &.{ args[0], "git-worker" } });

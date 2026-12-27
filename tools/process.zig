@@ -6,19 +6,35 @@ const Child = std.process.Child;
 
 var signal = std.atomic.Value(u32).init(0);
 var parent: ?posix.pid_t = null;
+const delivering: u32 = 1 << 31;
 
 fn cancel(sig: SIG) callconv(.c) void {
-    _ = signal.cmpxchgStrong(0, @backingInt(sig), .monotonic, .monotonic);
+    if (signal.cmpxchgStrong(0, @backingInt(sig), .monotonic, .monotonic)) |old| {
+        if (old & delivering != 0) std.c._exit(1);
+    }
 }
 
 fn reason() ?SIG {
-    if (parent) |expected| if (std.c.getppid() != expected) cancel(.HUP);
-    const raw = signal.load(.monotonic);
-    return if (raw == 0) null else @fromBackingInt(raw);
+    const raw = signal.load(.monotonic) & ~delivering;
+    if (raw != 0) return @fromBackingInt(raw);
+    if (parent) |expected| if (std.c.getppid() != expected) return .HUP;
+    return null;
 }
 
 pub fn interrupted() !void {
     if (reason() != null) return error.Interrupted;
+}
+
+// After scratch removal (worker) or reap (launcher), nothing needs to
+// defer termination. A signal either won before this handoff or exits
+// even in a blocked write. Never publish after the former.
+fn endDeferral() ?SIG {
+    _ = signal.fetchOr(delivering, .monotonic);
+    return reason();
+}
+
+pub fn finish() !void {
+    if (endDeferral() != null) return error.Interrupted;
 }
 
 // Keep the first failing command's evidence in the measurement arena.
@@ -29,27 +45,53 @@ pub fn failed(git: ?Text, status: Child.Term, stderr: Text) void {
     if (parent != null) failure = .{ .git = git, .status = status, .stderr = stderr };
 }
 
-pub fn diagnose(err: anyerror) void {
-    if (err == error.Interrupted or err == error.MeasurementFailed) if (reason()) |sig| {
-        var fds = [_]posix.pollfd{.{ .fd = 2, .events = posix.POLL.OUT, .revents = 0 }};
-        if ((posix.poll(&fds, 0) catch 0) == 0 or fds[0].revents & posix.POLL.OUT == 0) return;
-        std.debug.print("Benchmark stopped: SIG{t}\n", .{sig});
-    };
+// The private worker pipe carries either a successful report or a diagnostic
+// (exit 2). Only the launcher can block on an external reader after cleanup.
+const diagnostic = 2;
+
+// The caller already asked to stop. Try one small diagnostic on a
+// receptive sink, including the driver's acknowledgment when available.
+fn stopped(sig: SIG, detail: Text) u8 {
+    var fds = [_]posix.pollfd{.{ .fd = 2, .events = posix.POLL.OUT, .revents = 0 }};
+    if ((posix.poll(&fds, 0) catch 0) != 0 and fds[0].revents & posix.POLL.OUT != 0) {
+        var buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Benchmark stopped: SIG{t}\n{s}", .{ sig, detail[0..@min(448, detail.len)] }) catch unreachable;
+        _ = std.c.write(2, msg.ptr, msg.len);
+    }
+    return 1;
+}
+
+pub fn diagnose(io: Io, err: anyerror) u8 {
+    const sig = endDeferral();
+    if (parent == null) {
+        if (sig) |s| return stopped(s, "");
+        std.debug.print("error: {s}\n", .{@errorName(err)});
+        return 1;
+    }
+    var buf: [1024]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buf);
+    writeFailure(&out.interface, err) catch return 1;
+    return diagnostic;
+}
+
+fn writeFailure(out: *Io.Writer, err: anyerror) !void {
     if (failure) |f| {
         if (f.git) |name| {
-            std.debug.print("git {s} {f}: {s}", .{ name, f.status, f.stderr });
+            try out.print("git {s} {f}: {s}", .{ name, f.status, f.stderr });
         } else switch (f.status) {
-            .exited => |code| std.debug.print("Benchmark stopped: {d}\n", .{code}),
-            .signal => |sig| std.debug.print("Benchmark stopped: SIG{t}\n", .{sig}),
-            else => |status| std.debug.print("Benchmark stopped: {f}\n", .{status}),
+            .exited => |code| try out.print("Benchmark stopped: {d}\n", .{code}),
+            .signal => |sig| try out.print("Benchmark stopped: SIG{t}\n", .{sig}),
+            else => |status| try out.print("Benchmark stopped: {f}\n", .{status}),
         }
     }
-    std.debug.print("error: {s}\n", .{@errorName(err)});
+    try out.print("error: {s}\n", .{@errorName(err)});
+    try out.flush();
 }
 
 /// The worker owns both scratch and the build. Even if the invoking process
 /// dies without running any handlers, its worker can still clean up.
-pub fn begin(init: std.process.Init) !bool {
+/// Return the launcher's exit code, or null to run the worker.
+pub fn begin(init: std.process.Init) !?u8 {
     const mask = posix.sigemptyset();
     posix.sigaction(.CHLD, &.{ .handler = .{ .handler = SIG.DFL }, .mask = mask, .flags = 0 }, null);
     // A launcher can leave these signals blocked across exec. The driver
@@ -69,7 +111,7 @@ pub fn begin(init: std.process.Init) !bool {
         // TOSTOP on the controlling terminal must not suspend its writes.
         posix.sigaction(.TTOU, &.{ .handler = .{ .handler = SIG.IGN }, .mask = mask, .flags = 0 }, null);
         try interrupted();
-        return true;
+        return null;
     }
     if (args.len != 1) return error.UnexpectedArgument;
     const exe = try std.process.executablePathAlloc(init.io, arena);
@@ -104,10 +146,16 @@ pub fn begin(init: std.process.Init) !bool {
     }
     try report.checkAnyError();
     const status = try worker.wait(io);
+    const bytes = report.reader(0).buffered();
+    const failed_report = status == .exited and status.exited == diagnostic;
+    if (endDeferral()) |sig| return stopped(sig, if (failed_report) bytes else "");
+    if (failed_report) {
+        try Io.File.stderr().writeStreamingAll(io, bytes);
+        return 1;
+    }
     if (!status.success()) return error.MeasurementFailed;
-    try interrupted();
-    try Io.File.stdout().writeStreamingAll(io, report.reader(0).buffered());
-    return false;
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+    return 0;
 }
 
 // POSIX waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT) observes death

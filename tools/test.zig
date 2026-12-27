@@ -58,13 +58,15 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
     try streams.checkAnyError();
     const term = try cli.wait(io);
     const log = err.buffered();
-    errdefer std.debug.print("mode={s} signal={?t} {f}\n{s}\n", .{ mode, signal, term, log });
+    errdefer std.debug.print("mode={s} signal={?t} {f}\n{s}\n", .{ mode, signal, term, log[0..@min(log.len, 4096)] });
     try expect(streams.reader(0).buffered().len == 0);
     try expect(pending == null and contains(log, evidence));
     if (signal == .KILL) {
         try expect(term == .signal and term.signal == .KILL);
     } else try expect(term == .exited and term.exited != 0);
-    if (signal != null) try expect(contains(log, "driver received TERM"));
+    if (std.mem.eql(u8, mode, "diagnostic")) {
+        try expect(contains(log, "end of diagnostic") == (signal == null));
+    } else if (signal != null) try expect(contains(log, "driver received TERM"));
     if (std.mem.eql(u8, mode, "closed") or std.mem.eql(u8, mode, "open")) {
         try expect(contains(log, "worker ready") and !contains(log, "worker escaped"));
     }
@@ -137,6 +139,10 @@ test "private measurement releases its build, workers and scratch on every failu
     try run(&repo, "git", .INT, "Benchmark stopped: SIGINT");
     try std.testing.expectEqualStrings("G", try tmp.dir.readFileAlloc(io, "calls", a, .unlimited));
     _ = repo.env.swapRemove("PRAXIS_GIT_CALLS");
+    // Git's stderr is captured. Its first byte reaches us only when the
+    // command is gone and the CLI is delivering more than a pipe can hold.
+    try run(&repo, "diagnostic", null, "driver ready");
+    try run(&repo, "diagnostic", .TERM, "driver ready");
     try tmp.dir.deleteFile(io, "bin/git");
     try repo.dir.writeFile(io, .{ .sub_path = "tools/process.zig", .data = "// different process runner\n" });
     try repo.git(&.{ "add", "tools/process.zig" });

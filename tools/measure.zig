@@ -88,19 +88,16 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
 }
 
 pub fn main(init: std.process.Init) u8 {
-    measure(init) catch |err| {
-        process.diagnose(err);
-        return 1;
-    };
+    if (process.begin(init) catch |err| return process.diagnose(init.io, err)) |status| return status;
+    measure(init) catch |err| return process.diagnose(init.io, err);
     return 0;
 }
 
 fn measure(init: std.process.Init) !void {
-    if (!try process.begin(init)) return;
     const scratch = try temporary(init.arena.allocator(), init.io, init.environ_map);
     const report = sample(init, scratch);
     try Dir.cwd().deleteTree(init.io, scratch);
-    try process.interrupted();
+    try process.finish();
     var buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     try out.interface.print("{s}\n", .{try report});
