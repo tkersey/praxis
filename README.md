@@ -307,7 +307,30 @@ zig-out/bin/praxis-reference "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UP
 
 Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. They disable Git transports during verification. A missing commit or tree must be available locally before you run the check. Git diagnostics abort verification because an unreadable directory can otherwise appear clean. The scan matches paths and ignore patterns case-sensitively on every volume. A file that Git can open as `.gitignore` must have that exact spelling. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `zig build test-tools` to exercise these checks in a temporary repository.
 
-Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Kosmos needs `KOSMOS_PACKAGES` set to the install prefix produced by `zig build prefetch-recovery -p "$KOSMOS_PACKAGES"`. For each Protean checkout use its documented native setup with the matching archives and SQLite. Its package inventory includes permissions. Use a fresh package directory with the normal 022 creation mask. For the runtime retention comparison, set `PROTEAN_PREVIOUS_RUNTIME` to the absolute path of a different, compatible prior executable. Keep reference builds outside the Praxis build graph.
+Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Keep upstream tools and builds outside the Praxis build graph.
+
+### Prepare Kosmos for offline comparisons
+
+Export `KOSMOS_PACKAGES` and `ZIG_GLOBAL_CACHE_DIR` as separate, initially empty absolute directories outside the checkouts. Keep both for all runs. Use the inventory's Horos checkout for `HOROS` and two additional clean source directories for the historical evaluator.
+
+| Directory | Repository and commit | Expected Zig package ID in Kosmos |
+| --- | --- | --- |
+| `HISTORICAL_KOSMOS` | Kosmos `62279bce8e916e7fe613fe4575b3bc12e530596f` | `baseline_hash` in `build.zig` |
+| `HISTORICAL_HOROS` | Horos `d79310bb9a75f6693828ca2a4af0b6bacac8475a` | `horos_historical.hash` in `build.zig.zon` |
+
+From the pinned Kosmos root, use absolute source paths and Zig 0.17.1. Check each printed package ID against the corresponding row.
+
+```sh
+zig build prefetch-recovery -Dhoros-source="$HOROS" -p "$KOSMOS_PACKAGES"
+zig fetch "$HISTORICAL_KOSMOS"
+zig fetch "$HISTORICAL_HOROS"
+```
+
+`prefetch-recovery` installs the current Horos package. The two fetches populate `$ZIG_GLOBAL_CACHE_DIR/p` from local sources. Even with `--system "$KOSMOS_PACKAGES"`, Kosmos looks there for both historical archives when running `check-semantic-driver`, `check-semantics` and `check-ordinary-specialization`. A missing archive triggers a network fetch.
+
+### Prepare Protean
+
+For each Protean checkout use its documented native setup with the matching archives and SQLite. Its package inventory includes permissions. Use a fresh package directory with the normal 022 creation mask. For the runtime retention comparison, set `PROTEAN_PREVIOUS_RUNTIME` to the absolute path of a different, compatible prior executable.
 
 ### Capture a benchmark sample
 
