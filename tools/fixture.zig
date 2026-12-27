@@ -4,12 +4,28 @@ const std = @import("std");
 const io = std.testing.io;
 const Text = []const u8;
 const Repo = @This();
+pub const paths = @import("test_paths");
 
 arena: std.mem.Allocator,
 root: Text,
 cwd: Text,
 dir: std.Io.Dir,
 env: std.process.Environ.Map,
+
+// std.testing.tmpDir always writes to .zig-cache in the current directory.
+// Keep source reads relative to the checkout and create only under --cache-dir.
+pub fn tmpDir() !std.testing.TmpDir {
+    var tmp: std.testing.TmpDir = undefined;
+    var nonce: [12]u8 = undefined;
+    io.random(&nonce);
+    _ = std.base64.url_safe.Encoder.encode(&tmp.sub_path, &nonce);
+    tmp.parent_dir = try std.Io.Dir.cwd().createDirPathOpen(io, paths.scratch, .{});
+    errdefer tmp.parent_dir.close(io);
+    try tmp.parent_dir.createDir(io, &tmp.sub_path, .fromMode(0o700));
+    errdefer tmp.parent_dir.deleteDir(io, &tmp.sub_path) catch {};
+    tmp.dir = try tmp.parent_dir.openDir(io, &tmp.sub_path, .{});
+    return tmp;
+}
 
 pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
     const root = try tmp.realPathFileAlloc(io, ".", arena);

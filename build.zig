@@ -29,6 +29,7 @@ fn tooling(b: *Build, mode: std.builtin.OptimizeMode) *Build.Step {
     tests.dependOn(&inventory.step);
     const driver = b.addExecutable(.{ .name = "test-driver", .root_module = hostModule(b, "tools/driver.zig", mode) });
     const paths = b.addOptions();
+    paths.addOptionPathUntracked("scratch", Build.LazyPath.cache_root.path(b, "tmp"));
     paths.addOptionPath("measure", measure.getEmittedBin());
     paths.addOptionPath("driver", driver.getEmittedBin());
     const probe = hostModule(b, "tools/test.zig", mode);

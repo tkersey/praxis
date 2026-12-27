@@ -49,7 +49,7 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
     const arena = init.arena.allocator();
     const snapshot = try std.fs.path.join(arena, &.{ scratch, "source" });
     try Dir.createDirAbsolute(io, snapshot, .default_dir);
-    const before = try checkout.verify(arena, io, init.environ_map, ".", &inputs, snapshot);
+    const before = try checkout.verify(arena, io, init.environ_map, ".", &inputs, .{ .scratch = scratch, .snapshot = snapshot });
     const files = try Dir.openDirAbsolute(io, snapshot, .{});
     defer files.close(io);
     // A previously installed binary must not attribute its checks to a
@@ -68,13 +68,13 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
     try env.put("ZIG_LOCAL_CACHE_DIR", try std.fs.path.join(arena, &.{ scratch, "local" }));
     var argv = workload.command;
     argv[0] = try environment.executable(arena, io, &env, argv[0]);
-    const actual = try process.run(arena, io, &env, snapshot, &.{ argv[0], "version" });
+    const actual = try process.zig(arena, io, &env, snapshot, &.{ argv[0], "version" });
     if (!std.mem.eql(u8, std.mem.trim(u8, actual, " \r\n"), version)) return error.WrongCompiler;
 
     const host = try machine.describe(arena, io, &env, snapshot, version);
     const start = try machine.timestamp(arena, io);
-    const output = try process.run(arena, io, &env, snapshot, &argv);
-    const after = try checkout.verify(arena, io, init.environ_map, ".", &inputs, null);
+    const output = try process.zig(arena, io, &env, snapshot, &argv);
+    const after = try checkout.verify(arena, io, init.environ_map, ".", &inputs, .{ .scratch = scratch });
     if (!std.mem.eql(u8, before.commit, after.commit) or !std.mem.eql(u8, before.tree, after.tree))
         return error.CheckoutChanged;
     return std.json.Stringify.valueAlloc(arena, .{

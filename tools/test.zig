@@ -1,6 +1,6 @@
 const std = @import("std");
-const paths = @import("test_paths");
 const Repo = @import("fixture.zig");
+const paths = Repo.paths;
 const posix = std.posix;
 const io = std.testing.io;
 const expect = std.testing.expect;
@@ -40,6 +40,14 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
     defer streams.deinit();
     const deadline: std.Io.Timeout = .{ .deadline = .fromNow(io, .{ .clock = .awake, .raw = .fromSeconds(20) }) };
     var pending = signal;
+    if (repo.env.get("PRAXIS_GIT_CALLS")) |calls| {
+        while ((try Dir.cwd().statFile(io, calls, .{})).size == 0) {
+            if (deadline.deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.GitNotReady;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try posix.kill(cli.id.?, pending.?);
+        pending = null;
+    }
     const err = streams.reader(1);
     while (streams.fill(256, deadline)) |_| {
         if (pending != null and contains(err.buffered(), "driver ready")) {
@@ -70,14 +78,15 @@ test "private measurement releases its build, workers and scratch on every failu
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = try Repo.tmpDir();
     defer tmp.cleanup();
     var repo = try Repo.init(a, tmp.dir);
     defer repo.dir.close(io);
     try repo.dir.createDirPath(io, "tools");
     try repo.dir.createDirPath(io, "test/reference");
     for (@import("measure.zig").inputs) |file| {
-        try Dir.cwd().copyFile(file, repo.dir, file, io, .{});
+        // The fixture edits its private copy even when the source is read-only.
+        try Dir.cwd().copyFile(file, repo.dir, file, io, .{ .permissions = .fromMode(0o600) });
     }
     try repo.git(&.{ "add", "." });
     try repo.commit();
@@ -113,6 +122,15 @@ test "private measurement releases its build, workers and scratch on every failu
         try run(&repo, "wait", signal, reason);
     }
     for ([_]Text{ "open", "closed" }) |mode| try run(&repo, mode, null, "Benchmark stopped: SIGTERM");
+
+    // Stop the very first Git query, before the compiler can be launched.
+    try tmp.dir.symLink(io, "zig", "bin/git", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "calls", .data = "" });
+    try repo.env.put("PRAXIS_GIT_CALLS", try tmp.dir.realPathFileAlloc(io, "calls", a));
+    try run(&repo, "git", .INT, "Benchmark stopped: SIGINT");
+    try std.testing.expectEqualStrings("G", try tmp.dir.readFileAlloc(io, "calls", a, .unlimited));
+    _ = repo.env.swapRemove("PRAXIS_GIT_CALLS");
+    try tmp.dir.deleteFile(io, "bin/git");
     try repo.dir.writeFile(io, .{ .sub_path = "tools/process.zig", .data = "// different process runner\n" });
     try repo.git(&.{ "add", "tools/process.zig" });
     try repo.commit();

@@ -5,6 +5,7 @@ const mem = std.mem;
 const Dir = std.Io.Dir;
 const Text = []const u8;
 const Names = std.StringHashMapUnmanaged(void);
+const process = @import("process.zig");
 
 pub const Source = struct { commit: Text, tree: Text };
 
@@ -14,6 +15,7 @@ const Repo = struct {
     env: std.process.Environ.Map,
     git_exe: Text,
     root: Dir,
+    measurement: ?Measurement,
     directories: std.StringHashMapUnmanaged(Names) = .empty,
 
     fn git(self: *const Repo, args: []const Text) !Text {
@@ -22,8 +24,13 @@ const Repo = struct {
             "-c", "core.fsmonitor=false",
             "-c", "core.ignoreCase=false",
         };
-        const result = try std.process.run(self.arena, self.io, .{
-            .argv = try mem.concat(self.arena, Text, &.{ &prefix, args }),
+        const argv = try mem.concat(self.arena, Text, &.{ &prefix, args });
+        const result = if (self.measurement) |m| try process.run(self.arena, self.io, m.scratch, .{
+            .argv = argv,
+            .env = &self.env,
+            .cwd = .{ .dir = self.root },
+        }, .git) else try std.process.run(self.arena, self.io, .{
+            .argv = argv,
             .environ_map = &self.env,
             .cwd = .{ .dir = self.root },
         });
@@ -63,19 +70,23 @@ const Repo = struct {
     }
 };
 
-/// A snapshot, if requested, is a fresh empty directory owned by the caller.
-/// Use it only after success. Hash the copied bytes that will enter the build.
-pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, directory: Text, required: []const Text, snapshot: ?Text) !Source {
+/// Both scans use private scratch. Only the first copies files to a fresh
+/// directory, hashing the copied bytes that will actually enter the build.
+pub const Measurement = struct { scratch: Text, snapshot: ?Text = null };
+
+pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, directory: Text, required: []const Text, measurement: ?Measurement) !Source {
     const root = try Dir.cwd().openDir(io, directory, .{});
     defer root.close(io);
     const tools = @import("environment.zig");
-    const clean = try tools.tools(arena, io, env);
+    var clean = try tools.tools(arena, io, env);
+    if (measurement) |m| try clean.put("TMPDIR", m.scratch);
     var repo = Repo{
         .arena = arena,
         .io = io,
         .env = clean,
         .git_exe = try tools.executable(arena, io, &clean, "git"),
         .root = root,
+        .measurement = measurement,
     };
     if (!mem.eql(u8, try repo.git(&.{ "rev-parse", "--is-inside-work-tree", "--show-prefix" }), "true\n\n"))
         return error.NotCheckoutRoot;
@@ -89,6 +100,7 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
     var ignored = mem.tokenizeScalar(u8, try repo.git(&(others ++ .{ "--ignored", "--directory" })), 0);
     while (ignored.next()) |path| _ = try repo.entries(path);
 
+    const snapshot = if (measurement) |m| m.snapshot else null;
     const copy = if (snapshot) |dest| try Dir.cwd().openDir(io, dest, .{}) else null;
     defer if (copy) |dir| dir.close(io);
     const destination = if (copy) |dir| try dir.realPathFileAlloc(io, ".", arena) else null;
@@ -103,6 +115,7 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
     }), 0);
     var blobs: std.StringArrayHashMapUnmanaged(Text) = .empty;
     while (records.next()) |record| {
+        if (measurement != null) try process.interrupted();
         const tab = mem.findScalar(u8, record, '\t') orelse return error.GitFailed;
         const path = record[tab + 1 ..];
         if (!(try repo.entries(path)).contains(std.fs.path.basename(path))) return error.PathMismatch;

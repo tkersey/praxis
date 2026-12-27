@@ -79,6 +79,7 @@ fn send(pid: posix.pid_t, sig: SIG) !void {
 fn wait(io: Io, child: *Child, group: bool) !Child.Term {
     const pid = child.id.?;
     var stopping: ?Io.Timestamp = null;
+    var delay_ms: u32 = 1;
     while (true) {
         var info: posix.siginfo_t = undefined;
         info.signo = @fromBackingInt(0);
@@ -93,38 +94,69 @@ fn wait(io: Io, child: *Child, group: bool) !Child.Term {
             if (group) try send(-pid, .TERM) else try send(pid, sig);
             stopping = .now(io, .awake);
         }
-        try io.sleep(.fromMilliseconds(20), .awake);
+        try io.sleep(.fromMilliseconds(delay_ms), .awake);
+        delay_ms = @min(20, delay_ms * 2);
     }
     if (group) try send(-pid, .KILL);
     return child.wait(io);
 }
 
-pub fn run(
-    arena: std.mem.Allocator,
-    io: Io,
-    env: *const std.process.Environ.Map,
-    cwd: []const u8,
-    argv: []const []const u8,
-) ![]const u8 {
-    try interrupted();
-    // An unlinked file avoids waiting for EOF from a surviving descendant.
-    const path = try std.fs.path.join(arena, &.{ env.get("TMPDIR").?, "stdout" });
+const Text = []const u8;
+
+// Unlink before spawn. A descendant retaining the descriptor cannot keep
+// the parent waiting for EOF after the group leader exits.
+fn capture(arena: std.mem.Allocator, io: Io, scratch: Text, name: Text) !Io.File {
+    const path = try std.fs.path.join(arena, &.{ scratch, name });
     const output = try Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .read = true });
-    defer output.close(io);
+    errdefer output.close(io);
     try Io.Dir.deleteFileAbsolute(io, path);
+    return output;
+}
+
+pub const Command = struct {
+    argv: []const Text,
+    cwd: Child.Cwd,
+    env: *const std.process.Environ.Map,
+};
+
+// Every benchmark command, including both Git scans, belongs to the
+// worker. Zig streams diagnostics live. Git warnings invalidate a scan.
+pub fn run(arena: std.mem.Allocator, io: Io, scratch: Text, cmd: Command, tool: enum { git, zig }) !std.process.RunResult {
+    try interrupted();
+    const output = try capture(arena, io, scratch, "stdout");
+    defer output.close(io);
+    const log = if (tool == .git) try capture(arena, io, scratch, "stderr") else null;
+    defer if (log) |file| file.close(io);
     var driver = try std.process.spawn(io, .{
-        .argv = argv,
-        .environ_map = env,
-        .cwd = .{ .path = cwd },
+        .argv = cmd.argv,
+        .environ_map = cmd.env,
+        .cwd = cmd.cwd,
         .pgid = 0,
         .stdin = .ignore,
         .stdout = .{ .file = output },
+        .stderr = if (log) |file| .{ .file = file } else .inherit,
     });
     defer driver.kill(io);
     errdefer if (driver.id) |pid| send(-pid, .KILL) catch {};
     const status = try wait(io, &driver, true);
+    const stderr: []u8 = if (log) |file| blk: {
+        var reader = file.reader(io, &.{});
+        break :blk try reader.interface.allocRemaining(arena, .unlimited);
+    } else &.{};
+    errdefer if (stderr.len != 0) std.debug.print("{s}", .{stderr});
     try interrupted();
-    if (!status.success()) {
+    var reader = output.reader(io, &.{});
+    return .{
+        .term = status,
+        .stdout = try reader.interface.allocRemaining(arena, if (tool == .zig) .limited(1 << 20) else .unlimited),
+        .stderr = stderr,
+    };
+}
+
+pub fn zig(arena: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, cwd: Text, argv: []const Text) !Text {
+    const result = try run(arena, io, env.get("TMPDIR").?, .{ .env = env, .cwd = .{ .path = cwd }, .argv = argv }, .zig);
+    if (!result.term.success()) {
+        const status = result.term;
         switch (status) {
             .exited => |code| std.debug.print("Benchmark stopped: {d}\n", .{code}),
             .signal => |sig| std.debug.print("Benchmark stopped: SIG{t}\n", .{sig}),
@@ -132,6 +164,5 @@ pub fn run(
         }
         return error.BuildFailed;
     }
-    var reader = output.reader(io, &.{});
-    return reader.interface.allocRemaining(arena, .limited(1 << 20));
+    return result.stdout;
 }

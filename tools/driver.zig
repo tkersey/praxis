@@ -1,4 +1,4 @@
-//! Stand in for Zig to observe where a benchmark runs and stop it mid-build.
+//! Stand in for Git or Zig to interrupt a measurement during checkout or build.
 const std = @import("std");
 const posix = std.posix;
 const eql = std.mem.eql;
@@ -14,6 +14,18 @@ fn under(parent: []const u8, path: []const u8) !void {
         return error.OutsideScratch;
 }
 
+fn wait(io: std.Io, calls: ?[]const u8) !u8 {
+    posix.sigaction(.TERM, &.{ .handler = .{ .handler = stopped }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+    if (calls) |path| {
+        // Git's stderr is captured. Each invocation appends one readiness byte.
+        const fd = try posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
+        defer _ = std.c.close(fd);
+        if (std.c.write(fd, "G", 1) != 1) return error.MissingMarker;
+    } else std.debug.print("driver ready\n", .{});
+    try std.Io.sleep(io, .fromSeconds(5), .awake);
+    return 2;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const alloc = init.arena.allocator();
@@ -23,6 +35,15 @@ pub fn main(init: std.process.Init) !u8 {
     const parent = posix.getppid();
     if (parent <= 1) return error.MissingParent;
     _ = std.c.alarm(10);
+    if (eql(u8, args[1], "git-worker"))
+        return wait(io, env.get("PRAXIS_GIT_CALLS").?);
+    if (eql(u8, std.fs.path.basename(args[0]), "git")) {
+        // Only the helper can acknowledge TERM. Killing just Git cannot pass.
+        posix.sigaction(.TERM, &.{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        var helper = try std.process.spawn(io, .{ .argv = &.{ args[0], "git-worker" } });
+        _ = try helper.wait(io);
+        return 2;
+    }
     if (eql(u8, args[1], "worker")) {
         // This pipe keeps the harness listening after the driver has died.
         std.debug.print("worker ready\n", .{});
@@ -48,12 +69,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (!eql(u8, args[1], "build")) return error.BadCommand;
-    if (eql(u8, mode, "wait")) {
-        posix.sigaction(.TERM, &.{ .handler = .{ .handler = stopped }, .mask = posix.sigemptyset(), .flags = 0 }, null);
-        std.debug.print("driver ready\n", .{});
-        try std.Io.sleep(io, .fromSeconds(5), .awake);
-        return 2;
-    }
+    if (eql(u8, mode, "wait")) return wait(io, null);
     std.debug.print("driver ready\n", .{});
     if (eql(u8, mode, "exit")) return 73;
     if (eql(u8, mode, "empty")) return 0;

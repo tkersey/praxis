@@ -12,7 +12,7 @@ fn among(name: Text, list: []const Text) bool {
 fn allowed(path: Text, name: Text) bool {
     if (among(name, &.{ "std", "builtin" })) return true;
     if (mem.eql(u8, path, "tools/check.zig")) return mem.eql(u8, name, "suite_list");
-    if (mem.eql(u8, path, "tools/test.zig") and mem.eql(u8, name, "test_paths")) return true;
+    if (mem.eql(u8, path, "tools/fixture.zig") and mem.eql(u8, name, "test_paths")) return true;
     if (mem.startsWith(u8, path, "test/consumer/") and mem.endsWith(u8, path, "recover.zig"))
         return among(name, &.{ "praxis_data", "check", "run" });
     if (mem.endsWith(u8, name, ".zig") and mem.findAny(u8, name, "/\\") == null) return true;

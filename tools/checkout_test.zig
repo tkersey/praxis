@@ -18,7 +18,7 @@ test "the snapshot, index and literal worktree all agree with the reported commi
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = try Repo.tmpDir();
     defer tmp.cleanup();
     var repo = try Repo.init(alloc, tmp.dir);
     const dir = repo.dir;
@@ -52,7 +52,7 @@ test "the snapshot, index and literal worktree all agree with the reported commi
     const snapshot = try dir.realPathFileAlloc(io, "out/snapshot", alloc);
     try fails(error.NotCheckoutRoot, checkout.verify(alloc, io, &repo.env, nested, required, null));
     try fails(error.UntrackedInput, checkout.verify(alloc, io, &repo.env, repo.cwd, &.{"src/local.zig"}, null));
-    try std.testing.expectEqualDeep(expected, try checkout.verify(alloc, io, &repo.env, repo.cwd, required, snapshot));
+    try std.testing.expectEqualDeep(expected, try checkout.verify(alloc, io, &repo.env, repo.cwd, required, .{ .scratch = repo.root, .snapshot = snapshot }));
     try equal(try dir.readFileAlloc(io, "src/main.zig", alloc, .unlimited), try dir.readFileAlloc(io, "out/snapshot/src/main.zig", alloc, .unlimited));
     try fails(error.FileNotFound, dir.access(io, "out/snapshot/src/local.zig", .{}));
     try fails(error.FileNotFound, dir.access(io, "out/snapshot/out", .{}));
@@ -86,6 +86,7 @@ test "the snapshot, index and literal worktree all agree with the reported commi
     try repo.git(&.{ "-c", "tag.gpgSign=false", "tag", "raw-tree", "HEAD^{tree}" });
     try repo.git(&.{ "symbolic-ref", "HEAD", "refs/tags/raw-tree" });
     try fails(error.GitFailed, check(&repo));
+    try fails(error.GitFailed, checkout.verify(alloc, io, &repo.env, repo.cwd, required, .{ .scratch = repo.root }));
 }
 
 fn checkIndex(repo: *const Repo) !void {
