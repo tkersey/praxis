@@ -3,9 +3,13 @@ const std = @import("std");
 const posix = std.posix;
 const eql = std.mem.eql;
 
-fn stopped(_: posix.SIG) callconv(.c) void {
+fn acknowledge(_: posix.SIG) callconv(.c) void {
     const msg = "driver received TERM\n";
     _ = std.c.write(2, msg, msg.len);
+}
+
+fn stopped(sig: posix.SIG) callconv(.c) void {
+    acknowledge(sig);
     std.c._exit(1);
 }
 
@@ -14,8 +18,8 @@ fn under(parent: []const u8, path: []const u8) !void {
         return error.OutsideScratch;
 }
 
-fn wait(io: std.Io, calls: ?[]const u8) !u8 {
-    posix.sigaction(.TERM, &.{ .handler = .{ .handler = stopped }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+fn wait(io: std.Io, calls: ?[]const u8, stubborn: bool) !u8 {
+    posix.sigaction(.TERM, &.{ .handler = .{ .handler = if (stubborn) acknowledge else stopped }, .mask = posix.sigemptyset(), .flags = 0 }, null);
     if (calls) |path| {
         // Git's stderr is captured. Each invocation appends one readiness byte.
         const fd = try posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .APPEND = true }, 0);
@@ -42,15 +46,30 @@ pub fn main(init: std.process.Init) !u8 {
         posix.sigaction(.HUP, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
         return std.process.replace(io, .{ .argv = &.{args[2]} });
     }
+    if (eql(u8, args[1], "forward")) {
+        if (eql(u8, mode, "linger")) {
+            try io.sleep(.fromSeconds(5), .awake);
+            return 0;
+        }
+        try io.sleep(.fromMilliseconds(150), .awake);
+        try std.Io.File.stderr().writeStreamingAll(io, "late warning\n");
+        return 0;
+    }
     const parent = posix.getppid();
     if (parent <= 1) return error.MissingParent;
     _ = std.c.alarm(10);
     if (eql(u8, args[1], "git-worker")) {
         // A long prefix must not displace the shutdown acknowledgment.
         try largeOutput(io, .stderr());
-        return wait(io, env.get("PRAXIS_GIT_CALLS").?);
+        return wait(io, env.get("PRAXIS_GIT_CALLS").?, false);
     }
     if (eql(u8, std.fs.path.basename(args[0]), "git")) {
+        if (eql(u8, mode, "repeat")) return wait(io, env.get("PRAXIS_GIT_CALLS").?, true);
+        if (eql(u8, mode, "forward") or eql(u8, mode, "linger")) {
+            // The helper owns the last bytes even after this wrapper returns.
+            _ = try std.process.spawn(io, .{ .argv = &.{ args[0], "forward" } });
+            return 0;
+        }
         if (eql(u8, mode, "warning")) {
             var limit = try posix.getrlimit(.FSIZE);
             limit.cur = 0;
@@ -100,7 +119,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
     if (!eql(u8, args[1], "build")) return error.BadCommand;
-    if (eql(u8, mode, "wait")) return wait(io, null);
+    if (eql(u8, mode, "wait")) return wait(io, null, false);
     std.debug.print("driver ready\n", .{});
     if (eql(u8, mode, "exit")) return 73;
     if (eql(u8, mode, "oversize") or eql(u8, mode, "oversize-failure")) {

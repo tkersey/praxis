@@ -11,6 +11,21 @@ fn contains(s: Text, word: Text) bool {
     return std.mem.find(u8, s, word) != null;
 }
 
+// The driver holds stderr open for five seconds unless the worker escalates.
+// Keep delivering TERM to our own job until it closes the output pipe.
+fn repeatStop(cli: *std.process.Child) !void {
+    try io.sleep(.fromMilliseconds(100), .awake);
+    const start = std.Io.Timestamp.now(io, .awake);
+    var fds = [_]posix.pollfd{.{ .fd = cli.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 }};
+    while (try posix.poll(&fds, 4) == 0) {
+        if (start.durationTo(.now(io, .awake)).toMilliseconds() >= 4000) return error.ShutdownStalled;
+        posix.kill(-cli.id.?, .TERM) catch |err| switch (err) {
+            error.ProcessNotFound, error.PermissionDenied => break,
+            else => return err,
+        };
+    }
+}
+
 // Drive the compiled CLI. Trigger interruptions only once the driver is ready.
 // The driver's stderr stays open even if a surviving worker closes stdout.
 fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
@@ -23,6 +38,7 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
             &.{exe},
         .cwd = .{ .dir = repo.dir },
         .environ_map = &repo.env,
+        .pgid = if (std.mem.eql(u8, mode, "repeat")) 0 else null,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -39,7 +55,7 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
             if (deadline.deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.GitNotReady;
             try io.sleep(.fromMilliseconds(10), .awake);
         }
-        try posix.kill(cli.id.?, pending.?);
+        if (std.mem.eql(u8, mode, "repeat")) try repeatStop(&cli) else try posix.kill(cli.id.?, pending.?);
         pending = null;
     }
     const err = streams.reader(1);
@@ -139,7 +155,11 @@ test "private measurement releases its build, workers and scratch on every failu
     try repo.env.put("PRAXIS_GIT_CALLS", try tmp.dir.realPathFileAlloc(io, "calls", a));
     try run(&repo, "git", .INT, "Benchmark stopped: SIGINT");
     try std.testing.expectEqualStrings("G", try tmp.dir.readFileAlloc(io, "calls", a, .unlimited));
+    try tmp.dir.writeFile(io, .{ .sub_path = "calls", .data = "" });
+    try run(&repo, "repeat", .TERM, "git rev-parse SIGKILL");
     _ = repo.env.swapRemove("PRAXIS_GIT_CALLS");
+    try run(&repo, "forward", null, "git rev-parse exited with code 0: late warning");
+    try run(&repo, "linger", null, "IncompleteCommandOutput");
     try run(&repo, "warning", null, "git rev-parse exited with code 0: skipped directory");
     // Git's stderr is captured. Its first byte reaches us only when the
     // command is gone and the CLI is delivering more than a pipe can hold.

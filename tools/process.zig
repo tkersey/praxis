@@ -7,6 +7,7 @@ const Child = std.process.Child;
 var signal = std.atomic.Value(u32).init(0);
 var parent: ?posix.pid_t = null;
 const delivering: u32 = 1 << 31;
+const managed_signals = [_]SIG{ .HUP, .INT, .QUIT, .TERM };
 
 fn cancel(sig: SIG) callconv(.c) void {
     if (signal.cmpxchgStrong(0, @backingInt(sig), .monotonic, .monotonic)) |old| {
@@ -113,7 +114,7 @@ fn writeFailure(out: *Io.Writer, err: anyerror, stopping: bool) !void {
         if (f.git) |name| {
             try out.print("git {s} {s}: ", .{ name, describe(f.status, &buf) });
             // A helper acknowledges shutdown at the end of the log.
-            try out.writeAll(if (stopping) f.log[f.log.len -| 320..] else f.log);
+            try out.writeAll(if (stopping) f.log[f.log.len -| tail_bytes..] else f.log);
         } else switch (f.status) {
             .exited => |code| try out.print("Benchmark stopped: {d}\n", .{code}),
             else => |status| try out.print("Benchmark stopped: {s}\n", .{describe(status, &buf)}),
@@ -151,7 +152,7 @@ pub fn begin(init: std.process.Init) !?u8 {
     // A launcher can leave these signals blocked across exec. The driver
     // must also be able to receive TERM during its graceful shutdown.
     var managed = mask;
-    for ([_]SIG{ .HUP, .INT, .QUIT, .TERM }) |sig| {
+    for (managed_signals) |sig| {
         if (sig == .HUP) {
             // nohup requests an ignored disposition, unlike a blocked HUP.
             var action: posix.Sigaction = undefined;
@@ -254,6 +255,7 @@ fn send(pid: posix.pid_t, sig: SIG) !void {
 }
 
 const Text = []const u8;
+const tail_bytes = 320;
 
 // File capture can silently lose a Git warning at a write limit.
 const Capture = struct {
@@ -261,8 +263,10 @@ const Capture = struct {
     git: bool,
     fds: [2]posix.pollfd,
     out: std.ArrayList(u8) = .empty,
-    log: std.ArrayList(u8) = .empty,
+    log: std.ArrayList(u8),
     overflow: bool = false,
+    stopping: bool = false,
+    incomplete: bool = false,
 
     fn take(file: *?Io.File) posix.pollfd {
         const fd = if (file.*) |f| f.handle else -1;
@@ -280,10 +284,30 @@ const Capture = struct {
         return self.fds[0].fd >= 0 or self.fds[1].fd >= 0;
     }
 
+    // Shutdown consumes only the last part of Git's diagnostic. Keep
+    // draining both pipes without allocating or retaining new stdout.
+    fn appendTail(self: *Capture, bytes: Text) void {
+        const suffix = bytes[bytes.len -| tail_bytes..];
+        const log = self.log.items;
+        const keep = log[log.len -| (tail_bytes - suffix.len)..];
+        std.mem.copyForwards(u8, log[0..keep.len], keep);
+        self.log.items.len = keep.len;
+        self.log.appendSliceAssumeCapacity(suffix);
+    }
+
     // Give each channel one read, even on hangup. A flood on either
     // channel must leave time for cancellation and waitid.
     fn drain(self: *Capture, timeout: i32) !void {
-        if (try posix.poll(&self.fds, timeout) == 0) {
+        // A retry inside posix.poll restarts the full timeout on every
+        // signal, starving both cancellation and the shutdown deadline.
+        const ready = std.c.poll(&self.fds, self.fds.len, timeout);
+        switch (posix.errno(ready)) {
+            .SUCCESS => {},
+            .INTR => return,
+            .NOMEM => return error.SystemResources,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+        if (ready == 0) {
             if (timeout == 0) return error.IncompleteCommandOutput;
             return;
         }
@@ -302,7 +326,9 @@ const Capture = struct {
                 continue;
             }
             const bytes = buf[0..@intCast(n)];
-            if (i == 1) {
+            if (self.stopping) {
+                if (i == 1) self.appendTail(bytes);
+            } else if (i == 1) {
                 try self.log.appendSlice(self.arena, bytes);
             } else if (!self.git and (self.overflow or bytes.len + self.out.items.len > 1 << 20)) {
                 self.overflow = true;
@@ -323,17 +349,31 @@ fn dead(pid: posix.pid_t) !bool {
 }
 
 fn observe(io: Io, pid: posix.pid_t, capture: *Capture) !void {
-    var stopping: ?Io.Timestamp = null;
+    var ending: ?Io.Timestamp = null;
     var delay_ms: i32 = 1;
     while (true) {
-        if (stopping) |started| {
-            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) break;
-        } else if (reason() != null) {
+        if (!capture.stopping and reason() != null) {
+            // No more commands will be launched. Protect the first reason
+            // and its acknowledgment from subsequent foreground signals.
+            var mask = posix.sigemptyset();
+            for (managed_signals) |sig| posix.sigaddset(&mask, sig);
+            posix.sigprocmask(SIG.BLOCK, &mask, null);
+            capture.stopping = true;
             try send(-pid, .TERM);
-            stopping = .now(io, .awake);
+            ending = .now(io, .awake);
         }
-        // During grace a helper can still be writing its TERM acknowledgment.
-        if (try dead(pid) and (stopping == null or !capture.pending())) break;
+        // The leader can exit while a helper is forwarding a warning.
+        // EOF caused by killing that helper cannot establish a clean scan.
+        if (try dead(pid)) {
+            if (!capture.pending()) return;
+            if (ending == null) ending = .now(io, .awake);
+        }
+        if (ending) |started| {
+            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) {
+                capture.incomplete = capture.pending();
+                return;
+            }
+        }
         try capture.drain(delay_ms);
         delay_ms = @min(20, delay_ms * 2);
     }
@@ -392,6 +432,7 @@ pub const Command = struct {
 // Zig streams diagnostics live. Git warnings invalidate a scan.
 pub fn run(arena: std.mem.Allocator, io: Io, cmd: Command, git: ?Text) !Text {
     try interrupted();
+    const log: std.ArrayList(u8) = if (git != null) try .initCapacity(arena, tail_bytes) else .empty;
     var driver = try std.process.spawn(io, .{
         .argv = cmd.argv,
         .environ_map = cmd.env,
@@ -405,6 +446,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, cmd: Command, git: ?Text) !Text {
     var capture: Capture = .{
         .arena = arena,
         .git = git != null,
+        .log = log,
         .fds = .{ Capture.take(&driver.stdout), Capture.take(&driver.stderr) },
     };
     defer capture.close();
@@ -414,6 +456,7 @@ pub fn run(arena: std.mem.Allocator, io: Io, cmd: Command, git: ?Text) !Text {
         try interrupted();
         return if (git != null) error.GitFailed else error.BuildFailed;
     }
+    if (capture.incomplete) return error.IncompleteCommandOutput;
     if (capture.overflow) return error.StreamTooLong;
     return capture.out.items;
 }
