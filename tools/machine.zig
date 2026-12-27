@@ -18,10 +18,9 @@ pub fn describe(arena: Allocator, io: std.Io, env: *const std.process.Environ.Ma
     const uname = std.posix.uname();
     const limits = env.get("PRAXIS_RESOURCE_LIMITS") orelse "unspecified";
     if (!std.unicode.utf8ValidateSlice(limits)) return error.InvalidResourceLimits;
-    const count: usize = if (os == .linux) @intCast(@max(0, get_nprocs())) else std.Thread.getCpuCount() catch 0;
     return .{
         .cpu = try model(arena, io),
-        .logical_cpus = if (count == 0) null else count,
+        .logical_cpus = logicalCpus(arena, io),
         .memory_bytes = try std.process.totalSystemMemory(),
         .os = if (os == .macos) "darwin" else @tagName(os),
         .release = try arena.dupe(u8, std.mem.sliceTo(&uname.release, 0)),
@@ -31,8 +30,41 @@ pub fn describe(arena: Allocator, io: std.Io, env: *const std.process.Environ.Ma
     };
 }
 
-// Linux getCpuCount reports the process affinity mask, not the online count.
-extern "c" fn get_nprocs() c_int;
+fn logicalCpus(arena: Allocator, io: std.Io) ?usize {
+    if (os == .macos) {
+        const count = std.Thread.getCpuCount() catch return null;
+        return if (count == 0) null else count;
+    }
+    // Linux affinity and libc CPU counts can describe only the caller's allowed set.
+    const online = std.Io.Dir.cwd().readFileAlloc(io, "/sys/devices/system/cpu/online", arena, .limited(64 * 1024)) catch return null;
+    return onlineCount(online);
+}
+
+// Kernel cpulists are sorted, disjoint, inclusive ranges. Require a complete line.
+fn onlineCount(online: Text) ?usize {
+    const list = std.mem.cutSuffix(u8, online, "\n") orelse return null;
+    if (std.mem.findNone(u8, list, "0123456789,-") != null) return null;
+    var ranges = std.mem.splitScalar(u8, list, ',');
+    var count: usize = 0;
+    var next: usize = 0;
+    while (ranges.next()) |range| {
+        var ends = std.mem.splitScalar(u8, range, '-');
+        const first: usize = std.fmt.parseUnsigned(u32, ends.next().?, 10) catch return null;
+        const last: usize = if (ends.next()) |end| std.fmt.parseUnsigned(u32, end, 10) catch return null else first;
+        if (ends.next() != null or first < next or last < first) return null;
+        next = last + 1;
+        count += next - first;
+    }
+    return count;
+}
+
+test "Linux host CPU count allows gaps and rejects partial or overlapping lists" {
+    try std.testing.expectEqual(1, onlineCount("2\n"));
+    try std.testing.expectEqual(3, onlineCount("0-1,3\n"));
+    try std.testing.expectEqual(7, onlineCount("2,4-7,10-11\n"));
+    for ([_]Text{ "", "\n", "0-1", "0-1,\n", "1-\n", "0-3-5\n", "1_0\n", "4294967296\n", "2-1\n", "0-3,3-5\n", "4,0\n", "0\n1\n" }) |bad|
+        try std.testing.expectEqual(null, onlineCount(bad));
+}
 
 fn model(arena: Allocator, io: std.Io) !?Text {
     var buf: [4096]u8 = undefined;

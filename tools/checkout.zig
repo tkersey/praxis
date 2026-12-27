@@ -78,13 +78,13 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
     const root = try Dir.cwd().openDir(io, directory, .{});
     defer root.close(io);
     const tools = @import("environment.zig");
-    var clean = try tools.tools(arena, io, env);
-    if (measurement) |m| try clean.put("TMPDIR", m.scratch);
+    var git = try tools.select(arena, io, env, "git");
+    if (measurement) |m| try git.env.put("TMPDIR", m.scratch);
     var repo = Repo{
         .arena = arena,
         .io = io,
-        .env = clean,
-        .git_exe = try tools.executable(arena, io, &clean, "git"),
+        .env = git.env,
+        .git_exe = git.exe,
         .root = root,
         .measurement = measurement,
     };
@@ -108,11 +108,9 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
     // same stage-zero entry as the original. Check both content and intent.
     if ((try repo.git(&.{ "diff-index", "--cached", "--ita-invisible-in-index", "--name-only", commit, "--" })).len != 0)
         return error.IndexMismatch;
-    // Format committed leaves exactly like stage-zero index entries.
+    // Only the standard -z format consistently leaves path bytes unquoted.
     var index = mem.tokenizeScalar(u8, try repo.git(&.{ "ls-files", "--stage", "-z" }), 0);
-    var records = mem.tokenizeScalar(u8, try repo.git(&.{
-        "ls-tree", "-rzt", "--format=%(objectmode) %(objectname) 0%x09%(path)", tree,
-    }), 0);
+    var records = mem.tokenizeScalar(u8, try repo.git(&.{ "ls-tree", "-rzt", tree }), 0);
     var blobs: std.StringArrayHashMapUnmanaged(Text) = .empty;
     while (records.next()) |record| {
         if (measurement != null) try process.interrupted();
@@ -120,16 +118,19 @@ pub fn verify(arena: mem.Allocator, io: std.Io, env: *const std.process.Environ.
         const path = record[tab + 1 ..];
         if (!(try repo.entries(path)).contains(std.fs.path.basename(path))) return error.PathMismatch;
         const stat = try root.statFile(io, path, .{ .follow_symlinks = false });
-        if (mem.startsWith(u8, record, "040000 ")) {
+        if (mem.startsWith(u8, record, "040000 tree ")) {
             if (stat.kind != .directory) return error.PathMismatch;
             if (copy) |dir| try dir.createDir(io, path, .default_dir);
             continue;
         }
-        if (!mem.eql(u8, record, index.next() orelse return error.IndexMismatch)) return error.IndexMismatch;
-        const mode = if (stat.permissions.toMode() & 0o100 == 0) "100644 " else "100755 ";
-        if (stat.kind != .file or !mem.startsWith(u8, record, mode)) return error.PathMismatch;
+        const mode = if (stat.permissions.toMode() & 0o100 == 0) "100644" else "100755";
+        const leaf = mem.cutPrefix(u8, record[0..tab], mode) orelse return error.PathMismatch;
+        const oid = mem.cutPrefix(u8, leaf, " blob ") orelse return error.PathMismatch;
+        if (stat.kind != .file) return error.PathMismatch;
+        const staged = try std.fmt.allocPrint(arena, "{s} {s} 0\t{s}", .{ mode, oid, path });
+        if (!mem.eql(u8, staged, index.next() orelse return error.IndexMismatch)) return error.IndexMismatch;
         if (copy) |dir| try root.copyFile(path, dir, path, io, .{ .replace = false });
-        try blobs.put(arena, path, mem.sliceTo(record[mode.len..], ' '));
+        try blobs.put(arena, path, oid);
     }
     if (index.next() != null) return error.IndexMismatch;
     for (required) |path| if (!blobs.contains(path)) return error.UntrackedInput;

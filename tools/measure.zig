@@ -62,12 +62,13 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
     const manifest = try workload.load(arena, io, files);
     const version = std.mem.trim(u8, try files.readFileAlloc(io, ".zigversion", arena, .limited(128)), " \r\n");
     if (!std.mem.eql(u8, version, @import("builtin").zig_version_string)) return error.WrongCompiler;
-    var env = try environment.tools(arena, io, init.environ_map);
+    var argv = workload.command;
+    const compiler = try environment.select(arena, io, init.environ_map, argv[0]);
+    argv[0] = compiler.exe;
+    var env = compiler.env;
     try env.put("TMPDIR", scratch);
     try env.put("ZIG_GLOBAL_CACHE_DIR", try std.fs.path.join(arena, &.{ scratch, "global" }));
     try env.put("ZIG_LOCAL_CACHE_DIR", try std.fs.path.join(arena, &.{ scratch, "local" }));
-    var argv = workload.command;
-    argv[0] = try environment.executable(arena, io, &env, argv[0]);
     const actual = try process.zig(arena, io, &env, snapshot, &.{ argv[0], "version" });
     if (!std.mem.eql(u8, std.mem.trim(u8, actual, " \r\n"), version)) return error.WrongCompiler;
 

@@ -35,12 +35,11 @@ pub fn tmpDir() !std.testing.TmpDir {
 
 pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
     const root = try tmp.realPathFileAlloc(io, ".", arena);
-    var inherited = std.process.Environ.Map.init(arena);
-    try inherited.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
-    var env = try tools.tools(arena, io, &inherited);
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
     try env.put("HOME", root);
     try env.put("XDG_CONFIG_HOME", root);
-    const dir = try tmp.createDirPathOpen(io, "work", .{});
+    const dir = try tmp.createDirPathOpen(io, "work:sample", .{});
     errdefer dir.close(io);
     const repo = Repo{
         .arena = arena,
@@ -48,7 +47,7 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
         .cwd = try dir.realPathFileAlloc(io, ".", arena),
         .dir = dir,
         .env = env,
-        .git_exe = try tools.executable(arena, io, &env, "git"),
+        .git_exe = (try tools.select(arena, io, &env, "git")).exe,
     };
     try repo.git(&.{ "init", "--template=", "-q" });
     try repo.git(&.{ "config", "core.autocrlf", "false" });

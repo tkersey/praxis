@@ -29,21 +29,23 @@ test "the snapshot, index and literal worktree all agree with the reported commi
     try write(dir, ".gitignore", "out/\n");
     try dir.createDirPath(io, "src");
     try write(dir, "src/main.zig", "const dep = @import(\"local.zig\");");
+    const raw = "src/λ\tline\n\"quoted\".zig";
+    try write(dir, raw, "literal");
     try dir.createDirPath(io, ".git/info");
     try write(dir, ".git/info/exclude", "src/local.zig\n");
     try write(dir, "src/local.zig", "pub const local = true;");
-    try repo.git(&.{ "add", "input", "empty", ".gitignore", "src/main.zig" });
+    try repo.git(&.{ "add", "input", "empty", ".gitignore", "src/main.zig", raw });
     try repo.commit();
 
     const expected = checkout.Source{
         .commit = try repo.read(&.{ "rev-parse", "HEAD" }),
         .tree = try repo.read(&.{ "rev-parse", "HEAD^{tree}" }),
     };
-    const required = &.{"input"};
+    const required = &.{ "input", raw };
     try fails(error.FileNotFound, checkout.verify(alloc, io, &repo.env, "", required, null));
     const bad = try std.fmt.allocPrint(alloc, "{s}/input/..", .{repo.cwd});
     try fails(error.NotDir, checkout.verify(alloc, io, &repo.env, bad, required, null));
-    try tmp.dir.symLink(io, "work/src", "via", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "work:sample/src", "via", .{ .is_directory = true });
     const via = try std.fmt.allocPrint(alloc, "{s}/via/..", .{repo.root});
     try std.testing.expectEqualDeep(expected, try checkout.verify(alloc, io, &repo.env, via, required, null));
 
@@ -53,6 +55,7 @@ test "the snapshot, index and literal worktree all agree with the reported commi
     try fails(error.NotCheckoutRoot, checkout.verify(alloc, io, &repo.env, nested, required, null));
     try fails(error.UntrackedInput, checkout.verify(alloc, io, &repo.env, repo.cwd, &.{"src/local.zig"}, null));
     try std.testing.expectEqualDeep(expected, try checkout.verify(alloc, io, &repo.env, repo.cwd, required, .{ .scratch = repo.root, .snapshot = snapshot }));
+    try equal("literal", try dir.readFileAlloc(io, "out/snapshot/" ++ raw, alloc, .unlimited));
     try equal(try dir.readFileAlloc(io, "src/main.zig", alloc, .unlimited), try dir.readFileAlloc(io, "out/snapshot/src/main.zig", alloc, .unlimited));
     try fails(error.FileNotFound, dir.access(io, "out/snapshot/src/local.zig", .{}));
     try fails(error.FileNotFound, dir.access(io, "out/snapshot/out", .{}));

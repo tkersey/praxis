@@ -10,7 +10,10 @@ fn anchored(arena: Allocator, cwd: Text, path: Text) !Text {
     return std.fs.path.join(arena, &.{ cwd, path });
 }
 
-pub fn tools(arena: Allocator, io: std.Io, env: *const Map) !Map {
+pub const Tool = struct { exe: Text, env: Map };
+
+// Select before changing directories. Never reparse a rewritten PATH.
+pub fn select(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Tool {
     const cwd = try std.process.currentPathAlloc(io, arena);
     var clean = Map.init(arena);
     var it = env.iterator();
@@ -26,22 +29,21 @@ pub fn tools(arena: Allocator, io: std.Io, env: *const Map) !Map {
         try clean.put(key, value);
     }
     var paths: std.ArrayList(Text) = .empty;
+    var exe: ?Text = null;
     var parts = std.mem.splitScalar(u8, env.get("PATH") orelse "/usr/bin:/bin", ':');
-    while (parts.next()) |part| try paths.append(arena, try anchored(arena, cwd, part));
-    try clean.put("PATH", try std.mem.join(arena, ":", paths.items));
-    return clean;
-}
-
-// spawn may search the parent PATH after changing to the child's cwd.
-pub fn executable(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Text {
-    var parts = std.mem.splitScalar(u8, env.get("PATH").?, ':');
-    while (parts.next()) |dir| {
-        const file = try std.fs.path.join(arena, &.{ dir, name });
+    while (parts.next()) |part| {
+        const path = try anchored(arena, cwd, part);
+        // Such a directory can select the tool but cannot be forwarded
+        // as a single PATH entry to descendants.
+        if (std.mem.findScalar(u8, path, ':') == null) try paths.append(arena, path);
+        if (exe != null) continue;
+        const file = try std.fs.path.join(arena, &.{ path, name });
         std.Io.Dir.accessAbsolute(io, file, .{ .execute = true }) catch |err| switch (err) {
-            error.FileNotFound, error.AccessDenied => continue,
+            error.FileNotFound, error.PermissionDenied, error.AccessDenied => continue,
             else => return err,
         };
-        if ((try std.Io.Dir.cwd().statFile(io, file, .{})).kind == .file) return file;
+        if ((try std.Io.Dir.cwd().statFile(io, file, .{})).kind == .file) exe = file;
     }
-    return error.ExecutableNotFound;
+    try clean.put("PATH", if (paths.items.len == 0) "/dev/null" else try std.mem.join(arena, ":", paths.items));
+    return .{ .exe = exe orelse return error.ExecutableNotFound, .env = clean };
 }
