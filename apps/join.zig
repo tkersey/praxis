@@ -1,4 +1,5 @@
 const std = @import("std");
+const publish = @import("fixture.zig").publish;
 const p = @import("praxis");
 
 pub fn main(init: std.process.Init) !void {
@@ -19,6 +20,6 @@ pub fn main(init: std.process.Init) !void {
     });
     var buf: [p.run.cut_size]u8 = undefined;
     const cwd = std.Io.Dir.cwd();
-    try cwd.writeFile(init.io, .{ .sub_path = args[2], .data = try chunk.freeze(&buf) });
-    if (args.len == 4) try cwd.writeFile(init.io, .{ .sub_path = args[3], .data = image.bytes });
+    try publish(init.io, cwd, args[2], &.{try chunk.freeze(&buf)});
+    if (args.len == 4) try publish(init.io, cwd, args[3], &.{image.bytes});
 }
