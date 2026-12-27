@@ -32,9 +32,34 @@ For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection c
 
 ## What changes when two choices can run in sequence?
 
-`zig build test-context` runs packet 0 of *Least adequate context for an adaptive computation* (2.0, 26 December 2026). A caller can decrement a counter once after the first four returns (A) or twice after all twelve (B). Across 4,096 histories, each alternative alone needs 12 classes. A one-time choice between them needs 16. Keeping both options and adding the right to try A and then B needs 19. The test derives a one-bit supplement for the three ambiguous classes and checks what happens if its source disappears.
+`zig build test-context` includes packet 0 of *Least adequate context for an adaptive computation* (2.0, 26 December 2026). A caller can decrement a counter once after the first four returns (A) or twice after all twelve (B). Across 4,096 histories, each alternative alone needs 12 classes. A one-time choice between them needs 16. Keeping both options and adding the right to try A and then B needs 19. The test derives a one-bit supplement for the three ambiguous classes and checks what happens if its source disappears.
 
 Two more examples show why a correct simulation can keep redundant state and why a chooser with one private bit cannot always implement a centralized decision. These are finite tests of the existing public API. They supply the experiments and visible histories explicitly. General program synthesis remains future work.
+
+## Select a classifier after ingestion
+
+Run `zig build demo-context` for a native example or `zig build test-context-wasm` to replay it under WASI. The producer saves two prefixes and exits. A second executable links only the data, loader and runtime modules. It knows the expected program identity independently of the snapshot.
+
+```zig
+const p = @import("praxis");
+var limits = p.data.DerivationLimits{};
+var image = try p.compiler.context.compileLate(alloc, .{ .tables = &.{ 193, 59 } }, &limits);
+defer image.deinit();
+const plan = try p.run.context.admitLate(alloc, image.bytes, image.expected, .{});
+defer plan.deinit();
+var state = p.run.context.Late.initial(plan);
+try state.push(.b);
+try state.push(.a);
+try state.push(.b);
+const answer = try state.finish(1);
+```
+
+The family is fixed before input. The selector is an ordinal supplied once at the end. Table 193 toggles on `a` and counts `b` when set. Table 59 counts odd positions and every even-position `a`. Each answers whether it counted at least twice. For `bab` selector 0 returns false and selector 1 returns true. Even with 193 alone, appending `b` to `ab` and `ba` gives different results.
+
+Use one to 256 ordered table IDs, including duplicates. For `m = controls` (1 or 2, default 2), digit `m * letter + control` in base `2 * m`, least significant first, specifies the next control by its remainder modulo `m` and a match by its quotient. Start in control zero. Only the oldest-first identity generator is admitted. `compileLate` borrows the inputs during compilation, debits the supplied work budget even on failure, and returns owned finite profile-1 bytes. It explores reachable tuples, minimizes them and independently checks every edge and the distinguishing future of each class. An inconclusive search returns `Exhausted`.
+
+The custodian supplies a trusted late-program identity to admission. The plan owns its decoded data and must outlive its states. Use `state.freeze(&buffer)` with `p.run.cut_size` bytes and `p.run.context.Late.restore(plan, bytes)` to resume. Give the modeled caller only push and finish. Zig fields and serialized cuts are inspectable by the custodian and copies are inert independent trials. Live ownership and joining separately ingested chunks are outside this example.
+
 
 The baseline is commit `b7d794d8071c5d8852baf9aa0f7f9a620d120857`, also the tree merged in `5209a47`. With Zig 0.17.1 on `aarch64-macos.27.4...27.4-none` in Debug, `zig build bench` produced the versioned inventory above, SHA-256 `1db38d6199928667050e27309fcf72d78512c56b8097b78d929e5221c790615f`.
 

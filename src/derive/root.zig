@@ -6,3 +6,5 @@ pub const amendments = @import("amendments.zig");
 pub const strategy = @import("strategy.zig");
 pub const stream = @import("stream.zig");
 pub const emit = @import("emit.zig");
+pub const late = @import("late.zig");
+pub const Workspace = @import("workspace.zig");

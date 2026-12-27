@@ -92,6 +92,7 @@ pub fn build(b: *Build) void {
         .{ lineage, "owner" },
         .{ lineage, "wire" },
         .{ context, "context_late" },
+        .{ context, "context_issue" },
         .{ context, "context_choice" },
         .{ context, "context_coordination" },
     };
@@ -128,27 +129,52 @@ pub fn build(b: *Build) void {
     const produce = b.addRunArtifact(producer);
     produce.has_side_effects = true;
     const saved = produce.addOutputFileArg2("snapshot", .{});
-    const consumer_run = b.createModule(.{ .root_source_file = b.path("test/consumer/recover.zig"), .target = target, .optimize = optimize });
-    consumer_run.addImport("praxis_data", data);
-    consumer_run.addImport("check", check);
-    consumer_run.addImport("run", run);
-    const recover = b.addRunArtifact(b.addExecutable(.{ .name = "praxis-recover", .root_module = consumer_run }));
-    recover.addFileArg(saved);
-    demo.dependOn(&recover.step);
     protocol.dependOn(demo);
-    const wasm = b.step("wasm", "Build the standalone recovery program for WASI");
-    const guest = b.createModule(.{ .root_source_file = b.path("test/consumer/recover.zig"), .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }), .optimize = .ReleaseSafe });
-    guest.addImport("praxis_data", data);
-    guest.addImport("check", check);
-    guest.addImport("run", run);
-    const wasi = b.addExecutable(.{ .name = "praxis-recover", .root_module = guest });
-    const artifact = b.addInstallArtifact(wasi, .{});
-    const replay = b.addSystemCommand(&.{"node"});
-    replay.addFileArg(b.path("tools/recover.mjs"));
-    replay.addArtifactArg(wasi);
-    replay.addFileArg(saved);
-    b.step("test-wasm", "Replay the native fixture in WASI with Node").dependOn(&replay.step);
-    wasm.dependOn(&artifact.step);
+
+    const late_demo = b.step("demo-context", "Choose a classifier after resuming in a second process");
+    const late_driver = b.createModule(.{ .root_source_file = b.path("apps/late.zig"), .target = target, .optimize = optimize });
+    late_driver.addImport("praxis", lib);
+    const late_produce = b.addRunArtifact(b.addExecutable(.{ .name = "praxis-late", .root_module = late_driver }));
+    late_produce.has_side_effects = true;
+    const prefixes = late_produce.addOutputFileArg2("prefixes", .{});
+    audit_step.dependOn(late_demo);
+    context.dependOn(late_demo);
+
+    const wasm = b.step("wasm", "Build the standalone recovery programs for WASI");
+    const test_wasm = b.step("test-wasm", "Replay the native fixtures in WASI with Node");
+    const late_wasm = b.step("test-context-wasm", "Replay the late classifier in WASI with Node");
+    test_wasm.dependOn(late_wasm);
+    const wasi_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
+    const Recovery = struct {
+        name: []const u8,
+        path: []const u8,
+        snapshot: Build.LazyPath,
+        native_step: *Build.Step,
+        wasi_step: *Build.Step,
+    };
+    for ([_]Recovery{
+        .{ .name = "praxis-recover", .path = "test/consumer/recover.zig", .snapshot = saved, .native_step = demo, .wasi_step = test_wasm },
+        .{ .name = "praxis-late-recover", .path = "test/consumer/late_recover.zig", .snapshot = prefixes, .native_step = late_demo, .wasi_step = late_wasm },
+    }) |fixture| {
+        const native = b.createModule(.{ .root_source_file = b.path(fixture.path), .target = target, .optimize = optimize });
+        const guest = b.createModule(.{ .root_source_file = b.path(fixture.path), .target = wasi_target, .optimize = .ReleaseSafe });
+        for ([_]*Build.Module{ native, guest }) |isolated| {
+            isolated.addImport("praxis_data", data);
+            isolated.addImport("check", check);
+            isolated.addImport("run", run);
+        }
+        const recover = b.addRunArtifact(b.addExecutable(.{ .name = fixture.name, .root_module = native }));
+        recover.addFileArg(fixture.snapshot);
+        fixture.native_step.dependOn(&recover.step);
+        const wasi = b.addExecutable(.{ .name = fixture.name, .root_module = guest });
+        const artifact = b.addInstallArtifact(wasi, .{});
+        wasm.dependOn(&artifact.step);
+        const replay = b.addSystemCommand(&.{"node"});
+        replay.addFileArg(b.path("tools/recover.mjs"));
+        replay.addArtifactArg(wasi);
+        replay.addFileArg(fixture.snapshot);
+        fixture.wasi_step.dependOn(&replay.step);
+    }
     all.dependOn(audit_step);
     b.default_step.dependOn(audit_step);
 }
