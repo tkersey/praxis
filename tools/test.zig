@@ -100,12 +100,12 @@ test "private measurement releases its build, workers and scratch on every failu
     try tmp.dir.createDirPath(io, "bin/lib");
     try tmp.dir.symLink(io, "bin/lib", "current", .{});
     try tmp.dir.symLink(io, try Dir.cwd().realPathFileAlloc(io, paths.driver, a), "bin/zig", .{});
-    try tmp.dir.symLink(io, repo.git_exe, "git", .{});
+    try tmp.dir.symLink(io, repo.git_tool.exe, "git", .{});
     // Splitting an anchored PATH at the colon in work:sample finds this decoy.
     try tmp.dir.createDirPath(io, "work");
     try tmp.dir.symLink(io, "../bin/zig", "work/git", .{});
     // A selected Git wrapper may still need the caller's interpreter path.
-    try repo.env.put("PATH", try std.mem.concat(a, u8, &.{ "../current/..:..:", repo.env.get("PATH").? }));
+    try repo.env.put("PATH", try std.mem.concat(a, u8, &.{ "../current/..:..:", repo.git_tool.env.get("PATH").? }));
     try tmp.dir.createDirPath(io, "scratch");
     const scratch = try tmp.dir.realPathFileAlloc(io, "scratch", a);
     try repo.env.put("PRAXIS_SCRATCH", scratch);

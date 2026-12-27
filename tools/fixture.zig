@@ -12,7 +12,7 @@ root: Text,
 cwd: Text,
 dir: std.Io.Dir,
 env: std.process.Environ.Map,
-git_exe: Text,
+git_tool: tools.Tool,
 
 pub fn source() !std.Io.Dir {
     return std.Io.Dir.cwd().openDir(io, paths.source, .{});
@@ -41,14 +41,13 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
     try env.put("XDG_CONFIG_HOME", root);
     const dir = try tmp.createDirPathOpen(io, "work:sample", .{});
     errdefer dir.close(io);
-    const git_tool = try tools.select(arena, io, &env, "git");
     const repo = Repo{
         .arena = arena,
         .root = root,
         .cwd = try dir.realPathFileAlloc(io, ".", arena),
         .dir = dir,
-        .env = git_tool.env,
-        .git_exe = git_tool.exe,
+        .env = env,
+        .git_tool = try tools.select(arena, io, &env, "git"),
     };
     try repo.git(&.{ "init", "--template=", "-q" });
     try repo.git(&.{ "config", "core.autocrlf", "false" });
@@ -58,9 +57,9 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
 
 pub fn read(repo: *const Repo, args: []const Text) !Text {
     const result = try std.process.run(repo.arena, io, .{
-        .argv = try std.mem.concat(repo.arena, Text, &.{ &.{repo.git_exe}, args }),
+        .argv = try std.mem.concat(repo.arena, Text, &.{ &.{repo.git_tool.exe}, args }),
         .cwd = .{ .dir = repo.dir },
-        .environ_map = &repo.env,
+        .environ_map = &repo.git_tool.env,
     });
     if (!result.term.success()) {
         std.debug.print("git {s} {f}: {s}", .{ args[0], result.term, result.stderr });
