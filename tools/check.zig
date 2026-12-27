@@ -71,6 +71,7 @@ test "complete imports keep their meaning across formatting and literal escapes"
 }
 
 const layout = @import("suite_list");
+const outputs = [_]Text{ layout.local, layout.global, layout.bin };
 
 // Resolve both sides in the invocation directory. An install destination can
 // appear while the audit runs, even if it was absent at build configuration.
@@ -78,12 +79,38 @@ fn output(parent: std.Io.Dir, name: Text) !bool {
     var a: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var b: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const actual = a[0..try parent.realPathFile(io, name, &a)];
-    for ([_]Text{ layout.local, layout.global, layout.bin }) |path| {
+    for (outputs) |path| {
         const n = std.Io.Dir.cwd().realPathFile(io, path, &b) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
         if (mem.eql(u8, actual, b[0..n])) return true;
+    }
+    return false;
+}
+
+// A link on the way to an output (for example a prefix before bin exists)
+// isn't a source file. Match the link itself within its physical parent.
+// Never prune a real ancestor: its other children still need checking.
+fn outputLink(dir: std.Io.Dir, name: Text) !bool {
+    if ((try dir.statFile(io, name, .{})).kind != .directory) return false;
+    const no_follow = std.Io.Dir.StatFileOptions{ .follow_symlinks = false };
+    const link = try dir.statFile(io, name, no_follow);
+    const cwd = std.Io.Dir.cwd();
+    for (outputs) |path| {
+        var ancestor = std.fs.path.dirname(path);
+        while (ancestor) |part| : (ancestor = std.fs.path.dirname(part)) {
+            const candidate = cwd.statFile(io, part, no_follow) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (candidate.kind != .sym_link or candidate.inode != link.inode) continue;
+            const a = try dir.realPathFileAlloc(io, ".", alloc);
+            defer alloc.free(a);
+            const b = try cwd.realPathFileAlloc(io, std.fs.path.dirname(part) orelse ".", alloc);
+            defer alloc.free(b);
+            if (mem.eql(u8, a, b)) return true;
+        }
     }
     return false;
 }
@@ -103,6 +130,7 @@ test "every Zig source respects its layer and case files match registered suites
         var walker = try dir.walkSelectively(alloc);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
+            if (entry.kind == .sym_link and try outputLink(entry.dir, entry.basename)) continue;
             if ((entry.kind == .directory or entry.kind == .sym_link) and try output(entry.dir, entry.basename)) {
                 // A source layer cannot become an opaque cache by passing
                 // its directory to --cache-dir.

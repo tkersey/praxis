@@ -32,6 +32,16 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(alloc);
     const env = init.environ_map;
     const mode = env.get("PRAXIS_TEST") orelse return error.NoFixture;
+    // Establish a blocked, catchable HUP even when tests run under nohup.
+    // Do this in the child so the test process retains its own disposition.
+    if (eql(u8, args[1], "masked")) {
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, .HUP);
+        posix.sigaddset(&mask, .TERM);
+        posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
+        posix.sigaction(.HUP, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        return std.process.replace(io, .{ .argv = &.{args[2]} });
+    }
     const parent = posix.getppid();
     if (parent <= 1) return error.MissingParent;
     _ = std.c.alarm(10);
@@ -80,6 +90,15 @@ pub fn main(init: std.process.Init) !u8 {
     if (eql(u8, mode, "wait")) return wait(io, null);
     std.debug.print("driver ready\n", .{});
     if (eql(u8, mode, "exit")) return 73;
+    if (@import("builtin").os.tag == .linux and eql(u8, mode, "realtime")) {
+        const sig: posix.SIG = @fromBackingInt(34);
+        posix.sigaction(sig, &.{ .handler = .{ .handler = posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 }, null);
+        var mask = posix.sigemptyset();
+        posix.sigaddset(&mask, sig);
+        posix.sigprocmask(posix.SIG.UNBLOCK, &mask, null);
+        try posix.kill(std.c.getpid(), sig);
+        return error.ExpectedSignal;
+    }
     if (eql(u8, mode, "empty")) return 0;
     var child = try std.process.spawn(io, .{
         .argv = &.{ try std.process.executablePathAlloc(io, alloc), "worker" },

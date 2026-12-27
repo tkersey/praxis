@@ -52,6 +52,8 @@ const diagnostic = 2;
 // The caller already asked to stop. Try one small diagnostic on a
 // receptive sink, including the driver's acknowledgment when available.
 fn stopped(sig: SIG, detail: Text) u8 {
+    // TOSTOP may suspend a background writer even after poll says writable.
+    ignoreBackgroundStop();
     var fds = [_]posix.pollfd{.{ .fd = 2, .events = posix.POLL.OUT, .revents = 0 }};
     if ((posix.poll(&fds, 0) catch 0) != 0 and fds[0].revents & posix.POLL.OUT != 0) {
         var buf: [512]u8 = undefined;
@@ -59,6 +61,10 @@ fn stopped(sig: SIG, detail: Text) u8 {
         _ = std.c.write(2, msg.ptr, msg.len);
     }
     return 1;
+}
+
+fn ignoreBackgroundStop() void {
+    posix.sigaction(.TTOU, &.{ .handler = .{ .handler = SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 }, null);
 }
 
 pub fn diagnose(io: Io, err: anyerror) u8 {
@@ -74,18 +80,50 @@ pub fn diagnose(io: Io, err: anyerror) u8 {
     return diagnostic;
 }
 
+// A kernel can report signals with no Zig enum name.
+pub fn describe(status: Child.Term, buf: *[64]u8) Text {
+    return switch (status) {
+        .signal, .stopped => |sig| blk: {
+            const prefix = if (status == .stopped) "stopped by " else "";
+            if (std.enums.tagName(SIG, sig)) |name|
+                break :blk std.fmt.bufPrint(buf, "{s}SIG{s}", .{ prefix, name });
+            break :blk std.fmt.bufPrint(buf, "{s}signal {d}", .{ prefix, @backingInt(sig) });
+        },
+        else => std.fmt.bufPrint(buf, "{f}", .{status}),
+    } catch unreachable;
+}
+
 fn writeFailure(out: *Io.Writer, err: anyerror) !void {
     if (failure) |f| {
+        var buf: [64]u8 = undefined;
         if (f.git) |name| {
-            try out.print("git {s} {f}: {s}", .{ name, f.status, f.stderr });
+            try out.print("git {s} {s}: {s}", .{ name, describe(f.status, &buf), f.stderr });
         } else switch (f.status) {
             .exited => |code| try out.print("Benchmark stopped: {d}\n", .{code}),
-            .signal => |sig| try out.print("Benchmark stopped: SIG{t}\n", .{sig}),
-            else => |status| try out.print("Benchmark stopped: {f}\n", .{status}),
+            else => |status| try out.print("Benchmark stopped: {s}\n", .{describe(status, &buf)}),
         }
     }
     try out.print("error: {s}\n", .{@errorName(err)});
     try out.flush();
+}
+
+// Reserve closed stdin and stderr before spawn allocates its pipe. Neither
+// endpoint may double as an inherited standard stream. We need real stdout.
+fn reserveStreams() !void {
+    // open returns the lowest free descriptor. Only stdin needs a second open.
+    for (0..2) |_| {
+        const fd = try posix.openatZ(posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR }, 0);
+        switch (fd) {
+            0 => continue,
+            1 => return error.ClosedOutput,
+            2 => return,
+            else => {
+                _ = std.c.close(fd);
+                return;
+            },
+        }
+    }
+    return error.UnstableStreams;
 }
 
 /// The worker owns both scratch and the build. Even if the invoking process
@@ -98,6 +136,12 @@ pub fn begin(init: std.process.Init) !?u8 {
     // must also be able to receive TERM during its graceful shutdown.
     var managed = mask;
     for ([_]SIG{ .HUP, .INT, .QUIT, .TERM }) |sig| {
+        if (sig == .HUP) {
+            // nohup requests an ignored disposition, unlike a blocked HUP.
+            var action: posix.Sigaction = undefined;
+            posix.sigaction(sig, null, &action);
+            if (action.handler.handler == SIG.IGN) continue;
+        }
         posix.sigaction(sig, &.{ .handler = .{ .handler = cancel }, .mask = mask, .flags = 0 }, null);
         posix.sigaddset(&managed, sig);
     }
@@ -109,11 +153,12 @@ pub fn begin(init: std.process.Init) !?u8 {
         parent = try std.fmt.parseInt(posix.pid_t, args[2], 10);
         // The driver inherits live stderr in a separate process group.
         // TOSTOP on the controlling terminal must not suspend its writes.
-        posix.sigaction(.TTOU, &.{ .handler = .{ .handler = SIG.IGN }, .mask = mask, .flags = 0 }, null);
+        ignoreBackgroundStop();
         try interrupted();
         return null;
     }
     if (args.len != 1) return error.UnexpectedArgument;
+    try reserveStreams();
     const exe = try std.process.executablePathAlloc(init.io, arena);
     const id = try std.fmt.allocPrint(arena, "{d}", .{std.c.getpid()});
     const io = init.io;

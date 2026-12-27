@@ -83,7 +83,7 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
         .source = before,
         .environment = host,
         .workload = manifest,
-        .samples = try workload.check(arena, manifest, version, output),
+        .samples = try workload.check(arena, manifest.value, version, output),
     }, .{ .whitespace = .indent_2 });
 }
 

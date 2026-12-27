@@ -74,10 +74,27 @@ fn validate(arena: Allocator, w: Value) !void {
     }
 }
 
-pub fn load(arena: Allocator, io: std.Io, dir: std.Io.Dir) !Value {
+// Validate the parsed value, then embed the same complete JSON document.
+// Re-encoding the dynamic tree can round numbers and recurse through
+// extensions that the benchmark doesn't interpret. Both views live in arena.
+const Document = struct {
+    bytes: Text,
+    value: Value,
+
+    fn parse(arena: Allocator, bytes: Text) !Document {
+        const value = try std.json.parseFromSliceLeaky(Value, arena, bytes, .{});
+        return .{ .bytes = bytes, .value = value };
+    }
+
+    pub fn jsonStringify(self: Document, out: *std.json.Stringify) !void {
+        try out.print("{s}", .{self.bytes});
+    }
+};
+
+pub fn load(arena: Allocator, io: std.Io, dir: std.Io.Dir) !Document {
     const bytes = try dir.readFileAlloc(io, manifest, arena, .limited(1 << 20));
-    const w = try std.json.parseFromSliceLeaky(Value, arena, bytes, .{});
-    try validate(arena, w);
+    const w = try Document.parse(arena, bytes);
+    try validate(arena, w.value);
     return w;
 }
 
@@ -144,15 +161,15 @@ fn sample(row: Value, family: Family, zig: Text) !void {
     try require(row, .{ .accepted = accepted });
 }
 
-pub fn check(arena: Allocator, workload: Value, zig_version: Text, output: Text) ![]const Value {
+pub fn check(arena: Allocator, workload: Value, zig_version: Text, output: Text) ![]const Document {
     try validate(arena, workload);
     var lines = std.mem.splitScalar(u8, std.mem.trim(u8, output, " \t\r\n"), '\n');
-    const rows = try arena.alloc(Value, families.len);
+    const rows = try arena.alloc(Document, families.len);
     for (families, rows) |family, *row| {
-        row.* = try std.json.parseFromSliceLeaky(Value, arena, lines.next() orelse return error.MissingSample, .{});
-        try sample(row.*, family, zig_version);
-        const target = try field(row.*, "target");
-        if (target != .string or target.string.len == 0 or !is(try field(rows[0], "target"), target.string)) return error.InconsistentTarget;
+        row.* = try Document.parse(arena, lines.next() orelse return error.MissingSample);
+        try sample(row.value, family, zig_version);
+        const target = try field(row.value, "target");
+        if (target != .string or target.string.len == 0 or !is(try field(rows[0].value, "target"), target.string)) return error.InconsistentTarget;
     }
     if (lines.next() != null) return error.UnexpectedSample;
     return rows;
@@ -164,7 +181,7 @@ test "changing the generator, seed, concurrency or execution history invalidates
     const a = arena.allocator();
     const root = try @import("fixture.zig").source();
     defer root.close(std.testing.io);
-    var w = try load(a, std.testing.io, root);
+    var w = (try load(a, std.testing.io, root)).value;
     for ([_]Text{ "generator", "seed", "concurrency" }) |key| {
         const slot = w.object.getPtr(key).?;
         const saved = slot.*;
@@ -182,7 +199,8 @@ test "literal replay rejects a false first result or total for every family" {
     const a = arena.allocator();
     const root = try @import("fixture.zig").source();
     defer root.close(std.testing.io);
-    const w = try load(a, std.testing.io, root);
+    const document = try load(a, std.testing.io, root);
+    const w = document.value;
     const hex: Text = &@as([64]u8, @splat('a'));
     var lines: [4]Text = undefined;
     for (&lines, families, [_]usize{ 0, 2048, 3072, 3184 }) |*line, f, total| {
@@ -224,7 +242,14 @@ test "literal replay rejects a false first result or total for every family" {
             .restore_finish_ns = 6,
         }, .{});
     }
-    const rows = try check(a, w, "pin", try std.mem.join(a, "\n", &lines));
+    const extension = "\"detail\":" ++ @as([256]u8, @splat('[')) ++ "1.000000000000000001" ++ @as([256]u8, @splat(']'));
+    lines[3] = try std.mem.concat(a, u8, &.{ "{", extension, ",", lines[3][1..] });
+    const records = try check(a, w, "pin", try std.mem.join(a, "\n", &lines));
+    const report = try std.json.Stringify.valueAlloc(a, .{ .workload = document, .samples = records }, .{});
+    try std.testing.expect(std.mem.find(u8, report, extension) != null);
+    try std.testing.expect(std.mem.find(u8, report, document.bytes) != null);
+    var rows: [families.len]Value = undefined;
+    for (&rows, records) |*row, record| row.* = record.value;
     for (rows, families) |row, family| {
         for ([_]Text{ "first_answer", "accepted", "first_selector", "controls", "classifiers", "program" }) |key| {
             const ptr = row.object.getPtr(key).?;

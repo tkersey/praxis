@@ -38,8 +38,10 @@ const Repo = struct {
         if (!result.term.success() or result.stderr.len != 0) {
             if (self.measurement != null)
                 process.failed(args[0], result.term, result.stderr)
-            else if (!@import("builtin").is_test)
-                std.debug.print("git {s} {f}: {s}", .{ args[0], result.term, result.stderr });
+            else if (!@import("builtin").is_test) {
+                var buf: [64]u8 = undefined;
+                std.debug.print("git {s} {s}: {s}", .{ args[0], process.describe(result.term, &buf), result.stderr });
+            }
             return error.GitFailed;
         }
         return result.stdout;

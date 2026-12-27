@@ -102,7 +102,7 @@ fn inventory(arena: mem.Allocator, data: Value) !Inventory {
 fn load(arena: mem.Allocator, io: std.Io, root: Dir) !Inventory {
     const zig = try root.readFileAlloc(io, ".zigversion", arena, .unlimited);
     const sample = try workload.load(arena, io, root);
-    try assumptions(io, root, try manifest(arena, io, root, "assumptions"), mem.trim(u8, zig, &std.ascii.whitespace), try text(sample, "profile"));
+    try assumptions(io, root, try manifest(arena, io, root, "assumptions"), mem.trim(u8, zig, &std.ascii.whitespace), try text(sample.value, "profile"));
     return inventory(arena, try manifest(arena, io, root, "comparison"));
 }
 

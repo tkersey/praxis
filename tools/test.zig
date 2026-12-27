@@ -15,24 +15,18 @@ fn contains(s: Text, word: Text) bool {
 // The driver's stderr stays open even if a surviving worker closes stdout.
 fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
     try repo.env.put("PRAXIS_TEST", mode);
-    const options: std.process.SpawnOptions = .{
-        .argv = &.{try Dir.cwd().realPathFileAlloc(io, paths.measure, repo.arena)},
+    const exe = try Dir.cwd().realPathFileAlloc(io, paths.measure, repo.arena);
+    var cli = try std.process.spawn(io, .{
+        .argv = if (signal == .HUP)
+            &.{ try Dir.cwd().realPathFileAlloc(io, paths.driver, repo.arena), "masked", exe }
+        else
+            &.{exe},
         .cwd = .{ .dir = repo.dir },
         .environ_map = &repo.env,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-    };
-    // A launcher can leave both the interruption and shutdown signals blocked.
-    var cli = if (signal == .HUP) masked: {
-        var mask = posix.sigemptyset();
-        posix.sigaddset(&mask, .HUP);
-        posix.sigaddset(&mask, .TERM);
-        var old: posix.sigset_t = undefined;
-        posix.sigprocmask(posix.SIG.BLOCK, &mask, &old);
-        defer posix.sigprocmask(posix.SIG.SETMASK, &old, null);
-        break :masked try std.process.spawn(io, options);
-    } else try std.process.spawn(io, options);
+    });
     defer cli.kill(io);
     var buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var streams: std.Io.File.MultiReader = undefined;
@@ -126,6 +120,7 @@ test "private measurement releases its build, workers and scratch on every failu
     try repo.env.put("ZIG_LOCAL_PKG_DIR", cache);
     try run(&repo, "exit", null, "Benchmark stopped: 73");
     try run(&repo, "empty", null, "driver ready");
+    if (@import("builtin").os.tag == .linux) try run(&repo, "realtime", null, "Benchmark stopped: signal 34");
     for ([_]posix.SIG{ .HUP, .INT, .QUIT, .TERM, .KILL }) |signal| {
         const reason = if (signal == .KILL) "driver received TERM" else try std.fmt.allocPrint(a, "Benchmark stopped: SIG{t}", .{signal});
         try run(&repo, "wait", signal, reason);
