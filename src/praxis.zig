@@ -62,12 +62,16 @@ pub const compiler = struct {
             return @as(u64, std.mem.sliceAsBytes(m.states).len) + std.mem.sliceAsBytes(m.edges).len;
         }
 
-        fn refineForJoin(alloc: Allocator, online: data.Machine, limits: *Limits, peak: *usize) !?derive.action.Result {
+        fn verifyAndRefine(comptime join: bool, alloc: Allocator, source: law.context.Late, result: *const quotient.Result, limits: *Limits, peak: *usize) !?derive.action.Result {
+            const online = result.machine;
             const frontier = limits.max_frontier_bytes;
             defer limits.max_frontier_bytes = frontier;
-            const held = machineBytes(online);
+            const held = if (join) machineBytes(online) else 0;
             if (held > frontier) return error.Exhausted;
             limits.max_frontier_bytes -= @intCast(held);
+            const verification = try verify(alloc, source, online, result.classes, limits);
+            peak.* = @max(peak.*, frontier - limits.max_frontier_bytes + verification);
+            if (!join) return null;
             const compatible = try action_proof.compatible(alloc, online, limits);
             peak.* = @max(peak.*, @as(usize, @intCast(held)) + (online.states.len - 1) * 2 * @sizeOf(u32));
             if (compatible) return null;
@@ -90,10 +94,9 @@ pub const compiler = struct {
             const scratch = storage.allocator();
             var image: if (join) JoinImage else LateImage = built: {
                 var peak: usize = undefined;
-                var result = try derive.late.lower(scratch, source, limits, &peak);
+                var result = try derive.late.lower(scratch, source, limits, &peak, join);
                 defer result.deinit();
-                peak = @max(peak, try verify(scratch, source, result.machine, result.classes, limits));
-                var actions: ?derive.action.Result = if (join) try refineForJoin(scratch, result.machine, limits, &peak) else null;
+                var actions = try verifyAndRefine(join, scratch, source, &result, limits, &peak);
                 defer if (actions) |*owned| owned.deinit();
                 const machine = if (actions) |a| a.machine else result.machine;
                 try limits.charge(2 * @as(u64, machine.states.len) + 4 * @as(u64, machine.edges.len));

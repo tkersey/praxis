@@ -100,7 +100,7 @@ const answer = try joined.finish(0);
 
 This contract uses the binding domain `Praxis/LateJoin/1`. The compiler reuses the online graph when both prepend laws hold. Otherwise it enumerates the distinct actions of chunks on all possible incoming states. A separate check follows every incoming state through every push and verifies that different actions have distinct effects. Table 59 needs five open classes for joining and four for sequential use. A worker must choose the promised representation before it discards any history.
 
-The report counts raw states, refinement rounds and proof bytes for the online reduction. Its final states and edges describe the issued graph. The peak frontier accounts for the online graph while deriving and checking the finer representation.
+The report counts raw states, refinement rounds and proof bytes for the online reduction. Its final states and edges describe the issued graph. Promising a join charges the online candidate to the frontier while the raw graph is still live, through verification and during any further refinement. The signature scratch is released before the candidate is allocated.
 
 
 The baseline is commit `b7d794d8071c5d8852baf9aa0f7f9a620d120857`, also the tree merged in `5209a47`. With Zig 0.17.1 on `aarch64-macos.27.4...27.4-none` in Debug, `zig build bench` produced the versioned inventory above, SHA-256 `1db38d6199928667050e27309fcf72d78512c56b8097b78d929e5221c790615f`.

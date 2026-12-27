@@ -205,3 +205,58 @@ test "§7.3 every two-control table admits the promised operation across every s
         }
     }
 }
+
+const expanded = p.law.context.Late{ .tables = &.{ 59, 1, 17, 16, 5, 179 } };
+
+test "§10.3 the raw graph overlaps the online candidate before discovering a finer join" {
+    const compile = p.compiler.context.compileLateJoin;
+    // 16 raw rows and 6 online rows, each with two letters and six selectors.
+    const overlap = 22 * (@sizeOf(p.data.State) + 8 * @sizeOf(p.data.Edge));
+    for ([_]usize{ 1518, overlap - 1 }) |limit| {
+        var budget = p.data.DerivationLimits{ .max_frontier_bytes = limit };
+        if (compile(alloc, expanded, &budget)) |value| {
+            var image = value;
+            defer image.deinit();
+            return error.MissedGraphOverlap;
+        } else |err| try equal(error.Exhausted, err);
+        try equal(limit, budget.max_frontier_bytes);
+    }
+    var exact = p.data.DerivationLimits{ .max_frontier_bytes = overlap };
+    var image = try compile(alloc, expanded, &exact);
+    defer image.deinit();
+    try equal(overlap, image.report.frontier_bytes);
+    try equal(16, image.report.raw_states);
+    try std.testing.expect(image.report.states > 6);
+}
+
+const ObserveWork = struct {
+    budget: *const p.data.DerivationLimits,
+    refused: ?usize = null,
+
+    fn acquire(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *ObserveWork = @ptrCast(@alignCast(ctx));
+        if (len == 5 * @sizeOf(u32) and self.budget.max_work == 0) {
+            self.refused = len;
+            return null;
+        }
+        return alloc.rawAlloc(len, alignment, ra);
+    }
+
+    fn release(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        alloc.rawFree(memory, alignment, ra);
+    }
+};
+
+test "§10.3 exhausting the last work unit on action buckets leaves the map unallocated" {
+    var budget = p.data.DerivationLimits{ .max_work = 3404 };
+    var probe = ObserveWork{ .budget = &budget };
+    const allocator = std.mem.Allocator{ .ptr = &probe, .vtable = &.{
+        .alloc = ObserveWork.acquire,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = ObserveWork.release,
+    } };
+    try reject(error.Exhausted, p.compiler.context.compileLateJoin(allocator, expanded, &budget));
+    try equal(0, budget.max_work);
+    try equal(null, probe.refused);
+}

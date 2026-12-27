@@ -23,7 +23,7 @@ pub const Result = struct {
 
 fn explore(product: *Product, online: d.Machine, next: []u32) !void {
     for (next, 0..) |*slot, i| {
-        try product.limits.charge(1);
+        try product.limits.charge(0);
         slot.* = @intCast(i);
     }
     _ = try product.intern(std.mem.sliceAsBytes(next));
@@ -49,7 +49,7 @@ fn emit(workspace: *Workspace, online: d.Machine, limits: *d.DerivationLimits) !
     const width = n * @sizeOf(u32);
     var product = try Product.init(workspace, limits, limits.max_frontier_bytes - width, width, capacity - 1);
     defer product.deinit();
-    try limits.charge(0);
+    try limits.charge(n);
     const next = try workspace.temporary(u32, n);
     defer workspace.release(next);
     try explore(&product, online, next);

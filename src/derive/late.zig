@@ -153,7 +153,7 @@ fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, 
     return .{ .states = states, .edges = edges, .action_count = @intCast(actions) };
 }
 
-pub fn lower(alloc: Allocator, source: Source, limits: *d.DerivationLimits, peak: *usize) !quotient.Result {
+pub fn lower(alloc: Allocator, source: Source, limits: *d.DerivationLimits, peak: *usize, comptime join: bool) !quotient.Result {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
     var result = blk: {
@@ -163,7 +163,7 @@ pub fn lower(alloc: Allocator, source: Source, limits: *d.DerivationLimits, peak
         const frontier = limits.max_frontier_bytes;
         defer limits.max_frontier_bytes = frontier;
         limits.max_frontier_bytes -= std.mem.sliceAsBytes(raw.states).len + std.mem.sliceAsBytes(raw.edges).len;
-        const reduced = try quotient.minimizeWithin(workspace.allocator(), raw, limits);
+        const reduced = try quotient.minimizeFor(workspace.allocator(), raw, limits, if (join) .intermediate else .output);
         peak.* = @max(peak.*, frontier - limits.max_frontier_bytes + reduced.frontier_bytes);
         break :blk reduced;
     };

@@ -147,14 +147,19 @@ pub fn minimize(alloc: Allocator, raw: d.Machine, limits: Limits) Error!Result {
 }
 
 pub fn minimizeWithin(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
+    return minimizeFor(alloc, raw, work, .output);
+}
+
+/// An intermediate machine shares the frontier with its input until verification finishes.
+pub fn minimizeFor(alloc: Allocator, raw: d.Machine, work: *Limits, comptime destination: enum { output, intermediate }) Error!Result {
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
-    var result = try refine(workspace.allocator(), raw, work);
+    var result = try refine(workspace.allocator(), raw, work, destination == .intermediate);
     workspace.finish(&result);
     return result;
 }
 
-fn refine(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
+fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime intermediate: bool) Error!Result {
     try start(raw, work);
     const n = raw.states.len;
     const row_scratch = 3 * @sizeOf(u32);
@@ -196,6 +201,13 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
     if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
     const final = rounds[len - 1];
     const edge_count = @as(usize, final.count) * raw.action_count;
+    var peak = n * row_scratch;
+    if (intermediate) {
+        const stride = @sizeOf(d.State) + @as(usize, raw.action_count) * @sizeOf(d.Edge);
+        if (final.count > work.max_frontier_bytes / stride) return error.Exhausted;
+        // The signature scratch has already been released.
+        peak = @max(peak, final.count * stride);
+    }
     try work.charge(2 * @as(u64, n) + raw.edges.len);
     try work.charge(2 * @as(u64, edge_count) + raw.edges.len);
     const states = try alloc.alloc(d.State, final.count);
@@ -221,7 +233,7 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits) Error!Result {
         .classes = final.classes,
         .rounds = rounds[0..len],
         .round_capacity = rounds.len,
-        .frontier_bytes = n * row_scratch,
+        .frontier_bytes = peak,
     };
 }
 
