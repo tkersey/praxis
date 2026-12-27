@@ -44,6 +44,15 @@ test("the reported commit describes the supplied directory and its actual inputs
   assert.deepEqual(check(), expected)
   assert.deepEqual(index(), before)
 
+  // A monitor can change the checkout while Git is reading its index.
+  const monitor = ".git/observe"
+  writeFileSync(join(cwd, monitor), "#!/bin/sh\necho invoked >>monitor.log\nprintf 'token\\0'\n", { mode: 0o700 })
+  git("config", "core.fsmonitor", monitor)
+  assert.deepEqual(check(), expected)
+  assert(!existsSync(join(cwd, "monitor.log")))
+  assert.deepEqual(index(), before)
+  git("config", "--unset", "core.fsmonitor")
+
   git("config", "core.ignorecase", "true")
   renameSync(file, join(cwd, "Input"))
   assert.throws(check)

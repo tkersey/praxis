@@ -9,7 +9,9 @@ export function checkout(directory, required, snapshot) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
   const git = (...args) => {
-    const result = spawnSync("git", ["--no-replace-objects", "--no-optional-locks", ...args], { cwd, env })
+    const result = spawnSync("git", ["--no-replace-objects", "--no-optional-locks",
+      "-c", "core.untrackedCache=false", "-c", "core.fsmonitor=false", "-c", "core.ignoreCase=false",
+      ...args], { cwd, env })
     if (result.error) throw result.error
     // Status can return success and empty stdout after skipping an unreadable directory.
     assert(result.status === 0 && !result.stderr.length, result.stderr.toString() || "Git failed")
@@ -20,8 +22,7 @@ export function checkout(directory, required, snapshot) {
   assert(root.dev === supplied.dev && root.ino === supplied.ino, "expected checkout root")
   const commit = git("rev-parse", "--verify", "HEAD^{commit}")
   const tree = git("rev-parse", commit + "^{tree}")
-  assert.equal(git("-c", "core.untrackedCache=false", "-c", "core.fsmonitor=false",
-    "-c", "core.ignoreCase=false", "status", "--porcelain", "-z", "--untracked-files=all"), "", "expected clean checkout")
+  assert.equal(git("status", "--porcelain", "-z", "--untracked-files=all"), "", "expected clean checkout")
 
   // Porcelain can hide intent-to-add entries and local edits. Compare both
   // the staged inventory and the actual directory entries with the commit.
