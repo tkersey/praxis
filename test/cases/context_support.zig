@@ -389,3 +389,18 @@ test "§10.3 equal message counts can require different proof work before alloca
         try equal(0, limits.max_work);
     }
 }
+
+test "§10.3 reject malformed dimensions before comparing any row pairs" {
+    const source = p.law.context.Support{ .columns = 2, .answers = &.{ 0, 1, 0, 2, 0, 3 } };
+    const table = d.context.SupportTable{ .columns = 2, .labels = &.{ 0, 1, 2 }, .answers = source.answers };
+    var control = d.DerivationLimits{};
+    try verify(alloc, source, table, .payload, .least, &control);
+    var fail = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    for ([_]usize{ 0, 1, 3 }) |columns| {
+        var wrong = table;
+        wrong.columns = columns;
+        var limits = d.DerivationLimits{ .max_work = source.answers.len + 2, .max_pairs = 0 };
+        try reject(error.InvalidCertificate, verify(fail.allocator(), source, wrong, .payload, .least, &limits));
+    }
+    try expect(!fail.has_induced_failure);
+}

@@ -101,14 +101,20 @@ pub fn prepare(source: Support, labels: []align(1) const u32, cells: usize, orde
     try limits.charge(cells);
 }
 
-pub fn finish(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+fn checkDimensions(source: Support, table: d.context.SupportTable, result: d.context.SupportResult) !void {
     const rows = table.labels.len;
-    const cells = table.answers.len;
-    if (table.columns != source.columns or rows != source.answers.len / source.columns) return invalid;
+    if (source.columns == 0 or table.columns != source.columns or rows != source.answers.len / source.columns) return invalid;
     if (result == .no_least) {
         const w = result.no_least;
         if (w.rows != rows or w.column >= source.columns or w.path.len < 3 or w.path.len > rows) return invalid;
     }
+}
+
+pub fn finish(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+    // Compiler output first becomes available after the partition proof.
+    try checkDimensions(source, table, result);
+    const rows = table.labels.len;
+    const cells = table.answers.len;
     const bytes = if (result == .least) cells else @max(rows, cells);
     {
         try limits.charge(0);
@@ -121,6 +127,8 @@ pub fn finish(alloc: std.mem.Allocator, source: Support, table: d.context.Suppor
 }
 
 pub fn verify(alloc: std.mem.Allocator, source: Support, table: d.context.SupportTable, order: d.context.Order, result: d.context.SupportResult, limits: *Limits) !void {
+    // A supplied table is already available before the first pair probe.
+    try checkDimensions(source, table, result);
     const len = if (result == .no_least) result.no_least.path.len else null;
     try prepare(source, table.labels, table.answers.len, order, len, limits);
     try finish(alloc, source, table, order, result, limits);
