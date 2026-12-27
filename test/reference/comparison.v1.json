@@ -264,13 +264,13 @@
       "gap": "Compare physical realizations through restored cuts and separate resource exhaustion from semantic divergence."
     },
     {
-      "id": "kosmos-unprojectable-control",
+      "id": "kosmos-disposal-checkpoint",
       "caller": "Direct resident owner",
-      "observation": "At an in-flight disposal cut without a checkpoint, a core-only operation may refuse and leave direct execution usable. Lockstep can retain the core reference.",
+      "observation": "The saved disposal trace uses cleanup-disposal-owned.bpi3. The reference must project this cleanup checkpoint. When the reference projects it, the direct resident must serve the observation and agree on the guest cut and work.",
       "fixture": "src/direct/generated_tests.zig",
       "command": "zig build --system \"$KOSMOS_PACKAGES\" check-direct -Ddirect-group=generated",
       "praxis": "Absent.",
-      "gap": "Replay the pinned unprojectable cut. Check refusal without mutation and rollback when a checkpoint is mandatory."
+      "gap": "Replay unprojectable-cut-propagation.ksim and check that a refused projection or an incorrect fallback fails the comparison."
     },
     {
       "id": "kosmos-rehydration",
@@ -388,7 +388,7 @@
         "caller": "Application author",
         "observation": "The embedded guest uses 14 recorded model calls and five work calls to inspect source, change controls, ask a question and return a report with one source citation.",
         "fixture": "examples/adaptive/definition.zig",
-        "command": "zig build protean -Doptimize=safe && ./zig-out/bin/protean demo --offline --state-dir \"$(cd \"$(mktemp -d)\" && pwd -P)\"",
+        "command": "zig build protean -Doptimize=safe && state=$(mktemp -d) && state=$(cd \"$state\" && pwd -P) && echo \"Retained demo state in $state\" >&2 && ./zig-out/bin/protean demo --offline --state-dir \"$state\"",
         "praxis": "The detached demo activates a Boolean choice and takes a late reply.",
         "gap": "Run an authored investigation and vary the evidence to test who chooses the next action."
       },
@@ -517,26 +517,35 @@
         "command": "zig build check-native-recovery-crash -Doptimize=safe",
         "praxis": "A separate consumer restores an inert cut under native execution and WASI.",
         "gap": "Kill and reopen a durable owner at each attempt and publication boundary."
-      }
-    ],
-    "original": [
+      },
       {
-        "id": "protean-original-unsent-adoption",
+        "id": "protean-unsent-adoption",
         "caller": "Operator adopting with a pending request",
         "observation": "A predecessor can enter residual cleanup with its original unsent occurrence. Explicit park holds the residual until a later cancellation resumes cleanup.",
         "fixture": "test/protean/workspace_programs.zig",
         "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
         "praxis": "A local session can transfer its current checkpoint.",
-        "gap": "Exercise this older admission history with a pending model request and preserve its original offer."
+        "gap": "Repeat adoption with a pending model request and preserve its original offer."
       },
       {
-        "id": "protean-original-refused-cleanup",
+        "id": "protean-refused-cleanup",
         "caller": "Owner cancelling after a capture",
         "observation": "A refused cleanup capture stays parked across repeated cancellation. Replaying the original cancellation receipt does not reissue the attempt.",
         "fixture": "test/protean/native_tasks.zig",
         "command": "zig build check-native-owner-tasks -Doptimize=safe",
         "praxis": "A local session replays matching requests.",
         "gap": "Verify the retained refusal and attempt count across cancellation and reopen."
+      }
+    ],
+    "original": [
+      {
+        "id": "protean-adoption-without-preview",
+        "caller": "Operator replacing a controller",
+        "observation": "The original activation path transfers the pending occurrence into a residual after a successful conversion. It has no separate cleanup preview. WORK-C07 exercises ordinary adoption with an unsent occurrence.",
+        "fixture": "test/protean/workspace_programs.zig",
+        "command": "zig build check-workspace-general -Dworkspace-group=execution -Doptimize=safe",
+        "praxis": "The local owner can transfer the same computation.",
+        "gap": "Compare admission at an active cleanup request. The older fixture does not exercise the cleanup-specific scenario added in WORK-C09."
       }
     ],
     "updated": [

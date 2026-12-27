@@ -1,8 +1,7 @@
 {
   "version": 1,
   "profile": "finite",
-  "generator": "apps/bench_context.zig",
-  "command": "zig build bench-context -Doptimize=ReleaseSafe",
+  "generator": "zig build bench-context -Doptimize=ReleaseSafe",
   "seed": null,
   "concurrency": 1,
   "order": ["193", "193,59", "pure", "full"],

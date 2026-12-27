@@ -1,11 +1,13 @@
 // A single offline sample of the finite implementation, with its environment.
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
+import { once } from "node:events"
 import { mkdtempSync, readFileSync, rmSync, statfsSync } from "node:fs"
 import { cpus, totalmem, release, platform, tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { checkout } from "./checkout.mjs"
+import { command, manifest, workload } from "./workload.mjs"
 
 const cwd = fileURLToPath(new URL("../", import.meta.url))
 
@@ -35,14 +37,17 @@ const families = new Map([
   ["full", [2, ids(256)]],
 ])
 
-const workload = JSON.parse(readFileSync(cwd + "test/reference/measurement.v1.json", "utf8"))
 const inputs = [".zigversion", "build.zig", "build.zig.zon", "tools/measure.mjs", "tools/checkout.mjs",
-  "test/reference/measurement.v1.json", workload.generator]
-const zig = execFileSync("zig", ["version"], { cwd, encoding: "utf8" }).trim()
+  "tools/workload.mjs", manifest]
+const [program, ...args] = command
+const { ZIG_LOCAL_CACHE_DIR, ...env } = process.env
+if (env.PATH !== undefined) env.PATH = env.PATH.split(delimiter).map(dir => resolve(cwd, dir)).join(delimiter)
+const zig = execFileSync(program, ["version"], { cwd, env, encoding: "utf8" }).trim()
 assert.equal(zig, readFileSync(cwd + ".zigversion", "utf8").trim())
+const processors = cpus()
 const environment = {
-  cpu: cpus()[0].model,
-  logical_cpus: cpus().length,
+  cpu: processors[0]?.model ?? null,
+  logical_cpus: processors.length || null,
   memory_bytes: totalmem(),
   os: platform(),
   release: release(),
@@ -50,28 +55,45 @@ const environment = {
   zig,
   node: process.version,
 }
-const args = ["zig", "build", "bench-context", "-Doptimize=ReleaseSafe"]
-assert.equal(workload.version, 1)
-assert.equal(args.join(" "), workload.command)
 
-// An ignored file can satisfy a transitive import in an otherwise clean tree.
-// Give Zig only the checked files and a fresh local cache.
-function measure() {
-  const snapshot = mkdtempSync(join(tmpdir(), "praxis-measure-"))
+// A clean checkout can still satisfy an import from an ignored file.
+// Build with just the verified files and a fresh local cache.
+async function measure() {
+  const group = process.platform !== "win32"
+  let child, interrupted
+  function cancel(signal) {
+    interrupted = signal
+    if (!child?.pid) return
+    try {
+      if (group) process.kill(-child.pid, signal)
+      else child.kill(signal)
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error
+    }
+  }
+  process.on("SIGINT", cancel)
+  process.on("SIGTERM", cancel)
+  let snapshot
   try {
+    snapshot = mkdtempSync(join(tmpdir(), "praxis-measure-"))
     const source = checkout(cwd, inputs, snapshot)
-    const { ZIG_LOCAL_CACHE_DIR, ...env } = process.env
     environment.filesystem_type = statfsSync(snapshot).type
     const start = new Date().toISOString()
-    const output = execFileSync(args[0], args.slice(1), { cwd: snapshot, env, encoding: "utf8" })
+    child = spawn(program, args, { cwd: snapshot, env, detached: group, stdio: ["ignore", "pipe", "inherit"] })
+    let output = ""
+    child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk })
+    const [code, signal] = await once(child, "close")
+    if (interrupted || code !== 0) throw new Error("Benchmark stopped: " + (interrupted ?? signal ?? code))
     const samples = output.trim().split("\n").map(line => JSON.parse(line))
     return { start, source, samples }
   } finally {
-    rmSync(snapshot, { recursive: true, force: true })
+    if (snapshot) rmSync(snapshot, { recursive: true, force: true })
+    process.off("SIGINT", cancel)
+    process.off("SIGTERM", cancel)
   }
 }
 
-const { start, source, samples } = measure()
+const { start, source, samples } = await measure()
 assert.deepEqual(checkout(cwd, inputs), source)
 assert.deepEqual(workload.order, [...families.keys()])
 assert.deepEqual(samples.map(row => row.family), workload.order)
@@ -101,4 +123,4 @@ for (const row of samples) {
     assert(Number.isSafeInteger(row[phase]) && row[phase] >= 0, phase)
   }
 }
-console.log(JSON.stringify({ start, source, environment, workload, samples }, null, 2))
+process.stdout.write(JSON.stringify({ start, source, environment, workload, samples }, null, 2) + "\n")

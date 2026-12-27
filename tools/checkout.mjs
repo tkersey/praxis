@@ -1,19 +1,26 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
-import { constants, copyFileSync, lstatSync, mkdirSync, realpathSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { constants, copyFileSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs"
 import { join } from "node:path"
 
 // Git must answer for this checkout, even when invoked from another Git command.
 export function checkout(directory, required, snapshot) {
   const cwd = realpathSync(directory)
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
-  const git = (...args) => execFileSync("git", ["--no-replace-objects", ...args], {
-    cwd, env, encoding: "utf8",
-  }).replace(/\n$/, "")
-  assert.equal(realpathSync(git("rev-parse", "--show-toplevel")), cwd, "expected checkout root")
+  const git = (...args) => {
+    const result = spawnSync("git", ["--no-replace-objects", ...args], { cwd, env, encoding: "utf8" })
+    if (result.error) throw result.error
+    // Status can return success and empty stdout after skipping an unreadable directory.
+    assert(result.status === 0 && !result.stderr, result.stderr || "Git failed")
+    return result.stdout.replace(/\n$/, "")
+  }
+  const root = statSync(git("rev-parse", "--show-toplevel"), { bigint: true })
+  const supplied = statSync(cwd, { bigint: true })
+  assert(root.dev === supplied.dev && root.ino === supplied.ino, "expected checkout root")
   const commit = git("rev-parse", "HEAD")
   const tree = git("rev-parse", commit + "^{tree}")
-  assert.equal(git("status", "--porcelain", "-z", "--untracked-files=all"), "", "expected clean checkout")
+  assert.equal(git("-c", "core.untrackedCache=false", "-c", "core.fsmonitor=false",
+    "status", "--porcelain", "-z", "--untracked-files=all"), "", "expected clean checkout")
 
   // The index can omit local edits. Compare actual files to the committed tree.
   const blobs = new Map()

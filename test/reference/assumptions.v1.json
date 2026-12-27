@@ -8,26 +8,10 @@
   "ownership": "A saved cut is inert and copyable. The in-memory owner protects live use within one process. Recovery of a durable authority remains open.",
   "limits": "Exhaustion leaves a question unanswered. It cannot prove impossibility or justify removing an option.",
   "effects": "Run offline with fixed replies. No live provider, external delivery, or distributed availability is assumed.",
-  "controls": [
-    {
-      "suite": "test-kernel",
-      "fixture": "test/cases/finite.zig",
-      "check": "Compare typed composition, right extension and lift on 65,536 cases, including empty fibers. Preserve shared worlds, evidence transport and partial searches."
-    },
-    {
-      "suite": "test-boundary",
-      "fixture": "test/cases/boundary.zig",
-      "check": "Require a reference decoder or a conflicting pair on every case, including incompatible attachments."
-    },
-    {
-      "suite": "test-lineage",
-      "fixture": "test/cases/lineage.zig",
-      "check": "Vary the promised observation. Compare generated transitions and legal refusals with the independently built history controls."
-    },
-    {
-      "suite": "test-context",
-      "fixture": "test/cases/context_routes.zig",
-      "check": "A public menu precedes private observations. Charge denial and replay each projected decision on all four worlds."
-    }
-  ]
+  "controls": {
+    "test/cases/finite.zig": "Compare typed composition, right extension and lift on 65,536 cases, including empty fibers. Preserve shared worlds, evidence transport and partial searches.",
+    "test/cases/boundary.zig": "For a decided factorization, check a decoder or a conflicting pair. Refuse incompatible attachments separately. Keep unknown coverage and exhausted search distinct from impossibility.",
+    "test/cases/lineage.zig": "Vary the promised observation. Compare generated transitions and legal refusals with the independently built history controls.",
+    "test/cases/context_routes.zig": "A public menu precedes private observations. Charge denial and replay each projected decision on all four worlds."
+  }
 }

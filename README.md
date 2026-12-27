@@ -295,19 +295,21 @@ Use each stream session from one caller at a time. All stream types in the modul
 
 [Assumptions](test/reference/assumptions.v1.json) identify each observer and the independent checks. The [comparison inventory](test/reference/comparison.v1.json) names each caller, required observation, pinned reference fixture, command, current Praxis behavior and gap. All comparisons start open. An observed reference behavior needs an independent Praxis case before the comparison can close. Record the first diverging step, including what each participant could know, which options remained, the disposition of outstanding work and the cost already paid.
 
+Run `zig build test` for all local controls. The build checks the files in `test/cases` against its suite registry. Each control in the assumptions file names its fixture directly. The measurement manifest identifies the generator by the exact build command at the recorded commit.
+
 Run `node tools/reference.mjs` to check the inventory alone. To verify the exact commits and fixture paths, supply four clean checkouts in this order.
 
 ```sh
 node tools/reference.mjs "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UPDATED"
 ```
 
-Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `node --test test/reference/checkout.test.mjs` to exercise these checks in a temporary repository.
+Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. Git diagnostics abort verification because an unreadable directory can otherwise appear clean. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `node --test test/reference/*.test.mjs` to exercise these checks in a temporary repository.
 
 Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Kosmos needs `KOSMOS_PACKAGES` set to the install prefix produced by `zig build prefetch-recovery -p "$KOSMOS_PACKAGES"`. For each Protean checkout use its documented native setup with the matching archives and SQLite. Its package inventory includes permissions. Use a fresh package directory with the normal 022 creation mask. Keep reference builds outside the Praxis build graph.
 
 ### Capture a benchmark sample
 
-From a clean Git checkout run `node tools/measure.mjs`. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The script copies only verified tracked files to a temporary directory and builds there with a fresh Zig local cache. An ignored file cannot supply a missing import. The JSON report includes the host, build filesystem, source commit and tree, toolchain, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout.
+From a clean Git checkout run `node tools/measure.mjs`. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The script copies only verified tracked files to a temporary directory and builds there with a fresh Zig local cache. An ignored file cannot supply a missing import. The JSON report includes the host, build filesystem, source commit and tree, toolchain, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout. If the host cannot report CPU details, those fields are null and the sample cannot establish CPU comparability.
 
 After timing, the script scans the original word once per classifier. It checks the family dimensions, first answer and total accepted across the round-robin trials. Two wrong answers can cancel in that total. The independent context tests compare individual selectors.
 

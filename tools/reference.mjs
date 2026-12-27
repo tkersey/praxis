@@ -1,6 +1,7 @@
 // Verify the comparison inputs without linking or executing a reference product.
 import assert from "node:assert/strict"
 import { checkout } from "./checkout.mjs"
+import { workload } from "./workload.mjs"
 import { readFileSync, statSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
@@ -14,14 +15,13 @@ function manifest(name) {
 
 const assumptions = manifest("assumptions")
 const comparison = manifest("comparison")
-const measurement = manifest("measurement")
 assert.equal(assumptions.zig, read(".zigversion").trim())
-assert.equal(assumptions.profile, measurement.profile)
-assert(statSync(root + measurement.generator).isFile())
-const build = read("build.zig")
-for (const { fixture, suite } of assumptions.controls) {
+assert.equal(assumptions.profile, workload.profile)
+assert(Object.keys(assumptions.controls).length)
+for (const [fixture, check] of Object.entries(assumptions.controls)) {
+  assert.match(fixture, /^test\/cases\/[a-z0-9_]+\.zig$/)
   assert(statSync(root + fixture).isFile(), fixture)
-  assert(build.includes('b.step("' + suite + '"'), suite)
+  assert(typeof check === "string" && check.trim(), fixture)
 }
 
 const { horos, kosmos, protean, revisions } = comparison
@@ -30,7 +30,8 @@ const keys = Object.keys(groups)
 const rows = [...horos, ...kosmos, ...protean.shared, ...protean.original, ...protean.updated]
 assert.equal(comparison.disposition, "open")
 assert.equal(new Set(rows.map(row => row.id)).size, rows.length)
-assert.equal(new Set(Object.values(revisions)).size, keys.length)
+assert.deepEqual(Object.keys(revisions).sort(), [...keys].sort(), "revision names")
+assert.equal(new Set(keys.map(key => revisions[key])).size, keys.length, "distinct reference commits")
 for (const key of keys) {
   assert.match(revisions[key], /^[a-f0-9]{40}$/)
   assert(groups[key].length)
@@ -51,7 +52,8 @@ if (dirs.length) {
     const checks = key === "original" || key === "updated" ? protean.shared.concat(groups[key]) : groups[key]
     const source = checkout(dirs[i], checks.map(row => row.fixture))
     assert.equal(source.commit, revisions[key], key)
-    console.log(key, revisions[key], checks.length, "fixture references verified")
+    process.stdout.write([key, revisions[key], checks.length, "fixture references verified"].join(" ") + "\n")
   }
 }
-console.log(rows.length, "open comparisons.", dirs.length ? "Reference results require separate runs." : "No reference checkouts supplied.")
+const status = dirs.length ? "Reference results require separate runs." : "No reference checkouts supplied."
+process.stdout.write(`${rows.length} open comparisons. ${status}\n`)
