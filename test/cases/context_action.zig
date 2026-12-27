@@ -232,6 +232,28 @@ test "§10.3 the raw graph overlaps the online candidate before discovering a fi
     try equal(12, borrowed.frontier_bytes);
 
     const compile = p.compiler.context.compileLateJoin;
+    // The fifth online class can never merge again. A fourth pass
+    // would fail in this buffer and mask the known frontier exhaustion.
+    var buffer: [272]u8 align(16) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    for ([_]usize{ 272, 319 }) |limit| {
+        var budget = p.data.DerivationLimits{ .max_frontier_bytes = limit };
+        try reject(error.Exhausted, compile(fixed.allocator(), source, &budget));
+        try equal(0, fixed.end_index);
+    }
+    // The fourth raw tuple needs a seven-slot product and five graph rows.
+    for ([_]usize{ 266, 267 }) |limit| {
+        var budget = p.data.DerivationLimits{ .max_frontier_bytes = limit };
+        var fault = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 5 });
+        const failure = if (limit < 267) error.Exhausted else error.OutOfMemory;
+        try reject(failure, compile(fault.allocator(), source, &budget));
+        try equal(limit == 267, fault.has_induced_failure);
+    }
+    var empty = p.data.DerivationLimits{ .max_work = 1 };
+    var fault = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try reject(error.Exhausted, p.quotient.minimizeFor(fault.allocator(), raw, &empty, .intermediate));
+    try std.testing.expect(!fault.has_induced_failure);
+
     // 16 raw rows and 6 online rows, each with two letters and six selectors.
     const overlap = 22 * (@sizeOf(p.data.State) + 8 * @sizeOf(p.data.Edge));
     for ([_]usize{ 1518, overlap - 1 }) |limit| {

@@ -44,16 +44,13 @@ fn explore(product: *Product, online: d.Machine, next: []u32) !void {
 fn emit(workspace: *Workspace, online: d.Machine, limits: *d.DerivationLimits) !Result {
     const n = online.states.len - 1;
     const actions: usize = online.action_count;
-    const capacity = @min(std.math.maxInt(u32), limits.max_states, limits.max_edges / actions);
-    if (capacity == 0 or n > limits.max_frontier_bytes / @sizeOf(u32)) return error.Exhausted;
+    if (n > limits.max_frontier_bytes / @sizeOf(u32)) return error.Exhausted;
     const width = n * @sizeOf(u32);
     const available = limits.max_frontier_bytes - width;
     const stride = @sizeOf(d.State) + actions * @sizeOf(d.Edge);
-    const max_open = try Product.openCapacity(available, width, stride, capacity - 1);
     // Evaluation at the initial state covers all n online rows. Failed
     // prepend compatibility forces at least two maps over one such row.
-    if (max_open <= n) return error.Exhausted;
-    var product = try Product.init(workspace, limits, available, width, max_open);
+    var product = try Product.init(workspace, limits, available, width, actions, n + 1);
     defer product.deinit();
     try limits.charge(n);
     const next = try workspace.temporary(u32, n);

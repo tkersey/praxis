@@ -27,16 +27,9 @@ pub const Product = struct {
     blocks: [32]Block = @splat(.{}),
     len: u32 = 0,
 
-    fn bucketCount(available: usize, width: usize) !usize {
-        if (width > available / (4 * @sizeOf(u32))) return error.Exhausted;
-        return width * 4;
-    }
-
     /// Discovery keeps whole blocks (1, 2, 4, ...) while emitting the
     /// graph. Only live rows and a terminal need space in the graph.
-    pub fn openCapacity(available: usize, width: usize, output_stride: usize, ceiling: usize) !usize {
-        const buckets = try bucketCount(available, width);
-        const remaining = available - buckets * @sizeOf(u32);
+    fn openCapacity(remaining: usize, width: usize, output_stride: usize, ceiling: usize) usize {
         const stride = @sizeOf(Row) + width;
         var slots: usize = 1;
         var best: usize = 0;
@@ -51,15 +44,21 @@ pub const Product = struct {
         return @min(best, ceiling);
     }
 
-    pub fn init(scratch: *Workspace, limits: *d.DerivationLimits, available: usize, width: usize, max_open: usize) !Product {
-        const buckets = try bucketCount(available, width);
+    pub fn init(scratch: *Workspace, limits: *d.DerivationLimits, available: usize, width: usize, actions: usize, minimum_open: usize) !Product {
+        const capacity = @min(none, limits.max_states, limits.max_edges / actions);
+        if (capacity <= minimum_open or width > available / (4 * @sizeOf(u32))) return error.Exhausted;
+        const buckets = width * 4;
+        const remaining = available - buckets * @sizeOf(u32);
+        const stride = @sizeOf(d.State) + actions * @sizeOf(d.Edge);
+        const max_open = openCapacity(remaining, width, stride, capacity - 1);
+        if (max_open < minimum_open) return error.Exhausted;
         try limits.charge(buckets);
         const heads = try scratch.temporary(u32, buckets);
         @memset(heads, none);
         return .{
             .scratch = scratch,
             .limits = limits,
-            .available = available - buckets * @sizeOf(u32),
+            .available = remaining,
             .max_open = max_open,
             .width = width,
             .heads = heads,
@@ -144,11 +143,9 @@ pub const Product = struct {
 fn discover(workspace: *Workspace, source: Source, limits: *d.DerivationLimits, frontier: *usize) !d.Machine {
     const width = source.tables.len;
     const actions = width + 2;
-    const capacity = @min(none, limits.max_states, limits.max_edges / actions);
-    if (capacity < 2) return error.Exhausted;
     var scratch = Workspace{ .parent = workspace.allocator() };
     defer if (workspace.fixed) |*fixed| fixed.reset();
-    var product = try Product.init(&scratch, limits, limits.max_frontier_bytes, width, capacity - 1);
+    var product = try Product.init(&scratch, limits, limits.max_frontier_bytes, width, actions, 1);
     defer product.deinit();
     try product.explore(source);
 

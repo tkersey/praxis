@@ -111,13 +111,12 @@ const Signatures = struct {
         return true;
     }
 
-    fn intern(self: Signatures, alloc: Allocator, classes: []u32, work: *Limits) Error!u32 {
+    fn intern(self: Signatures, alloc: Allocator, classes: []u32, capacity: usize, work: *Limits) Error!u32 {
         const scratch = try alloc.alloc(u32, 2 * classes.len);
         defer alloc.free(scratch);
         const buckets = scratch[0..classes.len];
         const next = scratch[classes.len..];
         const cost: u64 = if (self.previous == null) 1 else 1 + @as(u64, self.raw.action_count);
-        try work.charge(buckets.len);
         @memset(buckets, none);
         var count: u32 = 0;
         for (classes, 0..) |*class, i| {
@@ -131,6 +130,9 @@ const Signatures = struct {
                     break;
                 }
             } else {
+                // Every later signature includes this class, so it cannot
+                // disappear in a subsequent refinement.
+                if (count == capacity) return error.Exhausted;
                 next[i] = head.*;
                 head.* = @intCast(i);
                 class.* = count;
@@ -171,7 +173,8 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Sto
     const available = work.max_frontier_bytes - held;
     const row_scratch = 3 * @sizeOf(u32);
     if (n > available / row_scratch) return error.Exhausted;
-    if (storage == .intermediate and available < stride) return error.Exhausted;
+    const capacity = if (storage == .intermediate) available / stride else n;
+    if (capacity == 0) return error.Exhausted;
     const round_bytes = @sizeOf(Round) + n * @sizeOf(u32);
     const max_rounds = @min(n, work.max_proof_bytes / round_bytes);
     if (max_rounds == 0) return error.Exhausted;
@@ -185,14 +188,15 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Sto
 
     var signatures = Signatures{ .raw = raw, .previous = null };
     while (true) {
+        try work.charge(n); // Clear the signature buckets before filling this round.
         if (len == staging.len) {
-            const capacity = @min(max_rounds, len + (n - staging[len - 1].count));
-            rounds = try alloc.alloc(Round, capacity);
+            const reserved = @min(max_rounds, len + (n - staging[len - 1].count));
+            rounds = try alloc.alloc(Round, reserved);
             @memcpy(rounds[0..len], &staging);
         }
         const classes = try alloc.alloc(u32, n);
         errdefer alloc.free(classes);
-        const count = try signatures.intern(alloc, classes, work);
+        const count = try signatures.intern(alloc, classes, capacity, work);
         if (signatures.previous) |old| {
             try work.charge(n);
             if (std.mem.eql(u32, old, classes)) {
@@ -210,13 +214,12 @@ fn refine(alloc: Allocator, raw: d.Machine, work: *Limits, comptime storage: Sto
     const edge_count = @as(usize, final.count) * raw.action_count;
     var peak = n * row_scratch;
     if (storage == .intermediate) {
-        if (final.count > available / stride) return error.Exhausted;
         // The signature scratch has already been released.
         peak = @max(peak, final.count * stride);
     }
-    if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
     try work.charge(2 * @as(u64, n) + raw.edges.len);
     try work.charge(2 * @as(u64, edge_count) + raw.edges.len);
+    if (len < staging.len) rounds = try alloc.dupe(Round, staging[0..len]);
     const states = try alloc.alloc(d.State, final.count);
     errdefer alloc.free(states);
     const edges = try alloc.alloc(d.Edge, edge_count);
