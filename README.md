@@ -122,6 +122,32 @@ Each saved state takes 126 bytes. Share the immutable program across instances. 
 
 The full family has 1,541 distinct immediate answer vectors. Allow one more input and that becomes 2,635. Two further inputs suffice to distinguish all 2,927 open classes for this family. The independent stream comparison checks every answer and both successors at all 4,375 reachable stream states. Other families can need longer distinguishing inputs.
 
+### Accept a classifier with no shared size bound
+
+Two words can agree for all 256 two-control classifiers and still differ at a position that a larger machine can observe. Use `p.run.word.Word` when the caller can supply an arbitrary finite descriptor after ingestion. The word owns the ordered input. Each nonempty append adds a chunk with one bit per letter, rounded up to a whole byte, plus a header.
+
+```zig
+const word = try p.run.word.Word.init(allocator, .{});
+defer word.deinit();
+try word.append("ab");
+try word.append("b");
+const rows = [_]p.run.word.Row{.{
+    .{ .target = 0, .match = 0 },
+    .{ .target = 0, .match = 1 },
+}};
+try word.begin(.{ .rows = &rows });
+while (true) {
+    const answer = try word.step(1) orelse continue;
+    return answer;
+}
+```
+
+`begin` checks and copies the entire descriptor. The initial control is zero. Each row gives one transition for `a` and one for `b`. The example counts matches on `b`. Each unit of fuel consumes one input from oldest to newest. A pending step returns null. After the single answer the cursor is finished. The cursor lives in memory and can pause between letters, including inside a chunk.
+
+The allocator and optional `max_labels` and `max_states` bounds limit each instance. Invalid input, a rejected descriptor or a failed allocation leaves the previous prefix available. A successful `begin` commits the choice and closes ingestion.
+
+Use one owner per word. Keep the allocator alive through disposal and borrowed inputs stable until the call returns. A synchronous allocator callback that calls `append`, `begin` or `step` during ingestion or classifier selection receives `error.Busy`. Once the answer is committed, the same calls receive `error.Finished`, even during descriptor release. Call `deinit` once, outside all operations and callbacks. All aliases expire when disposal starts.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

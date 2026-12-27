@@ -107,6 +107,7 @@ pub fn build(b: *Build) void {
         .{ context, "context_action" },
         .{ context, "context_choice" },
         .{ context, "context_coordination" },
+        .{ context, "context_word" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {

@@ -55,3 +55,4 @@ pub fn restore(plan: *const Plan, bytes: []const u8) !Cut {
 }
 
 pub const context = @import("context.zig");
+pub const word = @import("word.zig");
