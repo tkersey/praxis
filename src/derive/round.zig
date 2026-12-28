@@ -92,6 +92,19 @@ pub fn compile(source: Round, limits: *Limits) !Result {
 }
 
 pub fn project(source: Round, index: u8, limits: *Limits) !Pair {
+    return select(source, index, limits, .reachable);
+}
+
+pub fn programs(source: Round, index: u8, limits: *Limits) !Pair {
+    return select(source, index, limits, .local);
+}
+
+fn select(
+    source: Round,
+    index: u8,
+    limits: *Limits,
+    scope: enum { reachable, local },
+) !Pair {
     var scratch: Scratch = undefined;
     const game = try scratch.lower(source, limits);
     try limits.charge(2 * traversal(game));
@@ -100,8 +113,12 @@ pub fn project(source: Round, index: u8, limits: *Limits) !Pair {
         .a = .{ .disclosed = false },
         .b = .{ .disclosed = source.disclosure == .early },
     };
-    for (game.moves, scratch.bindings[0..game.moves.len]) |move, binding| {
-        if (!binding.reached) continue;
+    for (game.nodes) |point| {
+        if (point != .choose) continue;
+        const i = @backingInt(point.choose.move);
+        const binding = scratch.bindings[i];
+        if (scope == .reachable and !binding.reached) continue;
+        const move = game.moves[i];
         const actor = if (move.actor == first) &pair.a else &pair.b;
         actor.actions[@backingInt(move.history)] = @intCast(binding.action);
     }

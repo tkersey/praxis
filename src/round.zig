@@ -38,7 +38,7 @@ pub const Pair = struct { a: Image, b: Image };
 
 fn issue(
     source: Round,
-    index: u8,
+    policy: u8,
     role: Role,
     local: d.context.LocalChoice,
     limits: *Limits,
@@ -81,7 +81,7 @@ fn issue(
         source.worlds,
         source.target,
         @backingInt(source.disclosure),
-        index,
+        policy,
         @backingInt(role),
     });
     const binding = hash.finalResult();
@@ -94,10 +94,10 @@ fn issue(
 
 pub fn build(source: Round, index: u8, limits: *Limits) !Pair {
     if (@sizeOf(Program) > limits.max_frontier_bytes) return error.Exhausted;
-    const selected = try derive.round.project(source, index, limits);
+    const selected = try derive.round.programs(source, index, limits);
     const pair = Pair{
-        .a = try issue(source, index, .a, selected.a, limits),
-        .b = try issue(source, index, .b, selected.b, limits),
+        .a = try issue(source, index & 3, .a, selected.a, limits),
+        .b = try issue(source, index >> 2, .b, selected.b, limits),
     };
     try limits.charge(0);
     return pair;

@@ -174,3 +174,75 @@ test "P1.5 D the exact issue budget covers both roles together" {
     try std.testing.expectEqualSlices(u8, pair.b.bytes(), next.b.bytes());
     try reject(error.InvalidProgram, issue(.{}, 10, &limits));
 }
+
+fn sameDeployment(first: anytype, second: @TypeOf(first)) !void {
+    try std.testing.expectEqualSlices(u8, first.bytes(), second.bytes());
+    try equal(first.trusted, second.trusted);
+}
+
+test "§2.6 a fixed recipient program does not identify the sender's policy" {
+    const issue = p.compiler.context.issueRound;
+    const source = Round{ .target = 0, .disclosure = .early };
+    var limits = Limits{};
+    const inverted = try issue(source, 41, &limits);
+    const direct = try issue(source, 42, &limits);
+    try sameDeployment(inverted.b, direct.b);
+    try std.testing.expect(!inverted.a.trusted.eql(direct.a.trusted));
+}
+
+test "§2.6 the custodian alone distinguishes unreachable partner histories" {
+    const issue = p.compiler.context.issueRound;
+    const source = Round{ .worlds = 7, .target = 0, .disclosure = .early };
+    var limits = Limits{};
+    const left = try project(source, 41, &limits);
+    const right = try project(source, 42, &limits);
+    try reject(error.InvalidObservation, left.b.choose(1, 0));
+    try equal(0, try right.b.choose(1, 0));
+    try equal(1, try left.b.choose(1, 1));
+    try reject(error.InvalidObservation, right.b.choose(1, 1));
+    const inverted = try issue(source, 41, &limits);
+    const direct = try issue(source, 42, &limits);
+    try sameDeployment(inverted.b, direct.b);
+    const one = Round{ .worlds = 1, .target = 0, .disclosure = .early };
+    const first = try issue(one, 0, &limits);
+    const other = try issue(one, 8, &limits);
+    try sameDeployment(first.a, other.a);
+}
+
+fn checkPolicy(images: anytype, policy: u8, image: anytype) !void {
+    if (images[policy]) |prior| return sameDeployment(prior, image);
+    for (images) |saved| {
+        if (saved) |other| try std.testing.expect(!other.trusted.eql(image.trusted));
+    }
+    images[policy] = image;
+}
+
+fn comparePolicies(source: Round) !void {
+    const issue = p.compiler.context.issueRound;
+    var limits = Limits{};
+    var winners = (try compile(source, &limits)).winners;
+    if (winners == 0) return;
+    const first = try issue(source, @intCast(@ctz(winners)), &limits);
+    const Image = @TypeOf(first.a);
+    var a: [4]?Image = @splat(null);
+    var b: [16]?Image = @splat(null);
+    while (winners != 0) : (winners &= winners - 1) {
+        const i: u8 = @intCast(@ctz(winners));
+        const pair = try issue(source, i, &limits);
+        try std.testing.expect(!pair.a.trusted.eql(pair.b.trusted));
+        try checkPolicy(&a, i % 4, pair.a);
+        try checkPolicy(&b, i / 4, pair.b);
+    }
+}
+
+test "§2.6 deployed bytes depend only on the round, role and local policy" {
+    for (std.enums.values(@TypeOf((Round{}).disclosure))) |timing| {
+        for (1..16) |worlds| for (0..16) |target| {
+            try comparePolicies(.{
+                .worlds = @intCast(worlds),
+                .target = @intCast(target),
+                .disclosure = timing,
+            });
+        };
+    }
+}

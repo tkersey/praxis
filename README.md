@@ -231,9 +231,11 @@ const y = try pair.b.choose(1, x);
 std.debug.assert(x ^ y == 1);
 ```
 
-The default target is `a AND b`. Across all four worlds the sealed and late cases have no winner among 16 programs. Early delivery permits two of 64. A custodian selects one joint program before either input arrives. Give each actor only its own decision at the authorized view. The pair and the winning indices belong to the custodian. An unreachable observation fails, and a short search budget returns `Exhausted`.
+The default target is `a AND b`. Across all four worlds the sealed and late cases have no winner among 16 programs. Early delivery permits two of 64. A custodian selects one joint program before either input arrives. The custodian uses `projectRound` to check which observations the joint strategy can reach. An unreachable observation fails, and a short search budget returns `Exhausted`.
 
-`compiler.context.issueRound(source, index, &limits)` checks the selection and returns two finite images by value. Use each image's `bytes()` and trusted identity while the pair lives. Keep the two identities together at the custodian. They cover the declared goal, worlds, timing, selection and respective roles. The runner accepts only a local bit or a delivery from the custodian. An early recipient waits until delivery. Late delivery cannot change an existing decision. The issuer and custodian are trusted to keep private observations separate.
+`compiler.context.issueRound(source, index, &limits)` checks the selection and returns two finite images by value. Use each image's `bytes()` and trusted identity while the pair lives. Each image covers the public round, its role and that role's own policy. Holding one policy fixed while changing the other leaves the entire local image unchanged. In particular, when B can receive a disclosure for a given input, its local program handles both values of `x`. Omitting one branch could reveal A's strategy.
+
+Keep the winning index and the pair of identities with the trusted custodian. Check both identities when resuming a joint round. A local cut identifies only its local program. The custodian supplies the actual private inputs and delivers only A's committed bit at the declared time. A local program cannot decide whether a purported disclosure was possible for its partner. An early recipient waits until delivery. Late delivery cannot change an existing decision.
 
 Run `zig build test-round` to compare a literal oracle, an independent full-history dispatcher and separate processes for the two admitted programs. It tries A first, B first, both parked and restored execution. These are inert trials with a trusted coordinator. The protocol does not establish live ownership.
 
