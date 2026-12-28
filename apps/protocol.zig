@@ -24,7 +24,9 @@ fn readSource(init: std.process.Init) !Source {
 
 pub fn main(init: std.process.Init) !void {
     const source = try readSource(init);
-    var product = try p.compiler.compile(init.gpa, source.term, source.promise, .{});
+    var budget = p.data.DerivationLimits{};
+    const offer = try p.compiler.prepare(source.term, source.promise, &budget);
+    var product = try offer.compile(init.gpa, &budget);
     defer product.deinit();
     const encoder = try product.encoder();
     const bytes = try p.check.encode(init.gpa, product.quotient.machine, encoder.identity.binding);
@@ -35,6 +37,8 @@ pub fn main(init: std.process.Init) !void {
         entry.* = @intCast(start.class);
     }
     const out = std.Io.File.stdout();
+    try out.writeStreamingAll(init.io, std.mem.asBytes(&offer.port.demands));
+    try out.writeStreamingAll(init.io, std.mem.asBytes(&product.selected.demands));
     try out.writeStreamingAll(init.io, &encoder.identity.binding);
     try out.writeStreamingAll(init.io, &encoder.identity.digest);
     try out.writeStreamingAll(init.io, &entries);

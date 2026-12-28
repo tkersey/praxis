@@ -13,24 +13,42 @@ fn apply(f: usize, r: usize) usize {
     return @intFromBool(f & bit(1 - r) != 0);
 }
 
-fn answer(x: usize, y: usize, r: usize) usize {
-    return apply(x ^ y, r);
-}
+const Body = enum {
+    xor,
+    nested,
+    mixed,
 
-fn demand(x: usize, y: usize) usize {
-    return bit(answer(x, y, 0)) | bit(2 + answer(x, y, 1));
-}
-
-fn menu(entry: usize) usize {
-    var result: usize = 0;
-    for (0..4) |y| {
-        const need = demand(entry / 16, y);
-        if (entry & need == need) result |= bit(y);
+    fn code(body: Body) Text {
+        return switch (body) {
+            .xor => "14157",
+            .nested => "154",
+            .mixed => "146158342579",
+        };
     }
-    return result;
-}
 
-const Query = struct { profile: Profile, visible: usize = 3 };
+    fn answer(body: Body, x: usize, y: usize, r: usize) usize {
+        return switch (body) {
+            .xor => apply(x ^ y, r),
+            .nested => apply(x, apply(y, r)),
+            .mixed => ((1 ^ apply(x, r)) & apply(y, r)) | (apply(x, 1) ^ apply(y, 0)),
+        };
+    }
+
+    fn demand(body: Body, x: usize, y: usize) usize {
+        return bit(body.answer(x, y, 0)) | bit(2 + body.answer(x, y, 1));
+    }
+
+    fn menu(body: Body, entry: usize) usize {
+        var result: usize = 0;
+        for (0..4) |y| {
+            const need = body.demand(entry / 16, y);
+            if (entry & need == need) result |= bit(y);
+        }
+        return result;
+    }
+};
+
+const Query = struct { profile: Profile, visible: usize = 3, body: Body = .xor };
 
 const History = struct {
     entry: usize,
@@ -41,8 +59,8 @@ const History = struct {
         return if (h.y == null) 0 else if (h.r == null) 1 else 2;
     }
 
-    fn view(h: History) usize {
-        return if (h.y == null) menu(h.entry) else 15 + h.phase();
+    fn view(h: History, body: Body) usize {
+        return if (h.y == null) body.menu(h.entry) else 15 + h.phase();
     }
 
     fn key(h: History) usize {
@@ -52,7 +70,7 @@ const History = struct {
     fn step(h: *History, action: usize, q: Query) usize {
         if (action < 4) {
             if (h.y) |y| return if (action == y) 1 else 3;
-            if (menu(h.entry) & bit(action) == 0) return 2;
+            if (q.body.menu(h.entry) & bit(action) == 0) return 2;
             h.y = action;
             return 1;
         }
@@ -61,7 +79,7 @@ const History = struct {
             const r = action - 4;
             if (h.r != null and h.r != r) return 3;
             h.r = r;
-            const value = if (q.visible & bit(r) == 0) 2 else answer(h.entry / 16, y, r);
+            const value = if (q.visible & bit(r) == 0) 2 else q.body.answer(h.entry / 16, y, r);
             return 6 + 3 * r + value;
         }
         if (action < 10 or h.y != null) return 4;
@@ -109,14 +127,15 @@ const Simulation = struct {
             const row = table.rows[state.id];
             try equal(state.id, row.class);
             try equal(state.h.phase(), row.sort);
-            try equal(state.h.view(), row.view);
+            try equal(state.h.view(q.body), row.view);
             try equal(table.actions, row.edges.len);
             for (row.edges, 0..) |edge, a| {
                 var next = state.h;
                 const output = next.step(a, q);
                 if (fixed) {
                     var prior = state.h;
-                    try equal(prior.step(a, .{ .profile = q.profile }), edge.output);
+                    const original = prior.step(a, .{ .profile = q.profile, .body = q.body });
+                    try equal(original, edge.output);
                     if (output != edge.output) s.changed += 1;
                 } else try equal(output, edge.output);
                 state.edges[a] = .{ .output = output, .target = try s.enter(next, edge.target) };
@@ -126,7 +145,7 @@ const Simulation = struct {
         try expect(std.mem.allEqual(bool, seen[0..table.states], true));
     }
 
-    fn minimum(s: *const Simulation, table: Table) !usize {
+    fn minimum(s: *const Simulation, table: Table, body: Body) !usize {
         const states = s.states[0..s.count];
         var mark: [256][256]?u8 = @splat(@splat(null));
         var changed = true;
@@ -134,7 +153,7 @@ const Simulation = struct {
             changed = false;
             for (states, 0..) |*x, i| for (states[0..i], 0..) |*y, j| {
                 if (mark[i][j] != null) continue;
-                const immediate = x.h.phase() != y.h.phase() or x.h.view() != y.h.view();
+                const immediate = x.h.phase() != y.h.phase() or x.h.view(body) != y.h.view(body);
                 const action: u8 = if (immediate) 18 else for (0..table.actions) |a| {
                     const l = x.edges[a];
                     const r = y.edges[a];
@@ -185,20 +204,25 @@ const Race = struct {
 
 const Migration = struct { constants: usize, menu: usize };
 
-fn checkMigrations(records: []const Migration) !void {
+fn checkMigrations(records: []const Migration, body: Body) !void {
     try equal(16, records.len);
     var conflicts: usize = 0;
     for (records, 0..) |record, mask| {
-        const choices = menu(mask);
+        const choices = body.menu(mask);
         try equal(Migration{ .constants = choices & 9, .menu = choices }, record);
-        const zeros: usize = @intFromBool(mask & 5 == 5);
-        try equal(zeros + 8 * @as(usize, @intFromBool(mask & 10 == 10)), record.constants);
-        for (records[0..mask]) |prior| {
-            if (prior.constants == record.constants and prior.menu != record.menu) conflicts += 1;
+        if (body == .xor) {
+            const zeros: usize = @intFromBool(mask & 5 == 5);
+            try equal(zeros + 8 * @as(usize, @intFromBool(mask & 10 == 10)), record.constants);
+            for (records[0..mask]) |prior| {
+                if (prior.constants == record.constants and prior.menu != record.menu)
+                    conflicts += 1;
+            }
         }
     }
-    try equal(21, conflicts);
-    try equal([_]usize{ 1, 5, 3 }, .{ records[5].menu, records[7].menu, records[13].menu });
+    if (body == .xor) {
+        try equal(21, conflicts);
+        try equal([_]usize{ 1, 5, 3 }, .{ records[5].menu, records[7].menu, records[13].menu });
+    }
 }
 
 fn races(trials: []const Race, q: Query) !void {
@@ -206,7 +230,7 @@ fn races(trials: []const Race, q: Query) !void {
     var counts: [3]usize = @splat(0);
     var i: usize = 0;
     for (0..64) |entry| for (0..4) |y| {
-        if (menu(entry) & bit(y) == 0) continue;
+        if (q.body.menu(entry) & bit(y) == 0) continue;
         for (0..8) |edit| {
             var h = History{ .entry = entry };
             _ = h.step(10 + edit, q);
@@ -230,7 +254,108 @@ fn races(trials: []const Race, q: Query) !void {
     try equal([_]usize{ 128, 128, 256 }, counts);
 }
 
-const Report = struct { trials: []const Race, migrations: []const Migration };
+const Status = enum { committed, replayed, rejected };
+const Observation = struct {
+    start: usize,
+    result: struct { status: Status, output: usize },
+    revision: usize,
+    target: usize,
+};
+const Owner = struct { entry: u6, y: ?u2, r: ?u1, edges: []const Observation };
+const Report = struct { trials: []const Race, migrations: []const Migration, rows: []const Owner };
+const Counts = struct {
+    committed: usize = 0,
+    replayed: usize = 0,
+    rejected: usize = 0,
+    idempotent: usize = 0,
+};
+
+fn owners(s: *const Simulation, table: Table, rows: []const Owner) !void {
+    var counts: Counts = .{};
+    try equal(s.count, rows.len);
+    var seen: [256]bool = @splat(false);
+    for (rows) |row| {
+        const h = History{
+            .entry = row.entry,
+            .y = if (row.y) |y| y else null,
+            .r = if (row.r) |v| v else null,
+        };
+        const index = s.indices[h.key()] orelse return error.UnknownHistory;
+        const state = &s.states[index];
+        try expect(!seen[index]);
+        seen[index] = true;
+        try equal(state.h, h);
+        try equal(table.actions, row.edges.len);
+        for (row.edges, 0..) |edge, a| {
+            const transition = state.edges[a];
+            const next = &s.states[transition.target];
+            const edit = a >= 10 and h.y == null;
+            const retry = h.y == a or (h.r != null and a == 4 + h.r.?);
+            const commit = edit or next.h.phase() > h.phase();
+            const status: Status = if (commit) .committed else if (retry) .replayed else .rejected;
+            try equal(Observation{
+                .start = state.id,
+                .result = .{ .status = status, .output = transition.output },
+                .revision = h.phase() + @intFromBool(commit),
+                .target = next.id,
+            }, edge);
+            switch (status) {
+                .committed => counts.committed += 1,
+                .replayed => counts.replayed += 1,
+                .rejected => counts.rejected += 1,
+            }
+            if (edit and next.h.entry == h.entry) counts.idempotent += 1;
+        }
+    }
+    const edits = 64 * (table.actions - 10);
+    try equal(Counts{
+        .committed = 192 + edits,
+        .replayed = 320,
+        .rejected = 2048 + 3 * edits,
+        .idempotent = edits / 2,
+    }, counts);
+}
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+fn source(alloc: std.mem.Allocator, q: Query) !Text {
+    const code = q.body.code();
+    const bytes = try alloc.alloc(u8, 63 + 2 * code.len);
+    @memcpy(bytes[0..8], "PRAX\x01\x00\x01\x00");
+    std.mem.writeInt(u64, bytes[8..16], bytes.len - 48, .little);
+    @memcpy(bytes[48..54], "\x01\x00\x01\x00\x04\x00");
+    bytes[54] = @intCast(q.visible);
+    std.mem.writeInt(u64, bytes[55..63], code.len, .little);
+    for (code, 0..) |op, i| std.mem.writeInt(u16, bytes[63 + 2 * i ..][0..2], op - '0', .little);
+    var hash = Sha256.init(.{});
+    hash.update(bytes[0..16]);
+    hash.update(bytes[48..]);
+    hash.final(bytes[16..48]);
+    return bytes;
+}
+
+fn checkOffer(issued: Text, q: Query) !Text {
+    if (issued.len <= 32 + 128) return error.ShortOffer;
+    const bytes = issued[32..];
+    const tag: u8 = switch (q.profile) {
+        .inspect => 1,
+        .activate => 2,
+        .remove => 3,
+        .amend => 4,
+    };
+    const code = q.body.code();
+    var hash = Sha256.init(.{});
+    hash.update("Praxis/Boolean/1");
+    hash.update(&.{ tag, @intCast(q.visible), @intCast(code.len) });
+    for (code) |op| hash.update(&.{op - '0'});
+    if (!std.mem.eql(u8, &hash.finalResult(), bytes[0..32])) return error.WrongBinding;
+    for (0..16) |i| {
+        const need = q.body.demand(i / 4, i % 4);
+        if (issued[i] != need) return error.WrongDemand;
+        if (issued[16 + i] != need) return error.WrongCover;
+    }
+    return bytes;
+}
 
 fn fixture(r: *const Run) !void {
     const Record = struct { profile: Text, visible: usize, source: Text };
@@ -241,6 +366,7 @@ fn fixture(r: *const Run) !void {
     const buffer = try r.arena.alloc(u8, record.source.len / 2);
     const input = try std.fmt.hexToBytes(buffer, record.source);
     try expect(input.len != 0);
+    try equal(try source(r.arena, .{ .profile = .amend }), input);
     const argv = [_]Text{ r.args[0], "--source" };
     const imported = try r.run(&argv, input);
     const visible = try std.fmt.allocPrint(r.arena, "{d}", .{record.visible});
@@ -249,23 +375,38 @@ fn fixture(r: *const Run) !void {
     try r.reject(&argv, input[0 .. input.len - 1], "Malformed");
 }
 
-const Trial = struct { trusted: Text, input: Text, table: Table, pairs: usize };
+const Trial = struct { trusted: Text, input: Text, table: Table, issued: Text, pairs: usize };
 
 fn derive(r: *const Run, q: Query) !Trial {
-    const visible = try std.fmt.allocPrint(r.arena, "{d}", .{q.visible});
-    const bytes = try r.run(&.{ r.args[0], @tagName(q.profile), visible }, "");
-    if (bytes.len <= 128) return error.ShortOffer;
+    const issued = if (q.body == .xor)
+        try r.run(&.{
+            r.args[0],
+            @tagName(q.profile),
+            try std.fmt.allocPrint(r.arena, "{d}", .{q.visible}),
+        }, "")
+    else
+        try r.run(&.{ r.args[0], "--source" }, try source(r.arena, q));
+    const bytes = try checkOffer(issued, q);
     const trusted = try r.hex(bytes[0..128]);
     const input = bytes[128..];
     const table = try r.parse(Table, try r.run(&.{ r.args[2], trusted }, input));
     var sim: Simulation = .{};
     try sim.check(table, q, false);
-    if (q.profile == .amend) {
+    if (q.profile != .inspect) {
         const report = try r.parse(Report, try r.run(&.{ r.args[3], trusted }, input));
-        try checkMigrations(report.migrations);
-        try races(report.trials, q);
+        try owners(&sim, table, report.rows);
+        if (q.profile == .amend) {
+            try checkMigrations(report.migrations, q.body);
+            try races(report.trials, q);
+        }
     }
-    return .{ .trusted = trusted, .input = input, .table = table, .pairs = try sim.minimum(table) };
+    return .{
+        .trusted = trusted,
+        .input = input,
+        .table = table,
+        .issued = issued,
+        .pairs = try sim.minimum(table, q.body),
+    };
 }
 
 fn crossed(r: *const Run, left: Trial, right: Trial) !void {
@@ -274,7 +415,9 @@ fn crossed(r: *const Run, left: Trial, right: Trial) !void {
 }
 
 fn conventional(r: *const Run, q: Query) !Table {
-    const full = try r.parse(Table, try r.run(&.{ r.args[1], @tagName(q.profile) }, ""));
+    const args = [_]Text{ r.args[1], @tagName(q.profile), q.body.code() };
+    const argc = if (q.body == .xor) @as(usize, 2) else 3;
+    const full = try r.parse(Table, try r.run(args[0..argc], ""));
     try equal(@as(usize, if (q.profile == .inspect) 64 else 256), full.states);
     var sim: Simulation = .{};
     try sim.check(full, q, false);
@@ -285,6 +428,23 @@ fn changedPromise(fixed: Table, q: Query) !void {
     var sim: Simulation = .{};
     try sim.check(fixed, q, true);
     try equal(128, sim.changed);
+}
+
+fn authoredBodies(r: *const Run) !void {
+    try equal(5, Body.nested.menu(16 + 7));
+    try equal(1, Body.nested.menu(16 + 5));
+    try equal(10, Body.xor.menu(16 + 7));
+    try equal(2, Body.xor.menu(16 + 5));
+    var previous: [2]Trial = undefined;
+    for ([_]Body{ .nested, .mixed }) |body| {
+        const full = try conventional(r, .{ .profile = .amend, .body = body });
+        try changedPromise(full, .{ .profile = .amend, .body = body, .visible = 1 });
+        for ([_]usize{ 3, 1 }, 0..) |visible, i| {
+            const trial = try derive(r, .{ .profile = .amend, .body = body, .visible = visible });
+            if (body == .mixed) try crossed(r, previous[i], trial);
+            previous[i] = trial;
+        }
+    }
 }
 
 pub fn compare(r: *Run) ![]const u8 {
@@ -300,6 +460,10 @@ pub fn compare(r: *Run) ![]const u8 {
         try equal(states, trial.table.states);
         pairs += trial.pairs;
         if (profile == .activate) {
+            const missing = try r.arena.dupe(u8, trial.issued);
+            missing[16] &= ~@as(u8, 1);
+            try std.testing.expectError(error.WrongCover, checkOffer(missing, q));
+            _ = try checkOffer(trial.issued, q);
             const left = try derive(r, .{ .profile = profile, .visible = 1 });
             const right = try derive(r, .{ .profile = profile, .visible = 2 });
             for ([_]Trial{ left, right }, 1..) |other, visible| {
@@ -310,6 +474,14 @@ pub fn compare(r: *Run) ![]const u8 {
             try crossed(r, left, right);
         }
         if (profile == .inspect) {
+            const muted = Query{ .profile = .inspect, .visible = 1 };
+            const hidden = try derive(r, muted);
+            try equal(trial.table, hidden.table);
+            try std.testing.expectError(error.WrongBinding, checkOffer(hidden.issued, q));
+            const changed = try r.arena.dupe(u8, hidden.issued);
+            changed[7] ^= 3;
+            try std.testing.expectError(error.WrongDemand, checkOffer(changed, muted));
+            _ = try checkOffer(hidden.issued, muted);
             var duplicate = trial.table;
             try equal(duplicate.entries[0], duplicate.entries[1]);
             const rows = try r.arena.alloc(Row, states + 1);
@@ -321,12 +493,14 @@ pub fn compare(r: *Run) ![]const u8 {
             duplicate.entries[1] = states;
             var sim: Simulation = .{};
             try sim.check(duplicate, q, false);
-            try std.testing.expectError(error.RedundantRows, sim.minimum(duplicate));
+            try std.testing.expectError(error.RedundantRows, sim.minimum(duplicate, .xor));
         }
     }
     try equal(10779, pairs);
-    return "Checked 512 owner races under each of three receipt promises.\n" ++
+    try authoredBodies(r);
+    return "Checked 10,752 baseline owner decisions and 512 races per receipt promise.\n" ++
         "Replayed witnesses for 10,779 pairs of reachable rows across six profiles.\n" ++
         "Checked 10,752 protocol edges per arm and " ++
-        "128 fixed-dispatch disagreements per changed promise.\n";
+        "128 fixed-dispatch disagreements per changed promise.\n" ++
+        "Checked two more Boolean bodies under both receipt promises.\n";
 }

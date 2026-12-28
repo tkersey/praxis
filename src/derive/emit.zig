@@ -7,21 +7,23 @@ const factor = @import("factor.zig");
 
 const Rows = struct {
     menus: [64]u8,
-    outputs: [4][4][2]u1,
-    fn lower(term: law.Term, budget: *q.Limits) !Rows {
-        try budget.charge(2 * @as(u64, term.len) + 32 + 16);
-        const port = try law.derive(term);
+    selected: law.Port,
+    fn lower(port: law.Port, budget: *q.Limits) !Rows {
         var rows: Rows = undefined;
         for (port.demands, 0..) |demands, x| {
-            try budget.charge(4 * 4 + 16 * 4);
+            try budget.charge(4 * 4 + 16 * 4 + 4);
             var target: [4]u64 = undefined;
             for (demands, 0..) |demand, y| target[y] = demand;
-            const cover = (try factor.lift(&.{ 1, 2, 4, 8 }, &target)).exact;
+            const cover = switch (try factor.lift(&.{ 1, 2, 4, 8 }, &target)) {
+                .exact => |value| value,
+                .impossible => return error.InvalidCertificate,
+            };
             for (0..16) |s| {
                 rows.menus[x * 16 + s] = @intCast(try factor.answers(s, cover.groups()));
             }
             for (cover.groups(), 0..) |group, y| {
-                rows.outputs[x][y] = .{ @truncate(group >> 1), @truncate(group >> 3) };
+                if (group != demands[y]) return error.InvalidCertificate;
+                rows.selected.demands[x][y] = @intCast(group);
             }
         }
         return rows;
@@ -30,83 +32,46 @@ const Rows = struct {
 
 fn active(
     row: []d.Edge,
+    tests: []const d.catalog.Action,
     here: u32,
-    choice: u16,
+    choice: u2,
     receipts: [2]u32,
     terminals: u32,
     consumed: ?u1,
 ) void {
-    for (row, 0..) |*edge, a| {
-        if (a < 4) {
-            edge.* = .{ .target = here, .output = if (a == choice) 1 else 3 };
-        } else if (a < 6) {
-            const reply: u1 = @intCast(a - 4);
-            edge.* = if (consumed != null and consumed.? != reply)
-                .{ .target = here, .output = 3 }
-            else
-                .{ .target = terminals + reply, .output = receipts[reply] };
-        } else edge.* = .{ .target = here, .output = 4 };
+    for (row, tests) |*edge, event| {
+        edge.* = switch (law.protocol.bound(choice, consumed, event)) {
+            .ack => .{ .target = here, .output = 1 },
+            .conflict => .{ .target = here, .output = 3 },
+            .refused => .{ .target = here, .output = 4 },
+            .consume => |r| .{ .target = terminals + r, .output = receipts[r] },
+            .replay => |r| .{ .target = here, .output = receipts[r] },
+        };
     }
 }
 
 pub fn lower(
     alloc: std.mem.Allocator,
-    term: law.Term,
+    port: law.Port,
     promise: law.Promise,
     budget: *q.Limits,
-) !q.Result {
+) !struct { selected: law.Port, quotient: q.Result } {
+    const rows = try Rows.lower(port, budget);
     var workspace = Workspace.init(alloc);
     defer workspace.deinit();
-    var result = try emitMachine(&workspace, term, promise, budget);
+    var result = try emitMachine(&workspace, &rows, promise, budget);
     workspace.finish(&result);
-    return result;
-}
-
-fn populateArmed(
-    states: []d.State,
-    edges: []d.Edge,
-    actions: usize,
-    armed: u32,
-    terminal: u32,
-    choice: u16,
-    outputs: [2]u1,
-    promise: law.Promise,
-) void {
-    const receipts = [2]u32{
-        promise.receipt(0, outputs[0]),
-        promise.receipt(1, outputs[1]),
-    };
-    states[armed] = .{ .sort = 1, .view = 16 };
-    active(
-        edges[@as(usize, armed) * actions ..][0..actions],
-        armed,
-        choice,
-        receipts,
-        terminal,
-        null,
-    );
-    for (0..2) |r| {
-        const done = terminal + @as(u32, @intCast(r));
-        states[done] = .{ .sort = 2, .view = 17 };
-        active(
-            edges[@as(usize, done) * actions ..][0..actions],
-            done,
-            choice,
-            receipts,
-            terminal,
-            @intCast(r),
-        );
-    }
+    return .{ .selected = rows.selected, .quotient = result };
 }
 
 fn emitMachine(
     workspace: *Workspace,
-    term: law.Term,
+    rows: *const Rows,
     promise: law.Promise,
     budget: *q.Limits,
 ) !q.Result {
-    const rows = try Rows.lower(term, budget);
-    const actions = promise.profile.actionCount();
+    const tests = promise.profile.tests();
+    const actions: u16 = @intCast(tests.len);
     var armed_count: u32 = 0;
     if (actions > 0) {
         try budget.charge(rows.menus.len);
@@ -129,30 +94,31 @@ fn emitMachine(
         try budget.charge(0);
         states[i] = .{ .sort = 0, .view = menu };
         const here: u32 = @intCast(i);
-        for (edges[i * actions ..][0..actions], 0..) |*edge, a| {
-            if (a < 4) {
-                if (menu & (@as(u8, 1) << @intCast(a)) == 0) {
-                    edge.* = .{ .target = here, .output = 2 };
-                    continue;
-                }
-                edge.* = .{ .target = armed, .output = 1 };
-                populateArmed(
-                    states,
-                    edges,
-                    actions,
-                    armed,
-                    terminal,
-                    @intCast(a),
-                    rows.outputs[i / 16][a],
-                    promise,
-                );
-                armed += 1;
-                terminal += 2;
-            } else if (a < 10) {
-                edge.* = .{ .target = here, .output = 4 };
-            } else {
-                const atom = @as(u32, 1) << @intCast((a - 10) % 4);
-                edge.* = .{ .target = if (a < 14) here & ~atom else here | atom, .output = 5 };
+        for (edges[i * actions ..][0..actions], tests) |*edge, event| {
+            const transition = law.protocol.open(@truncate(here), @intCast(menu), event);
+            switch (transition) {
+                .arm => |y| {
+                    edge.* = .{ .target = armed, .output = 1 };
+                    const group = rows.selected.demands[i / 16][y];
+                    const receipts = [2]u32{
+                        promise.receipt(0, @truncate(group >> 1)),
+                        promise.receipt(1, @truncate(group >> 3)),
+                    };
+                    for ([_]?u1{ null, 0, 1 }) |consumed| {
+                        const id = if (consumed) |r| terminal + r else armed;
+                        states[id] = if (consumed == null)
+                            .{ .sort = 1, .view = 16 }
+                        else
+                            .{ .sort = 2, .view = 17 };
+                        const row = edges[id * actions ..][0..actions];
+                        active(row, tests, id, y, receipts, terminal, consumed);
+                    }
+                    armed += 1;
+                    terminal += 2;
+                },
+                .blocked => edge.* = .{ .target = here, .output = 2 },
+                .refused => edge.* = .{ .target = here, .output = 4 },
+                .update => |allowed| edge.* = .{ .target = here / 16 * 16 + allowed, .output = 5 },
             }
         }
     }

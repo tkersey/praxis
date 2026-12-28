@@ -589,3 +589,33 @@ test "retained entry works with another admission of identical content after pro
     try equal(1, (try live.session.submit(live.handle, .{ .action = .{ .activate = 0 } })).output);
     try equal(7, (try live.session.submit(live.handle, .{ .action = .{ .reply = 0 } })).output);
 }
+
+test "only fresh activations and replies consume their keys across the four protocol graphs" {
+    const rules = praxis.law.protocol;
+    const raw = try histories();
+    var edges: usize = 0;
+    var consumed = [_]usize{ 0, 0 };
+    for ([_]Trial{ inspect, activate, remove, amend }) |trial| {
+        for (raw) |state| for (trial.promise.profile.tests(), 0..) |event, i| {
+            const expected = oracle.step(state, oracle.action(@intCast(i)));
+            const fresh = switch (state.phase) {
+                .open => rules.open(@intCast(state.allowed), @intCast(state.view()), event) == .arm,
+                .armed, .terminal => rules.bound(
+                    @intCast(state.y),
+                    if (state.phase == .armed) null else @intCast(state.r),
+                    event,
+                ) == .consume,
+            };
+            try equal(state.phase != expected.state.phase, fresh);
+            if (fresh) {
+                try expect(event.role() == .caller);
+                const key = event.key() orelse return error.MissingKey;
+                try equal(@backingInt(state.phase), key);
+                consumed[key] += 1;
+            }
+            edges += 1;
+        };
+    }
+    try equal(10752, edges);
+    try equal([_]usize{ 192, 384 }, consumed);
+}

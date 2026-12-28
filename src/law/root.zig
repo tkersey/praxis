@@ -1,16 +1,40 @@
 const std = @import("std");
+const BooleanAction = @import("praxis_data").catalog.Action;
+
 pub const Profile = enum(u8) {
     inspect = 1,
     activate = 2,
     remove = 3,
     amend = 4,
-    pub fn actionCount(self: Profile) u16 {
+
+    const calls = [_]BooleanAction{
+        .{ .activate = 0 }, .{ .activate = 1 }, .{ .activate = 2 }, .{ .activate = 3 },
+        .{ .reply = 0 },    .{ .reply = 1 },    .{ .stale = 0 },    .{ .stale = 1 },
+        .{ .stale = 2 },    .{ .stale = 3 },
+    };
+    const restrictions = calls ++ [_]BooleanAction{
+        .{ .remove = 0 }, .{ .remove = 1 }, .{ .remove = 2 }, .{ .remove = 3 },
+    };
+    const amendments = restrictions ++ [_]BooleanAction{
+        .{ .add = 0 }, .{ .add = 1 }, .{ .add = 2 }, .{ .add = 3 },
+    };
+    comptime {
+        for (amendments, 0..) |event, column| {
+            if (event.code() != column) @compileError("Boolean action column changed");
+        }
+    }
+
+    pub fn tests(self: Profile) []const BooleanAction {
         return switch (self) {
-            .inspect => 0,
-            .activate => 10,
-            .remove => 14,
-            .amend => 18,
+            .inspect => &.{},
+            .activate => &calls,
+            .remove => &restrictions,
+            .amend => &amendments,
         };
+    }
+
+    pub fn actionCount(self: Profile) u16 {
+        return @intCast(self.tests().len);
     }
 };
 pub const Promise = struct {
@@ -253,3 +277,4 @@ pub const Scope = struct {
 };
 
 pub const context = @import("context.zig");
+pub const protocol = @import("protocol.zig");
