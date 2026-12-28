@@ -287,7 +287,7 @@ fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, kind: Checkout) !Blobs 
         }
         if (copy) |dir| {
             if (stat.size > file_size_max) return error.FileTooBig;
-            try root.copyFile(path, dir, path, io, .{ .replace = false });
+            try tools.copyPrivate(io, root, path, dir, path, stat.permissions);
         }
         try blobs.put(arena, path, oid);
     }

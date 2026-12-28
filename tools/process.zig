@@ -5,11 +5,8 @@ const posix = std.posix;
 const SIG = posix.SIG;
 const Child = std.process.Child;
 
-const Signal = std.atomic.Value(u32);
-var local_signal = Signal.init(0);
-var signal = &local_signal;
+var signal = std.atomic.Value(u32).init(0);
 var parent: ?posix.pid_t = null;
-var job_interrupt: ?SIG = null;
 var audit: ?*Io.Writer = null;
 var notice_buffer: [448]u8 = undefined;
 var notice = Io.Writer.fixed(&notice_buffer);
@@ -51,17 +48,27 @@ pub fn finish() !void {
             const log = writer.buffered();
             const detail = if (notice.end != 0) notice.buffered() else log[log.len -| 448..];
             _ = stopped(sig, detail);
-            if (job_interrupt == sig) {
-                setHandler(sig, SIG.DFL);
-                try send(0, sig);
-                var mask = posix.sigemptyset();
-                posix.sigaddset(&mask, sig);
-                posix.sigprocmask(SIG.UNBLOCK, &mask, null);
-            }
+            try finishInterrupt(sig);
         }
         return error.Interrupted;
     }
     if (cleanup_failure) |problem| return problem.err;
+}
+
+fn finishInterrupt(sig: SIG) !void {
+    if (sig != .INT and sig != .QUIT) return;
+    if (!inForeground()) return;
+    setHandler(sig, SIG.DFL);
+    try send(posix.system.getpid(), sig);
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, sig);
+    posix.sigprocmask(SIG.UNBLOCK, &mask, null);
+}
+
+fn launcherStopped(sig: SIG, detail: Text) !u8 {
+    const code = stopped(sig, detail);
+    try finishInterrupt(sig);
+    return code;
 }
 
 var failure: ?struct { git: ?Text, status: Child.Term, log: Text, truncated: bool } = null;
@@ -239,10 +246,6 @@ pub fn beginAudit(stderr: *Io.Writer) !void {
     try reserveStreams();
     try beginWorker(null);
     setHandler(.TTIN, SIG.IGN);
-    setHandler(.CONT, Terminal.onContinue);
-    var mask = posix.sigemptyset();
-    for ([_]SIG{ .CONT, .TTIN, .TTOU }) |sig| posix.sigaddset(&mask, sig);
-    posix.sigprocmask(SIG.UNBLOCK, &mask, null);
     audit = stderr;
 }
 
@@ -296,18 +299,21 @@ pub fn begin(init: std.process.Init) !?u8 {
         try report.drain(20);
     }
     const status = try worker.wait(io);
-    if (status == .exited and status.exited == cancelled) return 1;
+    if (status == .exited and status.exited == cancelled) {
+        if (endDeferral()) |sig| try finishInterrupt(sig);
+        return 1;
+    }
     if (report.overflow) return error.StreamTooLong;
     const bytes = report.out.items;
     if (status == .exited and status.exited == diagnostic) {
         if (bytes.len < 2) return error.MeasurementFailed;
         const size = std.mem.readInt(u16, bytes[0..2], .little);
         if (size > notice_buffer.len or size > bytes.len - 2) return error.MeasurementFailed;
-        if (endDeferral()) |sig| return stopped(sig, bytes[2..][0..size]);
+        if (endDeferral()) |sig| return try launcherStopped(sig, bytes[2..][0..size]);
         try Io.File.stderr().writeStreamingAll(io, bytes[2..][size..]);
         return 1;
     }
-    if (endDeferral()) |sig| return stopped(sig, "");
+    if (endDeferral()) |sig| return try launcherStopped(sig, "");
     if (!status.success()) return error.MeasurementFailed;
     try Io.File.stdout().writeStreamingAll(io, bytes);
     return 0;
@@ -350,6 +356,7 @@ const Capture = struct {
     overflow: bool = false,
     stopping: bool = false,
     incomplete: bool = false,
+    problem: ?anyerror = null,
 
     fn takeStreams(self: *Capture, child: *Child) void {
         self.fds = .{ take(&child.stdout), take(&child.stderr) };
@@ -371,6 +378,20 @@ const Capture = struct {
         return self.fds[0].fd >= 0 or self.fds[1].fd >= 0;
     }
 
+    fn finishClosed(self: *Capture) !void {
+        if (!self.pending()) return;
+        while (try self.poll(0) == null) {
+            if (reason() != null) return error.Interrupted;
+        }
+        for (self.fds) |fd| {
+            if (fd.fd >= 0 and fd.revents & posix.POLL.HUP == 0) {
+                self.incomplete = true;
+                return;
+            }
+        }
+        while (self.pending()) try self.drain(0);
+    }
+
     // Shutdown consumes only the last part of Git's diagnostic. Keep
     // draining both pipes without allocating or retaining new stdout.
     fn appendTail(self: *Capture, bytes: Text) void {
@@ -382,19 +403,23 @@ const Capture = struct {
         self.log.appendSliceAssumeCapacity(suffix);
     }
 
-    // Give each channel one read, even on hangup. A flood on either
-    // channel must leave time for cancellation and waitid.
-    fn drain(self: *Capture, timeout: i32) !void {
+    fn poll(self: *Capture, timeout: i32) !?bool {
         // A retry inside posix.poll restarts the full timeout on every
         // signal, starving both cancellation and the shutdown deadline.
         const ready = posix.system.poll(&self.fds, self.fds.len, timeout);
         switch (posix.errno(ready)) {
             .SUCCESS => {},
-            .INTR => return,
+            .INTR => return null,
             .NOMEM => return error.SystemResources,
             else => |err| return posix.unexpectedErrno(err),
         }
-        if (ready == 0) {
+        return ready != 0;
+    }
+
+    // Give each channel one read, even on hangup. A flood on either
+    // channel must leave time for cancellation and waitid.
+    fn drain(self: *Capture, timeout: i32) !void {
+        if (!(try self.poll(timeout) orelse return)) {
             if (timeout == 0) return error.IncompleteCommandOutput;
             return;
         }
@@ -437,77 +462,56 @@ const Capture = struct {
     }
 };
 
-const State = enum { running, suspended, needs_terminal, exited };
-
-fn state(pid: posix.pid_t, comptime job_control: bool) !State {
+fn exited(pid: posix.pid_t) !bool {
     const linux = std.os.linux;
-    const on_linux = @import("builtin").os.tag == .linux;
-    const stop_flag = if (on_linux) posix.W.STOPPED else 8;
-    const flags = if (job_control) wait_flags | stop_flag else wait_flags;
+    const on_linux = builtin.os.tag == .linux;
     var info: if (on_linux) linux.siginfo_t else posix.siginfo_t = undefined;
     info.signo = @fromBackingInt(0);
     const result = if (on_linux)
-        linux.errno(linux.waitid(.PID, pid, &info, flags, null))
+        linux.errno(linux.waitid(.PID, pid, &info, wait_flags, null))
     else
-        posix.errno(waitid(1, pid, &info, flags));
+        posix.errno(waitid(1, pid, &info, wait_flags));
     switch (result) {
         .SUCCESS => {},
-        .INTR => return .running,
+        .INTR => return false,
         else => |err| return posix.unexpectedErrno(err),
     }
-    if (info.signo != .CHLD) return .running;
-    if (info.code >= 1 and info.code <= 3) return .exited;
-    if (job_control and info.code == 5) {
-        const sig = if (on_linux) info.fields.common.second.sigchld.status else info.status;
-        if (sig == @backingInt(SIG.TSTP)) return .suspended;
-        if (sig == @backingInt(SIG.TTIN) or sig == @backingInt(SIG.TTOU)) return .needs_terminal;
-    }
-    return .running;
+    return info.signo == .CHLD and info.code >= 1 and info.code <= 3;
 }
 
-fn observe(
-    io: Io,
-    pid: posix.pid_t,
-    capture: *Capture,
-    group: ?posix.pid_t,
-    terminal: ?Terminal,
-) !void {
-    var background = if (terminal) |tty| tty.background else false;
+fn observe(io: Io, pid: posix.pid_t, capture: *Capture, supervised: bool) !void {
     var ending: ?Io.Timestamp = null;
     var delay_ms: i32 = 1;
     while (true) { // tiger: event-loop -- drain through driver exit and EOF or grace expiry.
-        if (terminal) |tty| tty.forward();
         const exceeded = capture.stderr_limit != null and (capture.overflow or capture.truncated);
         if (exceeded and ending == null) ending = .now(io, .awake);
         // With no cancellation duty and both EOFs, a blocking wait is exact.
-        if (group == null and !exceeded and !capture.pending()) return;
-        if (group != null and !capture.stopping and reason() != null) {
+        if (!supervised and !exceeded and !capture.pending()) return;
+        if (supervised and !capture.stopping and reason() != null) {
             // No more commands will be launched. Protect the first reason
             // and its acknowledgment from subsequent foreground signals.
             var mask = posix.sigemptyset();
             for (managed_signals) |sig| posix.sigaddset(&mask, sig);
             posix.sigprocmask(SIG.BLOCK, &mask, null);
             capture.stopping = true;
-            try send(-group.?, .TERM);
+            try send(-pid, .TERM);
+            try send(-pid, .CONT);
             ending = .now(io, .awake);
         }
         // The leader can exit while a helper is forwarding a warning.
         // EOF caused by killing that helper cannot establish a clean scan.
-        const child = if (terminal != null) try state(pid, true) else try state(pid, false);
-        const done = child == .exited;
+        const done = try exited(pid);
         if (done) {
             if (!capture.pending()) return;
             if (ending == null) ending = .now(io, .awake);
         }
         if (ending) |started| {
             if (started.durationTo(.now(io, .awake)).toMilliseconds() >= grace_ms) {
-                if (group == null and !done) try send(pid, .KILL);
+                if (done) return capture.finishClosed();
+                if (!supervised) try send(pid, .KILL);
                 capture.incomplete = capture.pending();
                 return;
             }
-        }
-        if (ending == null) {
-            if (terminal) |tty| background = try tty.resumeJob(background, child);
         }
         try capture.drain(delay_ms);
         delay_ms = @min(20, delay_ms * 2);
@@ -516,179 +520,29 @@ fn observe(
 
 extern "c" fn getpgrp() posix.pid_t;
 extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
-extern "c" fn tcsetpgrp(fd: posix.fd_t, group: posix.pid_t) c_int;
 extern "c" fn proc_listpgrppids(group: posix.pid_t, members: *[2]posix.pid_t, bytes: c_int) c_int;
 
-const Terminal = struct {
-    fd: posix.fd_t,
-    caller: posix.pid_t,
-    leader: posix.pid_t,
-    relay: *align(std.heap.page_size_min) Signal,
-
-    background: bool,
-
-    var continued = std.atomic.Value(bool).init(false);
-
-    fn onContinue(_: SIG) callconv(.c) void {
-        continued.store(true, .monotonic);
-    }
-
-    const tty_flags = posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true };
-
-    fn foregroundGroup(fd: posix.fd_t, target: ?posix.pid_t) !?posix.pid_t {
-        const linux = std.os.linux;
-        var group = target orelse 0;
-        while (true) { // tiger: event-loop -- retry an interrupted terminal operation.
-            const err = if (builtin.link_libc) blk: {
-                if (target != null) break :blk posix.errno(tcsetpgrp(fd, group));
-                group = tcgetpgrp(fd);
-                break :blk posix.errno(group);
-            } else if (target != null)
-                linux.errno(linux.tcsetpgrp(fd, &group))
+fn inForeground() bool {
+    const flags = posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true };
+    const fd = posix.openatZ(posix.AT.FDCWD, "/dev/tty", flags, 0) catch return false;
+    defer _ = posix.system.close(fd);
+    const linux = std.os.linux;
+    var group: posix.pid_t = 0;
+    while (true) { // tiger: event-loop -- retry an interrupted terminal query.
+        const err = if (builtin.link_libc) blk: {
+            group = tcgetpgrp(fd);
+            break :blk posix.errno(group);
+        } else linux.errno(linux.tcgetpgrp(fd, &group));
+        switch (err) {
+            .SUCCESS => return group == if (builtin.link_libc)
+                getpgrp()
             else
-                linux.errno(linux.tcgetpgrp(fd, &group));
-            switch (err) {
-                .SUCCESS => return group,
-                .INTR => continue,
-                .NOTTY, .NXIO => return null,
-                else => {
-                    const live = posix.openatZ(posix.AT.FDCWD, "/dev/tty", tty_flags, 0) catch |e| {
-                        if (e == error.NoDevice) return null;
-                        return e;
-                    };
-                    _ = posix.system.close(live);
-                    return error.TerminalUnavailable;
-                },
-            }
+                @as(posix.pid_t, @intCast(linux.getpgid(0))),
+            .INTR => continue,
+            else => return false,
         }
     }
-
-    fn resumeJob(self: Terminal, background: bool, child: State) !bool {
-        const leader = try state(self.leader, true);
-        const needs_tty = leader == .needs_terminal or child == .needs_terminal;
-        const suspended = leader == .suspended or child == .suspended;
-        if (!needs_tty and !suspended and !background) return false;
-        var current = try foregroundGroup(self.fd, null);
-        if (suspended and current == self.leader) {
-            try send(-self.leader, .TSTP);
-            try send(0, .TSTP);
-            current = try foregroundGroup(self.fd, null);
-        } else if (needs_tty and current != null and
-            current != self.leader and current != self.caller)
-        {
-            continued.store(false, .monotonic);
-            try send(0, .TTIN);
-            current = try foregroundGroup(self.fd, null);
-            if (current != null and current != self.leader and current != self.caller) {
-                if (!continued.load(.monotonic)) return error.TerminalUnavailable;
-                return true;
-            }
-        }
-        if (current == self.caller) current = try foregroundGroup(self.fd, self.leader);
-        const in_background = current != null and current != self.leader;
-        if (suspended or !in_background) try send(-self.leader, .CONT);
-        return in_background;
-    }
-
-    fn spawn(io: Io, options: std.process.SpawnOptions, tty: ?Terminal) !Child {
-        if (tty == null) return std.process.spawn(io, options);
-        setHandler(.TTOU, SIG.DFL);
-        defer setHandler(.TTOU, SIG.IGN);
-        if (builtin.os.tag != .linux) return std.process.spawn(io, options);
-        var original: posix.Sigaction = undefined;
-        posix.sigaction(.TSTP, null, &original);
-        if (original.handler.handler == SIG.IGN) return std.process.spawn(io, options);
-        posix.sigaction(.TSTP, &.{
-            .handler = .{ .handler = untilExec },
-            .mask = posix.sigemptyset(),
-            .flags = posix.SA.RESTART,
-        }, null);
-        defer posix.sigaction(.TSTP, &original, null);
-        return std.process.spawn(io, options);
-    }
-
-    fn hold(caller: posix.pid_t, shared: *Signal) noreturn {
-        setHandler(.TTOU, SIG.DFL);
-        signal = shared;
-        _ = shared.cmpxchgStrong(0, local_signal.load(.monotonic), .monotonic, .monotonic);
-        var fds: [0]posix.pollfd = .{};
-        while (posix.getppid() == caller) _ = posix.system.poll(&fds, 0, 250);
-        if (builtin.link_libc) std.c._exit(1);
-        std.os.linux.exit_group(1);
-    }
-
-    fn acquire() !?Terminal {
-        const opened = posix.openatZ(posix.AT.FDCWD, "/dev/tty", tty_flags, 0);
-        const fd = opened catch |err| switch (err) {
-            error.NoDevice, error.FileNotFound, error.PermissionDenied, error.AccessDenied => null,
-            else => return err,
-        } orelse return null;
-        errdefer _ = posix.system.close(fd);
-        const caller: posix.pid_t = if (builtin.link_libc)
-            getpgrp()
-        else
-            @intCast(std.os.linux.getpgid(0));
-        if (try foregroundGroup(fd, null) == null) {
-            _ = posix.system.close(fd);
-            return null;
-        }
-        const page = try posix.mmap(null, @sizeOf(Signal), .{ .READ = true, .WRITE = true }, .{
-            .TYPE = .SHARED,
-            .ANONYMOUS = true,
-        }, -1, 0);
-        errdefer posix.munmap(page);
-        const relay: *align(std.heap.page_size_min) Signal = @ptrCast(page.ptr);
-        relay.* = .init(0);
-        setHandler(.TTIN, SIG.DFL);
-        errdefer setHandler(.TTIN, SIG.IGN);
-        const pid = posix.system.getpid();
-        const rc = posix.system.fork();
-        if (posix.errno(rc) != .SUCCESS) return error.SystemResources;
-        if (rc == 0) hold(pid, relay);
-        const leader: posix.pid_t = @intCast(rc);
-        errdefer stop(leader);
-        if (posix.system.setpgid(leader, leader) != 0) return error.GroupUnavailable;
-        try interrupted();
-        const current = try foregroundGroup(fd, null);
-        if (current == caller) _ = try foregroundGroup(fd, leader);
-        return .{
-            .fd = fd,
-            .caller = caller,
-            .leader = leader,
-            .relay = relay,
-            .background = current != caller,
-        };
-    }
-
-    fn forward(self: Terminal) void {
-        const raw = self.relay.load(.monotonic);
-        if (raw != 0) cancel(@fromBackingInt(raw));
-    }
-
-    fn deinit(self: Terminal) void {
-        setHandler(.TTIN, SIG.IGN);
-        self.forward();
-        posix.munmap(std.mem.asBytes(self.relay));
-    }
-
-    fn restore(self: Terminal) !bool {
-        defer _ = posix.system.close(self.fd);
-        if (try foregroundGroup(self.fd, null) != self.leader) return false;
-        return try foregroundGroup(self.fd, self.caller) != null;
-    }
-
-    fn recordInterrupt(self: Terminal, status: Child.Term) void {
-        if (status != .signal) return;
-        const sig = status.signal;
-        if (sig != .INT and sig != .QUIT) return;
-        if (self.relay.load(.monotonic) == @backingInt(sig)) job_interrupt = sig;
-    }
-
-    fn stop(leader: posix.pid_t) void {
-        _ = posix.system.kill(leader, .KILL);
-        reap(leader) catch |err| cleanupFailed("terminal group", err);
-    }
-};
+}
 
 fn groupMembers(pid: posix.pid_t, members: *[2]posix.pid_t) c_int {
     return proc_listpgrppids(pid, members, @sizeOf([2]posix.pid_t));
@@ -699,7 +553,7 @@ fn groupMembers(pid: posix.pid_t, members: *[2]posix.pid_t) c_int {
 fn waitDarwin(io: Io, pid: posix.pid_t) !void {
     var members: [2]posix.pid_t = undefined;
     while (true) { // tiger: event-loop -- wait until only the unreaped leader remains.
-        if (try state(pid, false) == .exited) {
+        if (try exited(pid)) {
             const count = groupMembers(pid, &members);
             if (count == 1 and members[0] == pid) return;
             if (count == 2) try send(-pid, .KILL);
@@ -720,22 +574,19 @@ fn reap(pid: posix.pid_t) !void {
     }
 }
 
-fn wait(io: Io, child: *Child, capture: *Capture, terminal: ?Terminal) !Child.Term {
+fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
     const pid = child.id.?;
-    const group = if (terminal) |tty| tty.leader else pid;
-    const observed = observe(io, pid, capture, group, terminal);
-    const restored = if (terminal) |tty| tty.restore() catch |err| failed: {
-        cleanupFailed("terminal", err);
-        break :failed false;
-    } else false;
-    const killed = send(-group, .KILL);
-    if (builtin.os.tag == .macos and terminal == null) try waitDarwin(io, group);
+    const observed = observe(io, pid, capture, true);
+    const killed = send(-pid, .KILL);
+    if (builtin.os.tag == .macos) try waitDarwin(io, pid);
     const status = try child.wait(io);
-    if (builtin.os.tag == .macos and terminal != null) try waitDarwin(io, group);
-    if (builtin.os.tag == .linux or terminal != null) try reap(-group);
-    if (restored) terminal.?.recordInterrupt(status);
-    try killed;
-    try observed;
+    if (builtin.os.tag == .linux) try reap(-pid);
+    observed catch |err| {
+        capture.problem = err;
+    };
+    killed catch |err| {
+        if (capture.problem == null) capture.problem = err;
+    };
     if (!capture.pending()) return status;
     const started = Io.Timestamp.now(io, .awake);
     while (capture.pending()) {
@@ -748,7 +599,10 @@ fn wait(io: Io, child: *Child, capture: *Capture, terminal: ?Terminal) !Child.Te
                 capture.incomplete = true;
                 break;
             },
-            else => return err,
+            else => {
+                if (capture.problem == null) capture.problem = err;
+                break;
+            },
         };
     }
     return status;
@@ -759,7 +613,6 @@ pub const Command = struct {
     cwd: Child.Cwd,
     env: *const std.process.Environ.Map,
     limit: usize,
-    terminal: bool = false,
 
     fn execute(
         self: Command,
@@ -770,37 +623,29 @@ pub const Command = struct {
     ) !Child.Term {
         const supervised = benchmark or audit != null;
         if (supervised) try interrupted();
+        if (audit != null) notice.end = 0;
         const diagnostic_pipe = !benchmark or subcommand != null;
         if (diagnostic_pipe) try capture.log.ensureTotalCapacity(capture.arena, tail_bytes);
         // An inherited SIG_IGN automatically reaps children on Linux.
         // Every command here needs its own waitable terminal status.
         setHandler(.CHLD, SIG.DFL);
-        const tty = if (self.terminal and audit != null) try Terminal.acquire() else null;
-        defer if (tty) |t| t.deinit();
-        var child = Terminal.spawn(io, .{
+        var child = try std.process.spawn(io, .{
             .argv = self.argv,
             .environ_map = self.env,
             .cwd = self.cwd,
-            .pgid = if (tty) |t| t.leader else if (supervised) 0 else null,
+            .pgid = if (supervised) 0 else null,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = if (diagnostic_pipe) .pipe else .inherit,
-        }, tty) catch |err| {
-            if (tty) |t| {
-                _ = t.restore() catch |e| cleanupFailed("terminal", e);
-                Terminal.stop(t.leader);
-            }
-            return err;
-        };
+        });
         defer child.kill(io);
         capture.takeStreams(&child);
         defer capture.close();
         const status = if (supervised)
-            try wait(io, &child, capture, tty)
+            try wait(io, &child, capture)
         else
             try collect(io, &child, capture);
         if (audit) |writer| {
-            notice.end = 0;
             self.report(&notice, subcommand, status, capture, true) catch {
                 notice.end = 0;
             };
@@ -808,7 +653,7 @@ pub const Command = struct {
             const failed_git = subcommand != null and
                 (!status.success() or capture.log.items.len != 0);
             const invalid = capture.incomplete or capture.overflow or capture.truncated;
-            if (failed_git or invalid)
+            if (failed_git or invalid or capture.problem != null)
                 try self.report(writer, subcommand, status, capture, false);
         }
         return status;
@@ -852,7 +697,7 @@ pub fn gitSubcommand(args: []const Text) Text {
 
 fn collect(io: Io, child: *Child, capture: *Capture) !Child.Term {
     const pid = child.id.?;
-    observe(io, pid, capture, null, null) catch |err| {
+    observe(io, pid, capture, false) catch |err| {
         // On local failure even a command ignoring TERM must be waitable.
         try send(pid, .KILL);
         _ = try child.wait(io);
@@ -871,6 +716,7 @@ pub fn foreground(
     defer capture.out.deinit(alloc);
     defer capture.log.deinit(alloc);
     const status = try cmd.execute(io, &capture, false, null);
+    if (capture.problem) |err| return err;
     if (capture.overflow or capture.truncated) return error.StreamTooLong;
     if (capture.incomplete) return error.IncompleteCommandOutput;
     const stdout = try capture.out.toOwnedSlice(alloc);
@@ -898,7 +744,8 @@ fn run(
 ) !Text {
     var capture = Capture{ .arena = arena, .limit = cmd.limit };
     const status = try cmd.execute(io, &capture, supervised, subcommand);
-    if (!status.success() or capture.log.items.len != 0 or (supervised and reason() != null)) {
+    const failed = !status.success() or capture.log.items.len != 0 or capture.problem != null;
+    if (failed or (supervised and reason() != null)) {
         if (supervised) {
             failure = .{
                 .git = subcommand,
@@ -915,6 +762,7 @@ fn run(
                 name, describe(status, &buf), note, capture.log.items,
             });
         }
+        if (capture.problem) |err| return err;
         return if (subcommand != null) error.GitFailed else error.BuildFailed;
     }
     if (capture.incomplete) return error.IncompleteCommandOutput;
@@ -935,4 +783,36 @@ pub fn zig(
         .argv = argv,
         .limit = 1 << 20,
     }, null, true);
+}
+
+test "after a pause only closed streams establish complete command output" {
+    const alloc = std.testing.allocator;
+    for (0..4) |open| {
+        var capture = Capture{ .arena = alloc, .limit = 1 };
+        defer capture.out.deinit(alloc);
+        defer capture.log.deinit(alloc);
+        capture.fds = @splat(.{ .fd = -1, .events = posix.POLL.IN, .revents = 0 });
+        defer capture.close();
+        var writers: [2]posix.fd_t = @splat(-1);
+        defer for (writers) |fd| {
+            if (fd >= 0) _ = posix.system.close(fd);
+        };
+        for (&capture.fds, 0..) |*channel, i| {
+            const pipe = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+            channel.fd = pipe[0];
+            writers[i] = pipe[1];
+            try std.testing.expectEqual(1, posix.system.write(pipe[1], "ab"[i..].ptr, 1));
+            if (open & (@as(usize, 1) << @intCast(i)) == 0) {
+                _ = posix.system.close(pipe[1]);
+                writers[i] = -1;
+            }
+        }
+        try capture.finishClosed();
+        try std.testing.expectEqual(open != 0, capture.incomplete);
+        if (open == 0) {
+            try std.testing.expect(!capture.pending());
+            try std.testing.expectEqualStrings("a", capture.out.items);
+            try std.testing.expectEqualStrings("b", capture.log.items);
+        }
+    }
 }

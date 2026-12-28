@@ -3,6 +3,31 @@ const Map = std.process.Environ.Map;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 
+pub fn copyPrivate(
+    io: std.Io,
+    source: std.Io.Dir,
+    path: Text,
+    destination: std.Io.Dir,
+    name: Text,
+    permissions: std.Io.File.Permissions,
+) !void {
+    const in = try source.openFile(io, path, .{});
+    defer in.close(io);
+    const out = try destination.createFile(io, name, .{
+        .permissions = permissions,
+        .exclusive = true,
+    });
+    defer out.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) { // tiger: event-loop -- consume the source until EOF or an I/O error.
+        const n = in.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            error.EndOfStream => return,
+            else => return err,
+        };
+        try out.writeStreamingAll(io, buf[0..n]);
+    }
+}
+
 // A single APFS directory can have distinct real paths through /System/Volumes/Data.
 pub fn identity(dir: std.Io.Dir, path: Text) ![3]u64 {
     const z = try std.posix.toPosixPath(path);
@@ -76,7 +101,7 @@ pub const directory_query = [_]Text{
     "--show-scope", "-z", "--get-regexp", "^(safe\\.directory|praxis\\.probe)$",
 };
 
-pub const AuditorGit = struct { env: *const Map, scratch: Text };
+pub const AuditorGit = struct { env: *const Map, scratch: Text, fetch_bin: ?Text = null };
 
 pub fn configSize(env: *const Map) !usize {
     return std.fmt.parseInt(usize, env.get("GIT_CONFIG_COUNT") orelse "0", 10);

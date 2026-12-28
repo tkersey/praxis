@@ -105,7 +105,7 @@ fn audit(init: std.process.Init, argv: []const Text, stdout: *Writer, stderr: *W
     var auditor = try acquireAuditorRevision(
         allocator,
         init.io,
-        .{ .env = &git_env, .scratch = lease.root },
+        .{ .env = &git_env, .scratch = lease.root, .fetch_bin = lease.bin() },
         repo_root,
         stderr,
         options.offline,
@@ -316,7 +316,12 @@ fn acquireAuditorRevision(
             error.BlobMismatch,
             error.IndexMismatch,
             error.PathMismatch,
-            => if (offline) return err,
+            => {
+                if (offline) return err;
+                try writer.print("TigerStyle rejected cache {s}: {s}\n", .{
+                    cached, @errorName(err),
+                });
+            },
             else => return err,
         }
     }
@@ -406,7 +411,7 @@ fn buildFetchEnv(
         "^(protocol(\\.file)?\\.allow|praxis\\.transportprobe)$"
     else
         "^(url|http|https|credential|protocol|transfer|ssh)\\." ++
-            "|^core\\.(sshcommand|gitproxy|askpass)$|^praxis\\.transportprobe$";
+            "|^core\\.(sshcommand|gitproxy)$|^praxis\\.transportprobe$";
     const records = captureGit(allocator, io, &query, writer, &.{
         "-C",              config_source, "-c", "praxis.transportprobe=1",
         "config",          "--includes",  "-z", "--get-regexp",
@@ -419,6 +424,11 @@ fn buildFetchEnv(
 
     var env = try stage.clone(allocator);
     errdefer env.deinit();
+    try env.put("GIT_TERMINAL_PROMPT", "0");
+    try env.put("GIT_ASKPASS", "");
+    try env.put("SSH_ASKPASS", "");
+    try env.put("SSH_ASKPASS_REQUIRE", "never");
+    try env.put("GCM_INTERACTIVE", "0");
     // Helpers run only during fetch and need their caller-relative settings.
     if (!local) {
         if (git_env.get("XDG_CONFIG_HOME")) |xdg| {
@@ -602,7 +612,7 @@ fn populateAuditorStage(
     }, 4096);
     allocator.free(init_out);
 
-    try fetchRevision(allocator, io, caller.env, &private, writer, transfer);
+    try fetchRevision(allocator, io, caller, &private, writer, transfer);
 
     const checkout_out = try runCapture(allocator, io, &private, writer, &.{
         "-C",
@@ -624,7 +634,7 @@ fn populateAuditorStage(
 fn fetchRevision(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
+    caller: AuditorGit,
     stage: *const std.process.Environ.Map,
     writer: *Writer,
     transfer: Transfer,
@@ -633,6 +643,7 @@ fn fetchRevision(
     defer scratch.deinit();
     const arena = scratch.allocator();
     const local = std.fs.path.isAbsolute(transfer.source);
+    const env = caller.env;
     var fetch = try buildFetchEnv(arena, io, env, stage, transfer.project, writer, local);
 
     const selected = env.get("PROTEAN_QUALIFICATION_GIT_SOURCE");
@@ -642,20 +653,32 @@ fn fetchRevision(
         transfer.project;
     if (local) try restrictToMirror(arena, io, &fetch, writer, transfer.stage);
     const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, transfer.stage, arena);
-    _ = try runCapture(arena, io, &fetch, writer, &.{
+    const args = [_]Text{
+        private_git.fetch_flag,
         "-C",
         root,
         try std.fmt.allocPrint(arena, "--git-dir={s}/.git", .{absolute}),
         try std.fmt.allocPrint(arena, "--work-tree={s}", .{absolute}),
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "credential.interactive=false",
         "fetch",
         "--quiet",
         "--no-tags",
         "--depth=1",
         transfer.source,
         transfer.revision,
-    }, 4096);
+    };
+    if (caller.fetch_bin) |bin| try fetch.put("PATH", bin);
+    const command = if (caller.fetch_bin != null) &args else args[1..];
+    _ = runCapture(arena, io, &fetch, writer, command, 4096) catch |err| {
+        if (!local and err == error.CommandFailed) try writer.writeAll(
+            "TigerStyle fetch runs unattended. If authentication is needed, fetch with Git " ++
+                "separately and set TIGER_STYLE_AUDITOR_DIR to the local checkout.\n",
+        );
+        return err;
+    };
 }
 
 fn gitResult(
@@ -670,13 +693,11 @@ fn gitResult(
     defer scratch.deinit();
     const arena = scratch.allocator();
     const git = try tools.resolve(arena, io, env, "git");
-    const name = process.gitSubcommand(args);
     return foreground(allocator, io, .{
         .argv = try std.mem.concat(arena, []const u8, &.{ &.{git}, args }),
         .cwd = .inherit,
         .env = env,
         .limit = stdout_limit,
-        .terminal = std.mem.eql(u8, name, "fetch"),
     }, stderr_limit);
 }
 
@@ -1012,6 +1033,40 @@ test "fetch configuration defaults to the selected checkout and honors an explic
     try std.testing.expect(std.mem.find(u8, out.written(), "/dev/null/not-a-directory") != null);
 }
 
+test "only the fetch disables prompts and preserves unattended Git transport settings" {
+    var tmp = try testScratch();
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var caller = std.process.Environ.Map.init(a);
+    try tools.isolateConfig(&caller);
+    if (std.testing.environ.getPosix("PATH")) |path| try caller.put("PATH", path);
+    var out = Writer.Allocating.init(a);
+    const policy = [_][3]Text{
+        .{ "GIT_TERMINAL_PROMPT", "1", "0" },
+        .{ "GIT_ASKPASS", "prompt", "" },
+        .{ "SSH_ASKPASS", "ssh-prompt", "" },
+        .{ "SSH_ASKPASS_REQUIRE", "force", "never" },
+        .{ "GCM_INTERACTIVE", "1", "0" },
+        .{ "SSH_AUTH_SOCK", "agent", "agent" },
+        .{ "GIT_SSH_COMMAND", "transport", "transport" },
+    };
+    for (policy) |item| try caller.put(item[0], item[1]);
+    const git = AuditorGit{ .env = &caller, .scratch = root };
+    const stage = try stageEnvironment(a, io, git, &out.writer);
+    for ([_]bool{ false, true }) |local| {
+        const fetch = try buildFetchEnv(a, io, &caller, &stage, root, &out.writer, local);
+        for (policy) |item| {
+            try std.testing.expectEqualStrings(item[2], fetch.get(item[0]).?);
+            try std.testing.expectEqualStrings(item[1], stage.get(item[0]).?);
+            try std.testing.expectEqualStrings(item[1], caller.get(item[0]).?);
+        }
+    }
+}
+
 test "a rewritten relative fetch follows the selected project even with unusable storage" {
     var tmp = try testScratch();
     defer tmp.cleanup();
@@ -1050,6 +1105,34 @@ test "a rewritten relative fetch follows the selected project even with unusable
     try std.testing.expectEqualStrings("untouched", marker);
     const fetch = tmp.dir.access(io, "project/.git/FETCH_HEAD", .{});
     try std.testing.expectError(error.FileNotFound, fetch);
+}
+
+test "a failed refetch reports an existing cache defect separately from a cache miss" {
+    var tmp = try testScratch();
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    try tools.isolateConfig(&env);
+    if (std.testing.environ.getPosix("PATH")) |path| try env.put("PATH", path);
+    try env.put("GIT_ALLOW_PROTOCOL", "");
+    try env.put("TIGER_STYLE_CACHE_DIR", root);
+    try env.put("TMPDIR", root);
+    const git = AuditorGit{ .env = &env, .scratch = root };
+    for ([_]bool{ false, true }) |damaged| {
+        if (damaged) try tmp.dir.createDir(io, auditor_revision, .default_dir);
+        var out = Writer.Allocating.init(a);
+        const acquire = acquireAuditorRevision;
+        const result = acquire(a, io, git, root, &out.writer, false, auditor_revision);
+        try std.testing.expectError(error.CommandFailed, result);
+        const rejected = std.mem.find(u8, out.written(), "AuditorCacheCorrupted");
+        try std.testing.expectEqual(damaged, rejected != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "git fetch") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "TIGER_STYLE_AUDITOR_DIR") != null);
+    }
 }
 
 test "shared Git directories retain protected scopes, quoting and resets" {

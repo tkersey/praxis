@@ -5,6 +5,32 @@ const Dir = std.Io.Dir;
 const Map = std.process.Environ.Map;
 const Text = []const u8;
 const selection_bytes_max = 1 << 20;
+pub const fetch_flag = "--praxis-fetch";
+const posix = std.posix;
+
+extern "c" fn getsid(pid: posix.pid_t) posix.pid_t;
+extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+
+fn detachTerminal() !void {
+    const flags = posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true };
+    const fd = posix.openatZ(posix.AT.FDCWD, "/dev/tty", flags, 0) catch |err| switch (err) {
+        error.NoDevice, error.FileNotFound => return,
+        else => return err,
+    };
+    defer _ = posix.system.close(fd);
+    const linux = std.os.linux;
+    if (@import("builtin").os.tag == .linux) {
+        const sid = linux.getsid(0);
+        if (linux.errno(sid) != .SUCCESS or sid == linux.getpid()) return error.InvalidSession;
+        if (linux.errno(linux.ioctl(fd, linux.T.IOCNOTTY, 0)) != .SUCCESS)
+            return error.DetachFailed;
+    } else {
+        const sid = getsid(0);
+        if (sid < 0 or sid == std.c.getpid()) return error.InvalidSession;
+        const tiocnotty = 0x20007471;
+        if (ioctl(fd, tiocnotty, @as(usize, 0)) != 0) return error.DetachFailed;
+    }
+}
 
 // The pinned auditor runs some Git commands with a fresh, empty environment.
 // It still searches its own PATH for git. Keep the selection next to our private
@@ -17,11 +43,13 @@ pub fn enter(init: std.process.Init, argv: []const Text) !void {
     defer dir.close(init.io);
     const saved = try dir.readFileAlloc(init.io, "selection", arena, .limited(selection_bytes_max));
     const git, const path = std.mem.cutScalar(u8, saved, 0) orelse return error.InvalidSelection;
-    try tools.isolateConfig(init.environ_map);
+    const fetch = argv.len > 1 and std.mem.eql(u8, argv[1], fetch_flag);
+    if (fetch) try detachTerminal() else try tools.isolateConfig(init.environ_map);
     try init.environ_map.put("PATH", path);
+    const args = if (fetch) try std.mem.concat(arena, Text, &.{ &.{git}, argv[2..] }) else argv;
     return std.process.replace(init.io, .{
         .exe = .{ .explicit = .{ .dir = .cwd(), .path = git } },
-        .argv = argv,
+        .argv = args,
         .environ_map = init.environ_map,
     });
 }
@@ -84,7 +112,7 @@ fn create(init: std.process.Init, parent: Text, name: Text) !Lease {
     errdefer lease.deinit(io);
     const exe = try std.process.executablePathAlloc(io, arena);
     const helper = try std.fs.path.join(arena, &.{ root, "git" });
-    try cwd.copyFile(exe, cwd, helper, io, .{ .permissions = .fromMode(0o700) });
+    try tools.copyPrivate(io, cwd, exe, cwd, helper, .fromMode(0o700));
     try cwd.access(io, helper, .{ .execute = true });
     return lease;
 }

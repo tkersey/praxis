@@ -75,6 +75,8 @@ An explicit mirror takes precedence over the cache. The runner honors
 staging repository using the selected project's protocol settings without
 URL rewrites. Only local files are available to the mirror fetch and its
 children. Online acquisition can publish a verified checkout to the cache.
+If the runner rejects an existing checkout, it reports the path and reason
+before attempting a new fetch. A missing cache needs no such warning.
 If another process publishes first, the runner verifies that checkout before
 using it. Published directories follow the caller’s umask. If the cache cannot
 be used for staging, the runner can verify a temporary export instead. It
@@ -105,18 +107,19 @@ settings and the caller's helper path before executing the selected Git.
 The final audit runs Git directly with the caller’s configuration and
 repository overrides removed.
 
-For a foreground audit, the fetch group takes the controlling terminal
-before Git starts so even an immediate prompt can read it. The runner
-relays a terminal stop to the shell job. Use `fg` to answer a prompt, even
-if the fetch started in the background. A direct audit started with `nohup`
-can outlive the launching shell. A background prompt fails if the shell job
-can no longer stop for terminal access.
+A cold cache triggers an unattended fetch of the public auditor pin.
+The runner disables Git and SSH prompts for that fetch and detaches the
+fetch process from the controlling terminal. The shell keeps control of
+the pipeline. Configured transports and credential helpers must work
+without user interaction. If your setup requires a prompt, use Git in
+your own shell to obtain a local checkout containing the pinned revision,
+then set `TIGER_STYLE_AUDITOR_DIR` to that checkout. The same verification
+applies to downloads, mirrors and cached copies.
 
-The runner returns the terminal to the original job if the fetch still owns
-it. When the terminal helper receives INT or QUIT and the fetch dies from
-the same signal, the runner passes that interrupt to the job after cleanup.
-An interrupt sent to the runner alone cancels the audit. A transport that
-catches the signal and exits normally can also leave other steps running.
+The foreground runner handles Ctrl-C by stopping its active command group
+and cleaning up before terminating with the interrupt signal. A signal
+sent to the runner alone does not get broadcast to other pipeline members.
+A direct audit started with `nohup` can outlive the launching shell.
 
 The runner waits for command groups to stop before releasing their files.
 It buffers output until cleanup. A cleanup error makes the audit fail.
@@ -125,8 +128,9 @@ A command that exits with writers still active has two seconds to finish
 delivering output. Overflow in the runner's command capture also starts a
 two-second limit. The checkout verifier drains excess output through command
 exit. Either excess output or missing EOF fails the run.
-Interrupts request shutdown of the active group and allow up to two seconds
-before escalation. A short interruption report keeps the command, status and
+The runner sends TERM followed by CONT so a stopped command can acknowledge
+shutdown. It allows up to two seconds before escalation.
+A short interruption report keeps the command, status and
 last 320 bytes of diagnostics. Long cleanup paths may be omitted.
 Cleanup requires the runner to remain runnable and its
 children to stay in their command group.

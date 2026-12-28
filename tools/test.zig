@@ -44,7 +44,7 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
             &.{exe},
         .cwd = .{ .dir = repo.dir },
         .environ_map = &repo.env,
-        .pgid = if (repeat) 0 else null,
+        .pgid = 0,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -121,7 +121,8 @@ fn prepareFixture(repo: *Repo, tmp: Dir) !void {
     defer source.close(io);
     for (@import("measure.zig").inputs) |file| {
         // The fixture edits its private copy even when the source is read-only.
-        try source.copyFile(file, repo.dir, file, io, .{ .permissions = .fromMode(0o600) });
+        const copy = @import("environment.zig").copyPrivate;
+        try copy(io, source, file, repo.dir, file, .fromMode(0o600));
     }
     try repo.git(&.{ "add", "." });
     try repo.commit();

@@ -55,6 +55,7 @@ fn forward(io: std.Io, mode: []const u8) !u8 {
 }
 
 fn audit(init: std.process.Init, git: []const u8) !u8 {
+    if (posix.system.setpgid(0, 0) != 0) return error.TestGroupUnavailable;
     const process = @import("process.zig");
     const arena = init.arena.allocator();
     var log = std.Io.Writer.Allocating.init(arena);
