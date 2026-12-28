@@ -94,6 +94,8 @@ pub fn main(init: std.process.Init) !u8 {
     const main_path = try std.fs.path.join(arena, &.{ auditor.path, "tools/tiger_style/main.zig" });
     const auditor_main = try std.Io.Dir.cwd().realPathFileAlloc(init.io, main_path, arena);
     const zig_exe = try prepareCompiler(arena, init.io, &git_env);
+    if (!git_env.contains("ZIG_LOCAL_CACHE_DIR"))
+        try git_env.put("ZIG_LOCAL_CACHE_DIR", lease.root);
 
     try stderr.print(
         "TigerStyle: head={s} auditor={s}\n",

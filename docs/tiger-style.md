@@ -71,7 +71,8 @@ repository with the caller’s protocol settings and no URL rewrites.
 The mirror fetch and its children can use only local files.
 
 The compiler launcher runs in the project with the caller’s Git configuration
-for both compilation steps. The runner builds the auditor tests without
+for both compilation steps. If the caller leaves `ZIG_LOCAL_CACHE_DIR` unset,
+the runner provides a temporary local cache. It builds the auditor tests without
 executing them, then runs the test binary with private Git settings. Some
 tests clear their environment before calling Git. A temporary copy of the
 Zig runner restores those settings and executes the selected Git for each call.
