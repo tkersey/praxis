@@ -10,7 +10,8 @@ var local_signal = Signal.init(0);
 var signal = &local_signal;
 var parent: ?posix.pid_t = null;
 var audit: ?*Io.Writer = null;
-var cleanup_error: ?anyerror = null;
+var cleanup_failure: ?struct { err: anyerror, scratch: ?Text = null } = null;
+const cleanup_message = "failed to remove {s}: {s}\n";
 const delivering: u32 = 1 << 31;
 const managed_signals = [_]SIG{ .HUP, .INT, .QUIT, .TERM };
 
@@ -49,7 +50,7 @@ pub fn finish() !void {
         }
         return error.Interrupted;
     }
-    if (cleanup_error) |err| return err;
+    if (cleanup_failure) |problem| return problem.err;
 }
 
 var failure: ?struct { git: ?Text, status: Child.Term, log: Text, truncated: bool } = null;
@@ -137,6 +138,10 @@ pub fn describe(status: Child.Term, buf: *[64]u8) Text {
 }
 
 fn writeFailure(out: *Io.Writer, err: anyerror, stopping: bool) !void {
+    if (!stopping) if (cleanup_failure) |problem| {
+        if (problem.scratch) |path|
+            try out.print(cleanup_message, .{ path, @errorName(problem.err) });
+    };
     if (failure) |f| {
         var buf: [64]u8 = undefined;
         if (f.git) |name| {
@@ -192,12 +197,15 @@ fn manageSignals() void {
 
 // Defers can still owe other cleanup. Delay external I/O until all have run.
 pub fn cleanupFailed(path: Text, err: anyerror) void {
-    const message = "failed to remove {s}: {s}\n";
+    if (parent != null) {
+        cleanup_failure = .{ .err = err, .scratch = path };
+        return;
+    }
     const args = .{ path, @errorName(err) };
-    const writer = audit orelse return std.debug.print(message, args);
-    cleanup_error = err;
-    writer.print(message, args) catch |failure_err| {
-        cleanup_error = failure_err;
+    const writer = audit orelse return std.debug.print(cleanup_message, args);
+    cleanup_failure = .{ .err = err };
+    writer.print(cleanup_message, args) catch |failure_err| {
+        cleanup_failure = .{ .err = failure_err };
     };
 }
 
@@ -401,21 +409,32 @@ const Capture = struct {
     }
 };
 
-fn dead(pid: posix.pid_t) !bool {
+const State = enum { running, suspended, reading, exited };
+
+fn state(pid: posix.pid_t, comptime job_control: bool) !State {
     const linux = std.os.linux;
     const on_linux = @import("builtin").os.tag == .linux;
+    const stop_flag = if (on_linux) posix.W.STOPPED else 8;
+    const flags = if (job_control) wait_flags | stop_flag else wait_flags;
     var info: if (on_linux) linux.siginfo_t else posix.siginfo_t = undefined;
     info.signo = @fromBackingInt(0);
     const result = if (on_linux)
-        linux.errno(linux.waitid(.PID, pid, &info, wait_flags, null))
+        linux.errno(linux.waitid(.PID, pid, &info, flags, null))
     else
-        posix.errno(waitid(1, pid, &info, wait_flags));
-    return switch (result) {
-        // Darwin also reports stops. Only exit, kill and dump are terminal.
-        .SUCCESS => info.signo == .CHLD and info.code >= 1 and info.code <= 3,
-        .INTR => false,
-        else => |err| posix.unexpectedErrno(err),
-    };
+        posix.errno(waitid(1, pid, &info, flags));
+    switch (result) {
+        .SUCCESS => {},
+        .INTR => return .running,
+        else => |err| return posix.unexpectedErrno(err),
+    }
+    if (info.signo != .CHLD) return .running;
+    if (info.code >= 1 and info.code <= 3) return .exited;
+    if (job_control and info.code == 5) {
+        const sig = if (on_linux) info.fields.common.second.sigchld.status else info.status;
+        if (sig == @backingInt(SIG.TSTP)) return .suspended;
+        if (sig == @backingInt(SIG.TTIN)) return .reading;
+    }
+    return .running;
 }
 
 fn observe(
@@ -425,6 +444,7 @@ fn observe(
     group: ?posix.pid_t,
     terminal: ?Terminal,
 ) !void {
+    var background = false;
     var ending: ?Io.Timestamp = null;
     var delay_ms: i32 = 1;
     while (true) { // tiger: event-loop -- drain through driver exit and EOF or grace expiry.
@@ -445,7 +465,7 @@ fn observe(
         }
         // The leader can exit while a helper is forwarding a warning.
         // EOF caused by killing that helper cannot establish a clean scan.
-        const done = try dead(pid);
+        const done = try state(pid, false) == .exited;
         if (done) {
             if (!capture.pending()) return;
             if (ending == null) ending = .now(io, .awake);
@@ -456,6 +476,9 @@ fn observe(
                 capture.incomplete = capture.pending();
                 return;
             }
+        }
+        if (ending == null) {
+            if (terminal) |tty| background = try tty.resumeJob(background);
         }
         try capture.drain(delay_ms);
         delay_ms = @min(20, delay_ms * 2);
@@ -473,16 +496,53 @@ const Terminal = struct {
     leader: posix.pid_t,
     relay: *align(std.heap.page_size_min) Signal,
 
-    fn owner(fd: posix.fd_t) !posix.pid_t {
-        if (!builtin.link_libc) return posix.tcgetpgrp(fd);
-        const pgrp = tcgetpgrp(fd);
-        if (pgrp < 0) return error.TerminalUnavailable;
-        return pgrp;
+    const tty_flags = posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true };
+
+    fn foregroundGroup(fd: posix.fd_t, target: ?posix.pid_t) !?posix.pid_t {
+        const linux = std.os.linux;
+        var group = target orelse 0;
+        while (true) { // tiger: event-loop -- retry an interrupted terminal operation.
+            const err = if (builtin.link_libc) blk: {
+                if (target != null) break :blk posix.errno(tcsetpgrp(fd, group));
+                group = tcgetpgrp(fd);
+                break :blk posix.errno(group);
+            } else if (target != null)
+                linux.errno(linux.tcsetpgrp(fd, &group))
+            else
+                linux.errno(linux.tcgetpgrp(fd, &group));
+            switch (err) {
+                .SUCCESS => return group,
+                .INTR => continue,
+                .NOTTY, .NXIO => return null,
+                else => {
+                    const live = posix.openatZ(posix.AT.FDCWD, "/dev/tty", tty_flags, 0) catch |e| {
+                        if (e == error.NoDevice) return null;
+                        return e;
+                    };
+                    _ = posix.system.close(live);
+                    return error.TerminalUnavailable;
+                },
+            }
+        }
     }
 
-    fn transfer(fd: posix.fd_t, group: posix.pid_t) !void {
-        if (!builtin.link_libc) return posix.tcsetpgrp(fd, group);
-        if (tcsetpgrp(fd, group) != 0) return error.TerminalUnavailable;
+    fn resumeJob(self: Terminal, background: bool) !bool {
+        const job = try state(self.leader, true);
+        const suspended = job == .suspended or job == .reading;
+        if (!suspended and !background) return false;
+        var current = try foregroundGroup(self.fd, null);
+        if (job == .suspended and current == self.leader) {
+            try send(0, .TSTP);
+            current = try foregroundGroup(self.fd, null);
+        } else if (job == .reading and current != null and
+            current != self.leader and current != self.caller)
+        {
+            try send(0, .TTIN);
+            current = try foregroundGroup(self.fd, null);
+        }
+        if (current == self.caller) current = try foregroundGroup(self.fd, self.leader);
+        if (suspended) try send(-self.leader, .CONT);
+        return current != null and current != self.leader;
     }
 
     fn hold(caller: posix.pid_t, shared: *Signal) noreturn {
@@ -495,11 +555,8 @@ const Terminal = struct {
     }
 
     fn acquire() !?Terminal {
-        const fd = posix.openatZ(posix.AT.FDCWD, "/dev/tty", .{
-            .ACCMODE = .RDONLY,
-            .CLOEXEC = true,
-            .NOCTTY = true,
-        }, 0) catch |err| switch (err) {
+        const opened = posix.openatZ(posix.AT.FDCWD, "/dev/tty", tty_flags, 0);
+        const fd = opened catch |err| switch (err) {
             error.NoDevice, error.FileNotFound, error.PermissionDenied, error.AccessDenied => null,
             else => return err,
         } orelse return null;
@@ -508,7 +565,7 @@ const Terminal = struct {
             getpgrp()
         else
             @intCast(std.os.linux.getpgid(0));
-        if (try owner(fd) != caller) {
+        if (try foregroundGroup(fd, null) != caller) {
             _ = posix.system.close(fd);
             return null;
         }
@@ -519,6 +576,8 @@ const Terminal = struct {
         errdefer posix.munmap(page);
         const relay: *align(std.heap.page_size_min) Signal = @ptrCast(page.ptr);
         relay.* = .init(0);
+        setHandler(.TTIN, SIG.DFL);
+        errdefer setHandler(.TTIN, SIG.IGN);
         const pid = posix.system.getpid();
         const rc = posix.system.fork();
         if (posix.errno(rc) != .SUCCESS) return error.SystemResources;
@@ -527,8 +586,10 @@ const Terminal = struct {
         errdefer stop(leader);
         if (posix.system.setpgid(leader, leader) != 0) return error.GroupUnavailable;
         try interrupted();
-        if (try owner(fd) != caller) return error.TerminalUnavailable;
-        try transfer(fd, leader);
+        if (try foregroundGroup(fd, null)) |current| {
+            if (current != caller) return error.TerminalUnavailable;
+            _ = try foregroundGroup(fd, leader);
+        }
         return .{ .fd = fd, .caller = caller, .leader = leader, .relay = relay };
     }
 
@@ -538,13 +599,16 @@ const Terminal = struct {
     }
 
     fn deinit(self: Terminal) void {
+        setHandler(.TTIN, SIG.IGN);
         self.forward();
         posix.munmap(std.mem.asBytes(self.relay));
     }
 
     fn restore(self: Terminal) !void {
         defer _ = posix.system.close(self.fd);
-        if (try owner(self.fd) == self.leader) try transfer(self.fd, self.caller);
+        if (try foregroundGroup(self.fd, null) == self.leader) {
+            _ = try foregroundGroup(self.fd, self.caller);
+        }
     }
 
     fn stop(leader: posix.pid_t) void {
@@ -562,7 +626,7 @@ fn groupMembers(pid: posix.pid_t, members: *[2]posix.pid_t) c_int {
 fn waitDarwin(io: Io, pid: posix.pid_t) !void {
     var members: [2]posix.pid_t = undefined;
     while (true) { // tiger: event-loop -- wait until only the unreaped leader remains.
-        if (try dead(pid)) {
+        if (try state(pid, false) == .exited) {
             const count = groupMembers(pid, &members);
             if (count == 1 and members[0] == pid) return;
             if (count == 2) try send(-pid, .KILL);

@@ -95,10 +95,12 @@ pub fn main(init: std.process.Init) u8 {
 fn measure(init: std.process.Init) !void {
     const scratch = try temporary(init.arena.allocator(), init.io, init.environ_map);
     const report = sample(init, scratch);
-    try Dir.cwd().deleteTree(init.io, scratch);
-    try process.finish();
+    Dir.cwd().deleteTree(init.io, scratch) catch |err| process.cleanupFailed(scratch, err);
+    const cleanup = process.finish();
+    const bytes = try report;
+    try cleanup;
     var buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    try out.interface.print("{s}\n", .{try report});
+    try out.interface.print("{s}\n", .{bytes});
     try out.interface.flush();
 }

@@ -382,23 +382,24 @@ fn buildFetchEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
     git_env: *const std.process.Environ.Map,
+    stage: *const std.process.Environ.Map,
     repo_root: []const u8,
     writer: *Writer,
     local: bool,
 ) !std.process.Environ.Map {
     const config_source = git_env.get("PROTEAN_QUALIFICATION_GIT_SOURCE") orelse repo_root;
-    var env = try git_env.clone(allocator);
-    errdefer env.deinit();
+    var query = try git_env.clone(allocator);
+    defer query.deinit();
     // GIT_CONFIG acts as --file for git config alone. Read the settings
     // that a fetch in the selected project would actually consult.
-    _ = env.swapRemove("GIT_CONFIG");
+    _ = query.swapRemove("GIT_CONFIG");
     // Guarantee a match so stderr tracing and a failed query are unambiguous.
     const transport_pattern = if (local)
         "^(protocol(\\.file)?\\.allow|praxis\\.transportprobe)$"
     else
         "^(url|http|https|credential|protocol|transfer|ssh)\\." ++
             "|^core\\.(sshcommand|gitproxy|askpass)$|^praxis\\.transportprobe$";
-    const records = captureGit(allocator, io, &env, writer, &.{
+    const records = captureGit(allocator, io, &query, writer, &.{
         "-C",              config_source, "-c", "praxis.transportprobe=1",
         "config",          "--includes",  "-z", "--get-regexp",
         transport_pattern,
@@ -408,7 +409,8 @@ fn buildFetchEnv(
     };
     defer allocator.free(records);
 
-    try tools.isolateConfig(&env);
+    var env = try stage.clone(allocator);
+    errdefer env.deinit();
     // Helpers run only during fetch and need their caller-relative settings.
     if (!local) {
         if (git_env.get("XDG_CONFIG_HOME")) |xdg| {
@@ -417,7 +419,7 @@ fn buildFetchEnv(
             _ = env.swapRemove("XDG_CONFIG_HOME");
         }
     }
-    var count: usize = 0;
+    var count = try tools.configSize(&env);
     var entries = std.mem.tokenizeScalar(u8, records, 0);
     while (entries.next()) |record| {
         const newline = std.mem.indexOfScalar(u8, record, '\n');
@@ -573,20 +575,21 @@ fn restrictToMirror(
     try env.put("GIT_ALLOW_PROTOCOL", "file");
 }
 
-fn fetchAccess(
+fn stageEnvironment(
     allocator: std.mem.Allocator,
     io: std.Io,
     caller: AuditorGit,
-    fetch: *std.process.Environ.Map,
     writer: *Writer,
-) !void {
-    var query = try caller.env.clone(allocator);
-    defer query.deinit();
-    _ = query.swapRemove("GIT_CONFIG");
+) !std.process.Environ.Map {
+    var stage = try caller.env.clone(allocator);
+    errdefer stage.deinit();
+    _ = stage.swapRemove("GIT_CONFIG");
     const get = runCapture;
-    const keys = try get(allocator, io, &query, writer, &tools.directory_query, config_bytes_max);
+    const keys = try get(allocator, io, &stage, writer, &tools.directory_query, config_bytes_max);
     defer allocator.free(keys);
-    try tools.directoryPolicy(io, fetch, keys, caller.scratch);
+    try tools.isolateConfig(&stage);
+    try tools.directoryPolicy(io, &stage, keys, caller.scratch);
+    return stage;
 }
 
 const Transfer = struct { project: Text, stage: Text, source: Text, revision: Text };
@@ -598,14 +601,14 @@ fn populateAuditorStage(
     writer: *Writer,
     transfer: Transfer,
 ) !void {
-    var private = try privateEnvironment(allocator, caller.env);
+    var private = try stageEnvironment(allocator, io, caller, writer);
     defer private.deinit();
     const init_out = try runCapture(allocator, io, &private, writer, &.{
         "init", "--quiet", "--object-format=sha1", "--template=", transfer.stage,
     }, 4096);
     allocator.free(init_out);
 
-    try fetchRevision(allocator, io, caller, writer, transfer);
+    try fetchRevision(allocator, io, caller.env, &private, writer, transfer);
 
     const checkout_out = try runCapture(allocator, io, &private, writer, &.{
         "-C",
@@ -621,8 +624,7 @@ fn populateAuditorStage(
     }, 4096);
     allocator.free(checkout_out);
 
-    const staged = AuditorGit{ .env = &private, .scratch = caller.scratch };
-    if (!try isVerifiedCleanCheckout(allocator, io, staged, transfer.stage, transfer.revision)) {
+    if (!try isVerifiedCleanCheckout(allocator, io, caller, transfer.stage, transfer.revision)) {
         try writer.writeAll("TigerStyle auditor revision mismatch.\n");
         return error.AuditorRevisionMismatch;
     }
@@ -631,25 +633,24 @@ fn populateAuditorStage(
 fn fetchRevision(
     allocator: std.mem.Allocator,
     io: std.Io,
-    caller: AuditorGit,
+    env: *const std.process.Environ.Map,
+    stage: *const std.process.Environ.Map,
     writer: *Writer,
     transfer: Transfer,
 ) !void {
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    const env = caller.env;
     const local = std.fs.path.isAbsolute(transfer.source);
-    var fetch = try buildFetchEnv(arena, io, env, transfer.project, writer, local);
-    if (local) try restrictToMirror(arena, io, &fetch, writer, transfer.stage);
-    try fetchAccess(arena, io, caller, &fetch, writer);
+    var fetch = try buildFetchEnv(arena, io, env, stage, transfer.project, writer, local);
 
-    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, transfer.stage, arena);
-    const selected = if (local) null else env.get("PROTEAN_QUALIFICATION_GIT_SOURCE");
+    const selected = env.get("PROTEAN_QUALIFICATION_GIT_SOURCE");
     const root = if (selected) |dir|
         try transportRoot(arena, io, env, writer, dir)
     else
         transfer.project;
+    if (local) try restrictToMirror(arena, io, &fetch, writer, transfer.stage);
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, transfer.stage, arena);
     _ = try runCapture(arena, io, &fetch, writer, &.{
         "-C",
         root,
@@ -975,7 +976,10 @@ test "fetch configuration defaults to the selected checkout and honors an explic
     try std.testing.expectEqualStrings(repo.mirror, selected);
     _ = env.swapRemove("XDG_CONFIG_HOME");
     try env.put("GIT_TRACE", "1");
-    var empty = try buildFetchEnv(alloc, io, &env, selected, &out.writer, false);
+    const git = AuditorGit{ .env = &env, .scratch = root };
+    var stage = try stageEnvironment(alloc, io, git, &out.writer);
+    defer stage.deinit();
+    var empty = try buildFetchEnv(alloc, io, &env, &stage, selected, &out.writer, false);
     defer empty.deinit();
     try std.testing.expectEqualStrings("0", empty.get("GIT_CONFIG_COUNT").?);
     try std.testing.expect(empty.get("XDG_CONFIG_HOME") == null);
@@ -985,7 +989,7 @@ test "fetch configuration defaults to the selected checkout and honors an explic
     try env.put("GIT_CONFIG", "/dev/null");
     try env.put("XDG_CONFIG_HOME", "helpers");
     try anchorEnvironment(io, &env, root);
-    var fetch = try buildFetchEnv(alloc, io, &env, selected, &out.writer, false);
+    var fetch = try buildFetchEnv(alloc, io, &env, &stage, selected, &out.writer, false);
     defer fetch.deinit();
     const helpers = try std.fs.path.join(alloc, &.{ root, "helpers" });
     defer alloc.free(helpers);
@@ -995,12 +999,24 @@ test "fetch configuration defaults to the selected checkout and honors an explic
     try std.testing.expectEqualStrings("protocol.file.allow", fetch.get("GIT_CONFIG_KEY_0").?);
     try std.testing.expectEqualStrings("always", fetch.get("GIT_CONFIG_VALUE_0").?);
     try env.put("PROTEAN_QUALIFICATION_GIT_SOURCE", selected);
-    var explicit = try buildFetchEnv(alloc, io, &env, "/absent", &out.writer, false);
+    try tools.configPair(&env, 0, "safe.directory", selected);
+    try tools.configCount(&env, 1);
+    var shared = try stageEnvironment(alloc, io, git, &out.writer);
+    defer shared.deinit();
+    const equal = std.testing.expectEqualStrings;
+    try equal("1", shared.get("GIT_CONFIG_COUNT").?);
+    try equal("safe.directory", shared.get("GIT_CONFIG_KEY_0").?);
+    try equal(selected, shared.get("GIT_CONFIG_VALUE_0").?);
+    var explicit = try buildFetchEnv(alloc, io, &env, &shared, "/absent", &out.writer, false);
     defer explicit.deinit();
-    try std.testing.expectEqualStrings("always", explicit.get("GIT_CONFIG_VALUE_0").?);
+    try equal("2", explicit.get("GIT_CONFIG_COUNT").?);
+    try equal("safe.directory", explicit.get("GIT_CONFIG_KEY_0").?);
+    try equal(selected, explicit.get("GIT_CONFIG_VALUE_0").?);
+    try equal("protocol.file.allow", explicit.get("GIT_CONFIG_KEY_1").?);
+    try equal("always", explicit.get("GIT_CONFIG_VALUE_1").?);
     try env.put("PROTEAN_QUALIFICATION_GIT_SOURCE", "/dev/null/not-a-directory");
     const fetch_env = buildFetchEnv;
-    const invalid = fetch_env(alloc, io, &env, selected, &out.writer, false);
+    const invalid = fetch_env(alloc, io, &env, &shared, selected, &out.writer, false);
     try std.testing.expectError(error.GitConfigFailed, invalid);
     try std.testing.expect(std.mem.find(u8, out.written(), "/dev/null/not-a-directory") != null);
 }
@@ -1095,7 +1111,7 @@ test "missing metadata is a miss but an unavailable Git is an operational failur
     const unavailable = error.ExecutableNotFound;
     try std.testing.expectError(unavailable, verify(alloc, io, git, root, auditor_revision));
     try std.testing.expectError(unavailable, resolveRepoRoot(alloc, io, &env, &out.writer, root));
-    const fetch = buildFetchEnv(alloc, io, &env, root, &out.writer, false);
+    const fetch = buildFetchEnv(alloc, io, &env, &env, root, &out.writer, false);
     try std.testing.expectError(unavailable, fetch);
 }
 

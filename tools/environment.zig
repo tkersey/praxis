@@ -71,11 +71,15 @@ pub const directory_query = [_]Text{
 
 pub const AuditorGit = struct { env: *const Map, scratch: Text };
 
+pub fn configSize(env: *const Map) !usize {
+    return std.fmt.parseInt(usize, env.get("GIT_CONFIG_COUNT") orelse "0", 10);
+}
+
 pub fn directoryPolicy(io: std.Io, env: *Map, records: Text, scratch: ?Text) !void {
     var settings = std.Io.Writer.Allocating.init(env.allocator);
     defer settings.deinit();
     var fields = std.mem.tokenizeScalar(u8, records, 0);
-    const start = try std.fmt.parseInt(usize, env.get("GIT_CONFIG_COUNT") orelse "0", 10);
+    const start = try configSize(env);
     var count = start;
     while (fields.next()) |scope| {
         const record = fields.next() orelse return error.InvalidConfig;

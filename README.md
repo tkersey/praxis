@@ -352,7 +352,7 @@ Relative tool paths use the repository root where you run the tool. Choose a tem
 
 When the command exits, a helper may still be forwarding output. The worker allows two seconds for captured pipes to close. If it must close them by stopping the group, the run cannot supply a sample. On cancellation the worker sends TERM once, drains both streams for up to two seconds and keeps the last 320 bytes of Git diagnostics. Repeated interrupts do not renew that interval. Suspending the foreground job with Ctrl-Z can leave its separate command running. To interrupt a run, use Ctrl-C.
 
-The launcher checks for cancellation after the worker has removed scratch and exited successfully. Only then does it write the report. Delivery can block or fail after writing some bytes. Use a sample only if the command exits successfully.
+If scratch removal fails, the worker reports the path and cleanup error along with any sample failure. The launcher checks for cancellation after the worker has removed scratch and exited successfully. Only then does it write the report. Delivery can block or fail after writing some bytes. Use a sample only if the command exits successfully.
 
 After timing, the verifier scans the original word once per classifier. It checks the family dimensions, first answer and total accepted across the round-robin trials. Two wrong answers can cancel in that total. The independent context tests compare individual selectors.
 

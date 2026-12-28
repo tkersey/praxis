@@ -62,7 +62,9 @@ auditor. A partial clone with missing objects fails without fetching them.
 When using `--build-file` from another directory, specify compiler, cache and
 local mirror paths relative to the directory you invoke Zig from. For a local
 mirror or an online fetch, Git reads transport settings in the selected project
-unless you set `PROTEAN_QUALIFICATION_GIT_SOURCE`. Online fetches resolve
+unless you set `PROTEAN_QUALIFICATION_GIT_SOURCE`. An empty value selects
+the invocation directory, following Git’s `-C ""` behavior. Both mirror and
+online fetches stop if Git refuses the selected repository. Online fetches resolve
 relative transports from that worktree's root, or from the selected directory
 for a bare repository or plain directory. Git writes fetched objects and
 refs into a separate staging repository. A `GIT_CONFIG` override specific
@@ -84,6 +86,8 @@ Shared checkouts require Git’s normal approval.
 A repository cannot grant itself access through its
 own configuration. During checkout verification and acquisition, the runner
 keeps file-based directory approvals separate from command overrides.
+The distinction matters throughout staging. A Git helper reading a local
+mirror may see different approvals than the command checking out the files.
 This applies even when a URL rewrite selects a local repository.
 
 The compiler launcher runs in the project with the caller’s Git configuration
@@ -103,8 +107,10 @@ repository overrides removed.
 
 For a foreground audit, the fetch group takes the controlling terminal
 before Git starts so even an immediate prompt can read it. The runner
-restores the original group if the fetch still owns the terminal. A direct
-audit started with `nohup` can outlive the shell that launched it.
+relays a terminal stop to the shell job. After `fg`, the prompt can read
+again. The runner restores the original group if the fetch still owns a live
+terminal. A direct audit started with `nohup` can outlive the shell that
+launched it.
 
 The runner waits for command groups to stop before releasing their files.
 It buffers output until cleanup. A cleanup error makes the audit fail.
