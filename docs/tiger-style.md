@@ -59,22 +59,25 @@ checkout containing the pinned commit) to run the gate completely offline from
 the verified local cache.
 
 When using `--build-file` from another directory, specify compiler, cache and
-local mirror paths relative to the directory you invoke Zig from. On a cache
-miss, Git reads transport settings from the selected project unless you set
-`PROTEAN_QUALIFICATION_GIT_SOURCE`. The query reads the configuration that
-Git fetch uses in that checkout. A `GIT_CONFIG` override specific to
-`git config` cannot redirect it.
+local mirror paths relative to the directory you invoke Zig from. For a local
+mirror or an online fetch, Git reads transport settings in the selected project
+unless you set `PROTEAN_QUALIFICATION_GIT_SOURCE`. A `GIT_CONFIG` override
+specific to `git config` cannot redirect the query.
 
-For an explicit local mirror, the runner checks `GIT_ALLOW_PROTOCOL` if set.
-Otherwise the selected Git tests file access against the empty staging
-repository with the caller’s protocol settings and no URL rewrites.
-The mirror fetch and its children can use only local files.
+An explicit mirror takes precedence over the cache. The runner honors
+`GIT_ALLOW_PROTOCOL` if set. Otherwise Git tests file access in an empty
+staging repository using the selected project's protocol settings without
+URL rewrites. Only local files are available to the mirror fetch and its
+children. Online acquisition can publish a verified checkout to the cache.
+If another process publishes first, the runner verifies that checkout before
+using it.
 
 The compiler launcher runs in the project with the caller’s Git configuration
 for both compilation steps. If the caller leaves `ZIG_LOCAL_CACHE_DIR` unset,
 the runner provides a temporary local cache. It builds the auditor tests without
 executing them, then runs the test binary with private Git settings. Some
-tests clear their environment before calling Git. A temporary copy of the
-Zig runner restores those settings and executes the selected Git for each call.
+tests clear their environment before calling Git. The test program sees only
+a temporary copy of the Zig runner on its search path. This entry restores
+private settings and the caller's helper path before executing the selected Git.
 The final audit runs Git directly with the caller’s configuration and
 repository overrides removed.

@@ -77,15 +77,31 @@ pub fn select(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Tool {
         try clean.put(key, entry.value_ptr.*);
     }
     try anchorPaths(&clean, cwd, &compiler_inputs);
+    try clean.put("PATH", try searchPath(arena, cwd, env));
+    return .{ .exe = try resolve(arena, io, env, name), .env = clean };
+}
+
+pub fn searchPath(arena: Allocator, cwd: Text, env: *const Map) !Text {
     var paths: std.ArrayList(Text) = .empty;
-    var exe: ?Text = null;
     var parts = std.mem.splitScalar(u8, env.get("PATH") orelse "/usr/bin:/bin", ':');
     while (parts.next()) |part| {
         const path = try anchored(arena, cwd, part);
         // Such a directory can select the tool but cannot be forwarded
         // as a single PATH entry to descendants.
         if (std.mem.findScalar(u8, path, ':') == null) try paths.append(arena, path);
-        if (exe != null) continue;
+    }
+    if (paths.items.len == 0) return "/dev/null";
+    return std.mem.join(arena, ":", paths.items);
+}
+
+// Resolve the executable against the original PATH before selecting a child
+// environment. In particular, a lookup does not need to clone that environment.
+pub fn resolve(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Text {
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    if (std.mem.findScalar(u8, name, '/') != null) return anchored(arena, cwd, name);
+    var parts = std.mem.splitScalar(u8, env.get("PATH") orelse "/usr/bin:/bin", ':');
+    while (parts.next()) |part| {
+        const path = try anchored(arena, cwd, part);
         const file = try std.fs.path.join(arena, &.{ path, name });
         const usable = executable(io, file) catch |err| switch (err) {
             error.FileNotFound,
@@ -99,12 +115,7 @@ pub fn select(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Tool {
             => continue,
             else => return err,
         };
-        if (usable) exe = file;
+        if (usable) return file;
     }
-    const path_list: Text = if (paths.items.len == 0)
-        "/dev/null"
-    else
-        try std.mem.join(arena, ":", paths.items);
-    try clean.put("PATH", path_list);
-    return .{ .exe = exe orelse return error.ExecutableNotFound, .env = clean };
+    return error.ExecutableNotFound;
 }

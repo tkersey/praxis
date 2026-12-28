@@ -38,7 +38,7 @@ pub const Lease = struct {
 pub fn prepare(init: std.process.Init, env: *Map) !Lease {
     const arena = init.arena.allocator();
     const io = init.io;
-    const git = try tools.select(arena, io, env, "git");
+    const git = try tools.resolve(arena, io, env, "git");
     const tmp = env.get("TMPDIR") orelse "";
     const parent = if (tmp.len == 0 or std.mem.findScalar(u8, tmp, ':') != null) "/tmp" else tmp;
     var nonce: [12]u8 = undefined;
@@ -50,36 +50,22 @@ pub fn prepare(init: std.process.Init, env: *Map) !Lease {
     const dir = try Dir.cwd().openDir(io, root, .{});
     defer dir.close(io);
 
-    const path = try forwardPath(init, root, env, git.env.get("PATH").?);
-    if (git.exe.len + 1 + path.len >= selection_bytes_max) return error.SelectionTooLong;
+    // A literal colon in the invocation directory cannot travel in PATH.
+    // Anchor relative entries through one alias, preserving symlink/.. semantics.
+    const cwd = try std.process.currentPathAlloc(io, arena);
+    const base = if (std.mem.findScalar(u8, cwd, ':') != null) blk: {
+        try dir.symLink(io, cwd, "cwd", .{ .is_directory = true });
+        break :blk try std.fs.path.join(arena, &.{ root, "cwd" });
+    } else cwd;
+    const path = try tools.searchPath(arena, base, env);
+    if (git.len + 1 + path.len >= selection_bytes_max) return error.SelectionTooLong;
     const exe = try std.process.executablePathAlloc(io, arena);
     try Dir.cwd().copyFile(exe, dir, "git", io, .{ .permissions = .fromMode(0o700) });
-    // A noexec mount must not let PATH search fall through to unisolated Git.
     try dir.access(io, "git", .{ .execute = true });
     try dir.writeFile(io, .{
         .sub_path = "selection",
-        .data = try std.mem.join(arena, "\x00", &.{ git.exe, path }),
+        .data = try std.mem.join(arena, "\x00", &.{ git, path }),
     });
     try env.put("PATH", path);
     return lease;
-}
-
-// A literal colon in the invocation directory cannot travel in PATH. Alias
-// just that directory so relative entries retain their order and symlink/.. semantics.
-fn forwardPath(init: std.process.Init, root: Text, env: *const Map, anchored: Text) !Text {
-    const arena = init.arena.allocator();
-    const cwd = try std.process.currentPathAlloc(init.io, arena);
-    if (std.mem.findScalar(u8, cwd, ':') == null) return anchored;
-    const raw = env.get("PATH") orelse return anchored;
-    const alias = try std.fs.path.join(arena, &.{ root, "cwd" });
-    var entries: std.ArrayList(Text) = .empty;
-    var parts = std.mem.splitScalar(u8, raw, ':');
-    var relative = false;
-    while (parts.next()) |part| {
-        if (!std.fs.path.isAbsolute(part)) relative = true;
-        try entries.append(arena, try tools.anchored(arena, alias, part));
-    }
-    if (!relative) return anchored;
-    try Dir.cwd().symLink(init.io, cwd, alias, .{ .is_directory = true });
-    return std.mem.join(arena, ":", entries.items);
 }

@@ -97,6 +97,17 @@ fn checkReferences(repo: *Repo, expected: checkout.Source, required: []const Tex
     try fails(error.BlobMismatch, checkout.verify(alloc, io, &repo.env, peer, required, null));
     _ = repo.env.swapRemove("GIT_WORK_TREE");
 
+    // Restoring command configuration for ignores must not let a clean peer
+    // hide a new untracked path in the selected checkout.
+    try repo.env.put("GIT_CONFIG_COUNT", "1");
+    try repo.env.put("GIT_CONFIG_KEY_0", "core.worktree");
+    try repo.env.put("GIT_CONFIG_VALUE_0", peer);
+    try write(dir, "untracked", "here");
+    try fails(error.DirtyCheckout, check(repo));
+    try dir.deleteFile(io, "untracked");
+    try std.testing.expectEqualDeep(expected, try check(repo));
+    _ = repo.env.swapRemove("GIT_CONFIG_COUNT");
+
     // A local replacement must not pair our commit with another tree.
     try repo.git(&.{ "rm", "-q", "empty" });
     try repo.commit();
@@ -171,6 +182,65 @@ test "only caller checkouts honor the selected global Git excludes" {
     try write(repo.dir, "input", "original");
     try write(repo.dir, "extra", "untracked");
     try fails(error.DirtyCheckout, check(&repo));
+}
+
+test "command excludes can reveal an output ignored by the repository" {
+    try checkCommandExcludes("local.o", false);
+}
+
+test "command excludes can ignore an output visible to the repository" {
+    try checkCommandExcludes("caller.o", true);
+}
+
+fn checkCommandExcludes(output: Text, ignored: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = try Repo.tmpDir();
+    defer tmp.cleanup();
+    var repo = try Repo.init(alloc, tmp.dir);
+    defer repo.dir.close(io);
+    try write(repo.dir, "input", "original");
+    try repo.git(&.{ "add", "input" });
+    try repo.commit();
+    try write(tmp.dir, "local", "local.o\n");
+    try write(tmp.dir, "caller", "caller.o\n");
+    try repo.git(&.{ "config", "core.excludesFile", "~/local" });
+    const clean = try check(&repo);
+    try write(repo.dir, output, "output");
+    const others = &.{ "ls-files", "--others", "--exclude-standard" };
+    try equal(if (ignored) output else "", try repo.read(others));
+
+    // Give Git and both verifiers the same environment. Only the caller follows
+    // the command override, whether supplied by numbered pairs or a parent git -c.
+    const env = &repo.git_tool.env;
+    try env.put("GIT_CONFIG_COUNT", "2");
+    try env.put("GIT_CONFIG_KEY_0", "core.excludesFile");
+    try env.put("GIT_CONFIG_VALUE_0", "~/local");
+    try env.put("GIT_CONFIG_KEY_1", "core.excludesFile");
+    try env.put("GIT_CONFIG_VALUE_1", "~/caller");
+    for ([_]bool{ false, true }) |parameters| {
+        if (parameters) {
+            _ = env.swapRemove("GIT_CONFIG_COUNT");
+            try env.put("GIT_CONFIG_PARAMETERS", "'core.excludesFile'='~/caller'");
+        }
+        try equal(if (ignored) "" else output, try repo.read(others));
+        const auditor = checkout.verifyAuditor(alloc, io, env, repo.cwd);
+        if (ignored) {
+            try fails(error.DirtyCheckout, auditor);
+        } else {
+            try std.testing.expectEqualDeep(clean, try auditor);
+        }
+        const modes = [_]?checkout.Measurement{ null, .{ .scratch = repo.root } };
+        for (modes) |mode| {
+            const caller = checkout.verify(alloc, io, env, repo.cwd, &.{"input"}, mode);
+            if (ignored) {
+                try std.testing.expectEqualDeep(clean, try caller);
+            } else {
+                try fails(error.DirtyCheckout, caller);
+            }
+        }
+    }
 }
 
 test "only auditor verification accepts the pinned VERSION link and its literal target" {

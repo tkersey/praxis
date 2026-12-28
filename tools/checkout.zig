@@ -58,6 +58,32 @@ const Repo = struct {
         return mem.trimEnd(u8, line, "\n");
     }
 
+    fn checkUntracked(self: *Repo, caller: ?*const std.process.Environ.Map) !void {
+        // Let Git resolve command overrides, includes and standard ignores.
+        // They can change file classification, never the root we just verified
+        // or the separate proof of the commit, index and physical files.
+        var scan = self.*;
+        if (caller) |env| {
+            scan.env = try self.env.clone(self.arena);
+            try scan.env.put("GIT_WORK_TREE", ".");
+            var it = env.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (mem.eql(u8, key, "GIT_CONFIG_PARAMETERS") or
+                    mem.eql(u8, key, "GIT_CONFIG_COUNT") or
+                    mem.startsWith(u8, key, "GIT_CONFIG_KEY_") or
+                    mem.startsWith(u8, key, "GIT_CONFIG_VALUE_"))
+                    try scan.env.put(key, entry.value_ptr.*);
+            }
+        }
+        const others = [_]Text{ "ls-files", "--others", "--exclude-standard", "-z" };
+        try scan.expectEmpty(&others, error.DirtyCheckout);
+        const query = others ++ .{ "--ignored", "--directory" };
+        const paths = try scan.git(&query, listing_bytes_max);
+        var ignored = mem.tokenizeScalar(u8, paths, 0);
+        while (ignored.next()) |path| _ = try self.entries(path);
+    }
+
     // Opening a name is insufficient on a case-insensitive volume. Even
     // .gitignore may resolve to a differently named file that ignores itself.
     fn entries(self: *Repo, path: Text) !Names {
@@ -171,14 +197,7 @@ fn verifyCheckout(
     const commit = try repo.oid("HEAD^{commit}");
     const tree = try repo.oid(try mem.concat(arena, u8, &.{ commit, "^{tree}" }));
 
-    // Ask only about untracked paths. Comparing raw bytes below needs no
-    // clean filters. Explicitly ignored build directories remain opaque.
-    const others = [_]Text{ "ls-files", "--others", "--exclude-standard", "-z" };
-    try repo.expectEmpty(&others, error.DirtyCheckout);
-    const ignored_query = others ++ .{ "--ignored", "--directory" };
-    const ignored_paths = try repo.git(&ignored_query, listing_bytes_max);
-    var ignored = mem.tokenizeScalar(u8, ignored_paths, 0);
-    while (ignored.next()) |path| _ = try repo.entries(path);
+    try repo.checkUntracked(if (kind == .caller) env else null);
 
     const snapshot = if (measurement) |m| m.snapshot else null;
     const copy = if (snapshot) |dest| try Dir.cwd().openDir(io, dest, .{}) else null;
