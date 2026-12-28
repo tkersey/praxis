@@ -32,6 +32,20 @@ For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection c
 
 `bench` writes deterministic JSON Lines. `test-lineage` checks them against [the versioned inventory](test/fixtures/boolean-v1.jsonl). Each runtime is shared by its cuts. A serialized cut costs 126 bytes. The simulation uses one u32 per raw state. Its first 64 entries supply the 256-byte entry map. The detached encoder costs 320 bytes including that map and one shared plan identity. The counts exclude build scratch, executable code, allocator overhead and host records. They measure representation size only.
 
+### Link independently supplied Boolean components
+
+`language.boolean.port(term, allowed)` emits a complete offer before either converter arrives. A recipient needs only this offer and the two converter records. Every field after the four ASCII version bytes occupies one byte.
+
+| Record | Fields in order |
+| --- | --- |
+| `PXP1` | Permission mask, then 16 demand masks in first-major order over 00, 01, 10, 11. Each demand selects one answer per reply. |
+| `PXC1` | Slot (0 or 1), answer to 0, answer to 1. |
+| `PXL1` | Complete `PXP1` record, two converter indices (4 means absent), reply (2 means absent). |
+
+Open the offer with `Linker.open` and pass the instance’s hole, nominal and component bytes to `fill`. The first fill exposes the exact menu for the other hole. An empty menu means that no second converter fits. A refused fill leaves the same choices available. After both fills, `respond` accepts a late bit and returns the answer. Repeating the same reply returns the saved answer. A different reply fails with `Conflict`. The consumer in `test/consumer/boolean_link.zig` supplies literal records and restores a partial assignment after destroying the original linker.
+
+Keep each linker at a stable address until all its handles expire. Opening or restoring creates fresh binders. Passing an existing nominal from the same live linker shares only the nominal. `freeze` copies values, and `restore` checks them against a trusted offer supplied separately from the saved bytes. Saved assignments are inert and copyable. They carry no identity or permission to settle live work.
+
 ## What changes when two choices can run in sequence?
 
 `zig build test-context` includes packet 0 of *Least adequate context for an adaptive computation* (2.0, 26 December 2026). A caller can decrement a counter once after the first four returns (A) or twice after all twelve (B). Across 4,096 histories, each alternative alone needs 12 classes. A one-time choice between them needs 16. Keeping both options and adding the right to try A and then B needs 19. The test derives a one-bit supplement for the three ambiguous classes and checks what happens if its source disappears.

@@ -117,3 +117,7 @@ test "§7.1 a saved prefix supports either late selector in the declared order" 
     buf[buf.len - 1] ^= 1;
     try fails(error.BadDigest, context.Late.restore(plan, saved));
 }
+
+test {
+    _ = @import("boolean_link.zig");
+}
