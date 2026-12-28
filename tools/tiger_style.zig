@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !u8 {
     const allocator = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     try private_git.enter(init, argv);
-    var stderr_writer = std.Io.File.stderr().writer(init.io, &.{});
+    var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &.{});
     const stderr = &stderr_writer.interface;
 
     const options = parseOptions(argv) catch |err| {
