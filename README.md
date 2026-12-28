@@ -290,7 +290,9 @@ Use `run.context.Guest.start` with the admitted program, a Boolean input and cap
 
 This path executes the literal blocks in memory. It has no external effects, portable encoding, host callbacks or specialization. Discarding a suspended run needs no outside cleanup.
 
-The checked program and each guest need one contiguous allocation apiece. Admission also uses temporary storage to check the slots. With a shared fixed buffer, release guests in reverse order and then release the program. Each release restores the previous buffer position, including any padding. A failed admission or start leaves the buffer at its original position.
+The checked program and each guest need one contiguous allocation apiece. Admission also uses temporary storage to check the slots. Each reservation, including padding, is limited to `maxInt(usize) / 4` bytes to leave room for allocator growth. Larger requests return `OutOfMemory`. For a thread-safe fixed buffer, the reservation plus the buffer length must also fit in `usize` because another allocation can advance the cursor.
+
+When sharing a fixed buffer, serialize allocations and release guests in reverse order before releasing the program. Each release restores the previous buffer position, including any padding. A failed admission or start leaves the buffer at its original position.
 
 ### Let the guest choose an operation
 

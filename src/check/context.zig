@@ -14,12 +14,14 @@ pub fn reserve(alloc: Allocator, slices: anytype) ![]u8 {
         const size = std.math.mul(usize, @sizeOf(T), part[1]) catch return error.OutOfMemory;
         bytes = std.math.add(usize, bytes, size) catch return error.OutOfMemory;
     }
-    const v = alloc.vtable;
-    if (v.alloc == Fixed.alloc and v.resize == Fixed.resize and
-        v.remap == Fixed.remap and v.free == Fixed.free)
-    {
+    const max = std.math.maxInt(usize);
+    if (bytes > max / 4) return error.OutOfMemory;
+    var empty = Fixed.init(&.{});
+    const request = alloc.vtable.alloc;
+    if (request == Fixed.alloc or request == empty.threadSafeAllocator().vtable.alloc) {
         const space: *Fixed = @ptrCast(@alignCast(alloc.ptr));
-        if (bytes > space.buffer.len - space.end_index) return error.OutOfMemory;
+        const latest = if (request == Fixed.alloc) space.end_index else space.buffer.len;
+        if (bytes > max - latest) return error.OutOfMemory;
     }
     const memory = try alloc.alloc(u8, bytes);
     errdefer alloc.free(memory);

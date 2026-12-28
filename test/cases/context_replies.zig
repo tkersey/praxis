@@ -225,17 +225,37 @@ test "§10.3 rejected blocks and failed starts restore the caller's mark" {
     }
 }
 
-test "§10.3 an impossible run cannot wrap the end of an occupied buffer" {
+test "§10.3 an impossible run leaves occupied storage reusable" {
     const program = try Checked.admit(alloc, source, .{});
     defer program.deinit();
-    var data: [4096]u8 = undefined;
-    var space = std.heap.FixedBufferAllocator.init(&data);
-    const a = space.allocator();
-    const prefix = try a.alloc(u8, 2048);
-    @memset(prefix, 0xa1);
-    var capacity = small;
-    capacity.values = (std.math.maxInt(usize) - 1024) / (2 * @sizeOf(usize));
-    try fails(error.OutOfMemory, Dialog.start(a, program, true, &names, capacity));
-    try equal(prefix.len, space.end_index);
-    try expect(std.mem.allEqual(u8, prefix, 0xa1));
+    const max = std.math.maxInt(usize);
+    var data: [8192]u8 align(16) = undefined;
+    for ([_]usize{ 1024, 2048, 3072 }) |used| {
+        var space = std.heap.FixedBufferAllocator.init(&data);
+        const prefix = try space.allocator().alloc(u8, used);
+        @memset(prefix, 0xa1);
+        {
+            var arena = std.heap.ArenaAllocator.init(space.allocator());
+            defer arena.deinit();
+            const variants = [_]std.mem.Allocator{
+                space.allocator(),
+                space.threadSafeAllocator(),
+                arena.allocator(),
+            };
+            for (variants) |a| {
+                for ([_]usize{ max / 4, max / 4 * 3, max - used / 2, max }) |bytes| {
+                    var capacity = small;
+                    capacity.values = bytes / (2 * @sizeOf(usize));
+                    try fails(error.OutOfMemory, Dialog.start(a, program, true, &names, capacity));
+                    try equal(used, space.end_index);
+                    try expect(std.mem.allEqual(u8, prefix, 0xa1));
+                }
+                const guest = try Dialog.start(a, program, true, &names, small);
+                _ = try blocked(guest);
+                guest.deinit();
+            }
+        }
+        try equal(used, space.end_index);
+        try expect(std.mem.allEqual(u8, prefix, 0xa1));
+    }
 }
