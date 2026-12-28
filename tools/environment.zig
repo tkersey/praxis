@@ -33,6 +33,19 @@ pub fn anchored(arena: Allocator, cwd: Text, path: Text) !Text {
 
 pub const Tool = struct { exe: Text, env: Map };
 
+pub const compiler_inputs = [_]Text{ "ZIG_LIB_DIR", "ZIG_LIBC" };
+pub const caches = [_]Text{ "ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_PKG_DIR" };
+
+pub fn anchorPaths(env: *Map, cwd: Text, names: []const Text) !void {
+    for (names) |name| {
+        const path = env.get(name) orelse continue;
+        if (path.len == 0 or std.fs.path.isAbsolute(path)) continue;
+        const absolute = try anchored(env.allocator, cwd, path);
+        defer env.allocator.free(absolute);
+        try env.put(name, absolute);
+    }
+}
+
 fn executable(io: std.Io, file: Text) !bool {
     try std.Io.Dir.accessAbsolute(io, file, .{ .execute = true });
     return (try std.Io.Dir.cwd().statFile(io, file, .{})).kind == .file;
@@ -43,18 +56,13 @@ pub fn select(arena: Allocator, io: std.Io, env: *const Map, name: Text) !Tool {
     const cwd = try std.process.currentPathAlloc(io, arena);
     var clean = Map.init(arena);
     var it = env.iterator();
-    while (it.next()) |entry| {
+    entries: while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         if (std.ascii.startsWithIgnoreCase(key, "GIT_")) continue;
-        if (std.ascii.eqlIgnoreCase(key, "ZIG_LOCAL_CACHE_DIR") or
-            std.ascii.eqlIgnoreCase(key, "ZIG_GLOBAL_CACHE_DIR") or
-            std.ascii.eqlIgnoreCase(key, "ZIG_LOCAL_PKG_DIR")) continue;
-        var value: Text = entry.value_ptr.*;
-        if (value.len != 0 and
-            (std.mem.eql(u8, key, "ZIG_LIB_DIR") or std.mem.eql(u8, key, "ZIG_LIBC")))
-            value = try anchored(arena, cwd, value);
-        try clean.put(key, value);
+        for (caches) |cache| if (std.ascii.eqlIgnoreCase(key, cache)) continue :entries;
+        try clean.put(key, entry.value_ptr.*);
     }
+    try anchorPaths(&clean, cwd, &compiler_inputs);
     var paths: std.ArrayList(Text) = .empty;
     var exe: ?Text = null;
     var parts = std.mem.splitScalar(u8, env.get("PATH") orelse "/usr/bin:/bin", ':');

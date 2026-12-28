@@ -69,21 +69,23 @@ pub fn main(init: std.process.Init) !u8 {
 
     var git_env = try sanitizeGitEnv(allocator, init.environ_map);
     defer git_env.deinit();
+    const arena = init.arena.allocator();
+    try anchorEnvironment(&git_env, try std.process.currentPathAlloc(init.io, arena));
 
     const repo_root = try resolveRepoRoot(allocator, init.io, &git_env, stderr, options.source);
     defer allocator.free(repo_root);
 
-    var auditor = try acquireAuditor(
+    var auditor = try acquireAuditorRevision(
         allocator,
         init.io,
-        init.environ_map,
         &git_env,
+        repo_root,
         stderr,
         options.offline,
+        auditor_revision,
     );
     defer auditor.deinit(allocator, init.io);
 
-    const arena = init.arena.allocator();
     const main_path = try std.fs.path.join(arena, &.{ auditor.path, "tools/tiger_style/main.zig" });
     const auditor_main = try std.Io.Dir.cwd().realPathFileAlloc(init.io, main_path, arena);
     const zig_exe = try prepareCompiler(arena, init.io, &git_env);
@@ -94,8 +96,9 @@ pub fn main(init: std.process.Init) !u8 {
     );
     // The auditor's self-tests create private commits. They must run with
     // just Git, even when the user's normal commits require a signing tool.
-    try isolateConfig(&git_env);
-    if (!try runChildStreaming(allocator, init.io, options.scratch, &git_env, &.{
+    var test_env = try privateEnvironment(allocator, &git_env);
+    defer test_env.deinit();
+    if (!try runChildStreaming(allocator, init.io, options.scratch, &test_env, &.{
         zig_exe, "test", auditor_main,
     })) return 2;
 
@@ -156,6 +159,15 @@ fn resolveZigExecutable(env: *const std.process.Environ.Map) []const u8 {
     return "zig";
 }
 
+fn anchorEnvironment(env: *std.process.Environ.Map, cwd: []const u8) !void {
+    try tools.anchorPaths(env, cwd, &tools.compiler_inputs);
+    try tools.anchorPaths(env, cwd, &tools.caches);
+    try tools.anchorPaths(env, cwd, &.{
+        "HOME",       "TMPDIR",            "XDG_CACHE_HOME",    "XDG_CONFIG_HOME",
+        "GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL",
+    });
+}
+
 fn prepareCompiler(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -200,45 +212,27 @@ fn resolveRepoRoot(
         4096,
     );
     defer allocator.free(out);
-    return allocator.dupe(u8, std.mem.trim(u8, out, " \t\r\n"));
-}
-
-fn acquireAuditor(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    raw_env: *const std.process.Environ.Map,
-    git_env: *const std.process.Environ.Map,
-    writer: anytype,
-    offline: bool,
-) !AuditorCheckout {
-    return acquireAuditorRevision(
-        allocator,
-        io,
-        raw_env,
-        git_env,
-        writer,
-        offline,
-        auditor_revision,
-    );
+    const root = std.mem.cutSuffix(u8, out, "\n") orelse return error.InvalidRoot;
+    if (!std.fs.path.isAbsolute(root)) return error.InvalidRoot;
+    return allocator.dupe(u8, root);
 }
 
 fn acquireAuditorRevision(
     allocator: std.mem.Allocator,
     io: std.Io,
-    raw_env: *const std.process.Environ.Map,
     git_env: *const std.process.Environ.Map,
+    repo_root: []const u8,
     writer: anytype,
     offline: bool,
     expected_revision: []const u8,
 ) !AuditorCheckout {
-    if (raw_env.get("TIGER_STYLE_AUDITOR_DIR")) |local_source| {
+    if (git_env.get("TIGER_STYLE_AUDITOR_DIR")) |local_source| {
         if (local_source.len > 0) {
             // Resolve relative mirrors against caller CWD before git runs with -C stage_dir.
             const resolved = try std.Io.Dir.cwd().realPathFileAlloc(io, local_source, allocator);
             defer allocator.free(resolved);
-            var local_env = try git_env.clone(allocator);
+            var local_env = try privateEnvironment(allocator, git_env);
             defer local_env.deinit();
-            try isolateConfig(&local_env);
             try local_env.put("GIT_ALLOW_PROTOCOL", "file");
             return exportVerifiedCheckout(
                 allocator,
@@ -252,7 +246,7 @@ fn acquireAuditorRevision(
         }
     }
 
-    const cache_path = try resolveCachePath(allocator, raw_env, expected_revision);
+    const cache_path = try resolveCachePath(allocator, git_env, expected_revision);
     defer if (cache_path) |p| allocator.free(p);
 
     if (cache_path) |cached| {
@@ -269,7 +263,7 @@ fn acquireAuditorRevision(
         return error.OfflineAuditorCacheMissing;
     }
 
-    var fetch_env = try buildFetchEnv(allocator, io, git_env, raw_env);
+    var fetch_env = try buildFetchEnv(allocator, io, git_env, repo_root);
     defer fetch_env.deinit();
     return exportVerifiedCheckout(
         allocator,
@@ -311,9 +305,20 @@ fn resolveCachePath(
     return null;
 }
 
+fn privateEnvironment(
+    allocator: std.mem.Allocator,
+    caller: *const std.process.Environ.Map,
+) !std.process.Environ.Map {
+    var private = try caller.clone(allocator);
+    errdefer private.deinit();
+    try isolateConfig(&private);
+    return private;
+}
+
 fn isolateConfig(env: *std.process.Environ.Map) !void {
     const keys = [_][]const u8{
-        "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
+        "GIT_CONFIG",       "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
+        "GIT_TEMPLATE_DIR",
     };
     for (keys) |key| _ = env.swapRemove(key);
     try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
@@ -324,11 +329,9 @@ fn buildFetchEnv(
     allocator: std.mem.Allocator,
     io: std.Io,
     git_env: *const std.process.Environ.Map,
-    raw_env: *const std.process.Environ.Map,
+    repo_root: []const u8,
 ) !std.process.Environ.Map {
-    var env = try git_env.clone(allocator);
-    errdefer env.deinit();
-    const config_source = raw_env.get("PROTEAN_QUALIFICATION_GIT_SOURCE") orelse ".";
+    const config_source = git_env.get("PROTEAN_QUALIFICATION_GIT_SOURCE") orelse repo_root;
     const transport_pattern =
         "^(url|http|https|credential|protocol|transfer)\\.|^core\\.(sshcommand|gitproxy|askpass)$";
     const transport_res = try std.process.run(allocator, io, .{
@@ -349,10 +352,15 @@ fn buildFetchEnv(
     defer allocator.free(transport_res.stdout);
     defer allocator.free(transport_res.stderr);
 
-    try isolateConfig(&env);
-
+    if (transport_res.term != .exited or transport_res.term.exited > 1)
+        return error.GitConfigFailed;
+    if (transport_res.term.exited == 1 and
+        (transport_res.stdout.len != 0 or transport_res.stderr.len != 0))
+        return error.GitConfigFailed;
+    var env = try privateEnvironment(allocator, git_env);
+    errdefer env.deinit();
     var count: usize = 0;
-    if (transport_res.term == .exited and transport_res.term.exited == 0) {
+    if (transport_res.term.exited == 0) {
         var entries = std.mem.splitScalar(u8, transport_res.stdout, 0);
         while (entries.next()) |record| {
             if (record.len == 0) continue;
@@ -405,7 +413,8 @@ fn exportVerifiedCheckout(
     expected_revision: []const u8,
     cache_destination: ?[]const u8,
 ) !AuditorCheckout {
-    const tmp_root = env.get("TMPDIR") orelse "/tmp";
+    const tmp = env.get("TMPDIR") orelse "";
+    const tmp_root = if (tmp.len == 0) "/tmp" else tmp;
     var random: [8]u8 = undefined;
     io.random(&random);
     const suffix = std.fmt.bytesToHex(random, .lower);
@@ -625,6 +634,35 @@ test "sanitizeGitEnv strips override variables and disables replace objects" {
     try std.testing.expectEqualStrings("/usr/bin", sanitized.get("PATH").?);
 }
 
+test "compiler paths keep their caller context and only private Git work drops config" {
+    const alloc = std.testing.allocator;
+    var caller = std.process.Environ.Map.init(alloc);
+    defer caller.deinit();
+    try caller.put("ZIG_LIB_DIR", "link/../lib");
+    try caller.put("ZIG_LIBC", "libc.txt");
+    try caller.put("ZIG_LOCAL_CACHE_DIR", "../cache");
+    try caller.put("ZIG_GLOBAL_CACHE_DIR", "/shared");
+    try caller.put("GIT_CONFIG_GLOBAL", "config");
+    try caller.put("GIT_CONFIG_COUNT", "1");
+    try caller.put("GIT_CONFIG_KEY_0", "core.bigFileThreshold");
+    try caller.put("GIT_CONFIG_VALUE_0", "1");
+    try anchorEnvironment(&caller, "/work");
+    var private = try privateEnvironment(alloc, &caller);
+    defer private.deinit();
+
+    const equal = std.testing.expectEqualStrings;
+    for ([_]*const std.process.Environ.Map{ &caller, &private }) |env| {
+        try equal("/work/link/../lib", env.get("ZIG_LIB_DIR").?);
+        try equal("/work/libc.txt", env.get("ZIG_LIBC").?);
+        try equal("/work/../cache", env.get("ZIG_LOCAL_CACHE_DIR").?);
+        try equal("/shared", env.get("ZIG_GLOBAL_CACHE_DIR").?);
+    }
+    try equal("/work/config", caller.get("GIT_CONFIG_GLOBAL").?);
+    try equal("1", caller.get("GIT_CONFIG_COUNT").?);
+    try equal("/dev/null", private.get("GIT_CONFIG_GLOBAL").?);
+    try std.testing.expect(private.get("GIT_CONFIG_COUNT") == null);
+}
+
 fn testScratch() !std.testing.TmpDir {
     const tmp = std.testing.environ.getPosix("TMPDIR") orelse "/tmp";
     return @import("fixture.zig").tmpDirAt(if (tmp.len == 0) "/tmp" else tmp);
@@ -649,7 +687,15 @@ test "offline acquisition fails closed when cache is missing and exports local m
     defer output.deinit();
     try std.testing.expectError(
         error.OfflineAuditorCacheMissing,
-        acquireAuditor(std.testing.allocator, std.testing.io, &raw, &git_env, &output.writer, true),
+        acquireAuditorRevision(
+            std.testing.allocator,
+            std.testing.io,
+            &git_env,
+            ".",
+            &output.writer,
+            true,
+            auditor_revision,
+        ),
     );
 }
 
@@ -697,6 +743,38 @@ fn testSetupMirror(
     defer std.testing.allocator.free(sha_raw);
     const sha = try std.testing.allocator.dupe(u8, std.mem.trim(u8, sha_raw, " \t\r\n"));
     return .{ .mirror = mirror, .sha = sha };
+}
+
+test "fetch configuration defaults to the selected checkout and honors an explicit source" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try testScratch();
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    const repo = try testSetupMirror(&tmp, root, "selected ", &env, &out.writer);
+    defer alloc.free(repo.mirror);
+    defer alloc.free(repo.sha);
+    const selected = try resolveRepoRoot(alloc, io, &env, &out.writer, repo.mirror);
+    defer alloc.free(selected);
+    try std.testing.expectEqualStrings(repo.mirror, selected);
+    try testRunGit(&env, &out.writer, &.{
+        "git", "-C", selected, "config", "protocol.file.allow", "always",
+    });
+    var fetch = try buildFetchEnv(alloc, io, &env, selected);
+    defer fetch.deinit();
+    try std.testing.expectEqualStrings("protocol.file.allow", fetch.get("GIT_CONFIG_KEY_0").?);
+    try std.testing.expectEqualStrings("always", fetch.get("GIT_CONFIG_VALUE_0").?);
+    try env.put("PROTEAN_QUALIFICATION_GIT_SOURCE", selected);
+    var explicit = try buildFetchEnv(alloc, io, &env, "/absent");
+    defer explicit.deinit();
+    try std.testing.expectEqualStrings("always", explicit.get("GIT_CONFIG_VALUE_0").?);
+    try env.put("PROTEAN_QUALIFICATION_GIT_SOURCE", "/dev/null/not-a-directory");
+    try std.testing.expectError(error.GitConfigFailed, buildFetchEnv(alloc, io, &env, selected));
 }
 
 test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cache" {
@@ -796,15 +874,12 @@ test "relative local auditor mirror resolves against caller working directory" {
     );
     defer std.testing.allocator.free(relative);
     try std.testing.expect(!std.fs.path.isAbsolute(relative));
-    var raw = std.process.Environ.Map.init(std.testing.allocator);
-    defer raw.deinit();
-    try raw.put("TIGER_STYLE_AUDITOR_DIR", relative);
-    try raw.put("TMPDIR", tmp_path);
+    try env.put("TIGER_STYLE_AUDITOR_DIR", relative);
     var checkout = try acquireAuditorRevision(
         std.testing.allocator,
         std.testing.io,
-        &raw,
         &env,
+        ".",
         &out.writer,
         true,
         fixture.sha,

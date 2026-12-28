@@ -57,3 +57,10 @@ zig run tools/tiger_style.zig -- audit --head HEAD
 Pass `--offline` (or set `TIGER_STYLE_AUDITOR_DIR` to a local `skills-zig`
 checkout containing the pinned commit) to run the gate completely offline from
 the verified local cache.
+
+When using `--build-file` from another directory, specify compiler, cache and
+local mirror paths relative to the directory you invoke Zig from. On a cache
+miss, Git reads transport settings from the selected project unless you set
+`PROTEAN_QUALIFICATION_GIT_SOURCE`. The auditor creates its test commits with
+private Git settings. The final audit uses the caller’s Git configuration
+with repository overrides removed.
