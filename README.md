@@ -2,9 +2,11 @@
 
 An executable first slice of open computation in Zig 0.17.1. A caller can ask which components fit, choose one later, and resume with a reply that was unknown when the question was asked. The repository starts with a bounded Boolean language and a separate experiment with streams of arbitrary length.
 
+All first-party work in this implementation plan uses Zig, including build logic, test drivers, independent oracles and benchmarks. Prefer the standard library and the Zig build system. Use Git for repository evidence and Wasmtime for WASI execution. Any additional dependency needs a demonstrated requirement. Keep upstream commands and fixture names as data. Run those programs with their own toolchains in their own checkouts.
+
 ## Try it
 
-Use the exact compiler in `.zigversion`. No package downloads, credentials or external services are needed.
+Use the exact compiler in `.zigversion` and Git 2.36 or newer. The host tools target 64-bit x86 and Arm Linux and macOS with the system C library. WASI replay also needs Wasmtime (CI pins 52.0.1). Once installed, these checks run offline.
 
 ```sh
 zig build demo
@@ -13,7 +15,7 @@ zig build bench
 zig build wasm test-wasm
 ```
 
-The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Node with WASI preview 1. The native tests use `cmp` to compare the recorded inventory. Both `check` and `test` use Zig’s tokenizer to check import direction, including multiline imports, and compare case files with the registered suites.
+The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Wasmtime with only the generated fixture directory preopened. The native tests use Zig’s build system to compare the recorded inventory. Both `check` and `test` use Zig’s tokenizer to check import direction, including multiline imports, and compare case files with the registered suites.
 
 ## One program, four contracts
 
@@ -290,6 +292,73 @@ Scoped compilation uses a local 512-byte scratch buffer with the caller’s allo
 With Zig 0.17.1’s single-threaded `FixedBufferAllocator.allocator()`, emission, refinement, separator search and stream table construction temporarily reserve the unused part of the buffer. Raw machines and search blocks grow from the high end. Results grow from the low end. The frontier and proof limits apply to allocations inside this workspace. A failed attempt releases the reservation. Success returns the unused tail and keeps one allocation for the result, which can include intermediate table storage for streams. Release results in reverse order to recover the original capacity. Interleaving other live allocations can prevent recovery. Wrappers and thread-safe allocators use their own allocation and release behavior.
 
 Use each stream session from one caller at a time. All stream types in the module share one nonwrapping checkpoint counter. A checkpoint resumes only the session that issued it, once. Presenting another session’s checkpoint leaves the original reply cursor and ticket intact. During a persistent push, an allocator callback cannot seal, park or push the session. A failed allocation leaves it open with the prior history intact. Deinitialize only after all calls and callbacks have returned.
+
+## Compare the finite profile
+
+[Assumptions](test/reference/assumptions.v1.json) identify each observer and the independent checks. The [comparison inventory](test/reference/comparison.v1.json) names each caller, required observation, pinned reference fixture, command, current Praxis behavior and gap. All comparisons start open. An observed reference behavior needs an independent Praxis case before the comparison can close. Record the first diverging step, including what each participant could know, which options remained, the disposition of outstanding work and the cost already paid.
+
+Run `zig build test` for all local controls. The build checks the files in `test/cases` against its suite registry. Each control in the assumptions file names its fixture directly. The measurement manifest identifies the generator by the exact build command at the recorded commit.
+
+Use dedicated directories for Zig’s local cache, global cache and installed binaries. The format and source checks exclude these active outputs even inside a source tree. Keep source files out of those directories. If you switch to another custom cache, move the previous one outside the source tree first.
+
+From the repository root, run `zig build tools` followed by `zig-out/bin/praxis-reference` to check the inventory alone. To verify the exact commits and fixture paths, supply four clean checkouts in this order.
+
+```sh
+zig-out/bin/praxis-reference "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UPDATED"
+```
+
+Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. They disable Git transports during verification. A missing commit or tree must be available locally before you run the check. Git diagnostics abort verification because an unreadable directory can otherwise appear clean. The scan matches paths and ignore patterns case-sensitively on every volume. A file that Git can open as `.gitignore` must have that exact spelling. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `zig build test-tools` to exercise these checks in a temporary repository.
+
+Git resolves the caller’s standard ignores, including command overrides, when listing untracked and ignored files. Those overrides cannot select a different worktree or change the commit, index and file checks. Git still decides whether a shared checkout is trusted. The verifier keeps protected `safe.directory` settings separate from caller ignores and content filters. Private auditor fixtures use their own configuration. The final audit applies the caller’s classification rules to local objects.
+
+Each Git index, tree or ignored-path listing can occupy up to 16 MiB. The verifier drains staged-change and untracked-file lists without storing them. Across the directories it opens in one checkout, it examines at most 524,288 entries and retains up to 16 MiB of name bytes. Empty subdirectories count toward these limits. The import check accepts Zig files up to 16 MiB. Each reference manifest must be smaller than 1 MiB and the compiler pin smaller than 128 bytes.
+
+Verification requires both a successful Git exit and complete output. Once it observes exit, the verifier gives any remaining writers two seconds to close the pipes. It records up to 4 MiB of diagnostics per command. For a longer diagnostic it reports truncation and keeps the final 320 bytes. The measurement launcher accepts reports up to 16 MiB.
+
+Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Keep upstream tools and builds outside the Praxis build graph.
+
+### Prepare Kosmos for offline comparisons
+
+Export `KOSMOS_PACKAGES` and `ZIG_GLOBAL_CACHE_DIR` as separate, initially empty absolute directories outside the checkouts. Keep both for all runs. Use the inventory's Horos checkout for `HOROS` and two additional clean source directories for the historical evaluator.
+
+| Directory | Repository and commit | Expected Zig package ID in Kosmos |
+| --- | --- | --- |
+| `HISTORICAL_KOSMOS` | Kosmos `62279bce8e916e7fe613fe4575b3bc12e530596f` | `baseline_hash` in `build.zig` |
+| `HISTORICAL_HOROS` | Horos `d79310bb9a75f6693828ca2a4af0b6bacac8475a` | `horos_historical.hash` in `build.zig.zon` |
+
+From the pinned Kosmos root, use absolute source paths and Zig 0.17.1. Check each printed package ID against the corresponding row.
+
+```sh
+zig build prefetch-recovery -Dhoros-source="$HOROS" -p "$KOSMOS_PACKAGES"
+zig fetch "$HISTORICAL_KOSMOS"
+zig fetch "$HISTORICAL_HOROS"
+```
+
+`prefetch-recovery` installs the current Horos package. The two fetches populate `$ZIG_GLOBAL_CACHE_DIR/p` from local sources. Even with `--system "$KOSMOS_PACKAGES"`, Kosmos looks there for both historical archives when running `check-semantic-driver`, `check-semantics` and `check-ordinary-specialization`. A missing archive triggers a network fetch.
+
+### Prepare Protean
+
+For each Protean checkout use its documented native setup with the matching archives and SQLite. Its package inventory includes permissions. Use a fresh package directory with the normal 022 creation mask. For the runtime retention comparison, set `PROTEAN_PREVIOUS_RUNTIME` to the absolute path of a different, compatible prior executable.
+
+### Capture a benchmark sample
+
+The reference checker, measurement tool and TigerStyle auditor each own their process handling. They share the Git checkout checks. A change confined to the auditor or reference runner leaves the installed measurement tool usable. A change to the measurement runner or its checkout checks requires rebuilding it.
+
+The tools select Git and Zig from the caller’s `PATH` before changing directories. A relative entry can select a tool even when its absolute directory contains a colon. Such a directory cannot be passed on through `PATH` to other programs. On Linux, `logical_cpus` counts online CPUs reported by the kernel. Record any narrower process affinity in `PRAXIS_RESOURCE_LIMITS`.
+
+From a clean Git checkout run `zig build tools`, then `zig-out/bin/praxis-measure`. The verifier compares its compiled sources with the verified snapshot before launching Zig. Rebuild the tools after switching revisions. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The tool copies only verified tracked files to a temporary directory and builds there with a fresh Zig local cache. An ignored file cannot supply a missing import. The JSON report includes the host, build filesystem, source commit and tree, Zig version, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout. If the host cannot report CPU details, those fields are null and the sample cannot establish CPU comparability.
+
+`environment.zig_lib_dir` and `environment.zig_libc` record the values of `ZIG_LIB_DIR` and `ZIG_LIBC` passed to Zig after resolving relative paths against the checkout root. An unset variable appears as `null`, an empty value as `""` and a non-UTF-8 path as an array of bytes. The version and paths do not verify the contents of the compiler or its inputs.
+
+Relative tool paths use the repository root where you run the tool. Choose a temporary directory outside the checkout with `TMPDIR`. Each build starts with private local and global Zig caches and ignores the caller’s package directory override. This adds a cold build before the executable starts timing its phases. The benchmark runs each Git and Zig command in its own process group. If interrupted during either checkout scan or compilation, the worker stops that group before removing scratch. This assumes descendants stay in the group and the cleanup worker itself can run.
+
+When the command exits, a helper may still be forwarding output. The worker allows two seconds for captured pipes to close. If it must close them by stopping the group, the run cannot supply a sample. On cancellation the worker sends TERM once, drains both streams for up to two seconds and keeps the last 320 bytes of Git diagnostics. Repeated interrupts do not renew that interval. Suspending the foreground job with Ctrl-Z can leave its separate command running. To interrupt a run, use Ctrl-C.
+
+If scratch removal fails, the worker reports the path and cleanup error along with any sample failure. On interruption it attempts one short diagnostic, omitting the path if it would crowd out the errors. The launcher checks for cancellation after the worker has removed scratch and exited successfully. Only then does it write the report. Delivery can block or fail after writing some bytes. Use a sample only if the command exits successfully.
+
+After timing, the verifier scans the original word once per classifier. It checks the family dimensions, first answer and total accepted across the round-robin trials. Two wrong answers can cancel in that total. The independent context tests compare individual selectors.
+
+The [measurement manifest](test/reference/measurement.v1.json) separates this single diagnostic run from paired performance comparisons and the future task scale sweep. To compare two implementations, retain raw samples, failures, peak working sets and the cold and warm phases separately.
 
 ## Trust and scope
 
