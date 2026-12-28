@@ -18,6 +18,9 @@ pub const compiler = struct {
         const Allocator = std.mem.Allocator;
 
         pub const compileRoutes = derive.routes.build;
+        pub const compileRound = derive.round.compile;
+        pub const projectRound = derive.round.project;
+        pub const issueRound = @import("round.zig").build;
 
         pub const verifyRefinement = @import("simulation").refinement.verify;
 

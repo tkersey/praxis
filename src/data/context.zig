@@ -255,3 +255,14 @@ pub const Routes = struct {
         return result;
     }
 };
+
+pub const LocalChoice = struct {
+    disclosed: bool,
+    actions: [4]?u1 = @splat(null),
+
+    pub fn choose(self: LocalChoice, own: u1, disclosed: ?u1) !u1 {
+        if (self.disclosed != (disclosed != null)) return error.InvalidObservation;
+        const view: usize = if (disclosed) |x| 2 * @as(usize, own) + x else own;
+        return self.actions[view] orelse error.InvalidObservation;
+    }
+};

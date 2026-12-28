@@ -216,6 +216,27 @@ With all grants and three credits, an optional deniable read and a direct send b
 
 The finite model assumes two independent bits, public route selection, a single read attempt and the declared reliable delegation channel. It does not enforce physical delivery or custody of grants.
 
+### Commit with private inputs
+
+`compiler.context.compileRound` takes a nonempty four-bit set of worlds and a four-bit goal. Bit `2*a+b` specifies whether that pair of private inputs is possible and the required XOR of the two outputs. The result lists every winning assignment as a bit in `winners`. For assignment index `i`, A chooses bit `a` of `i`. B chooses bit `2+b`, or bit `2+2*b+x` when A discloses its choice `x` before B commits. Disclosure afterward leaves B's original decision unchanged.
+
+```zig
+var limits = p.data.DerivationLimits{};
+const source = p.law.context.Round{ .disclosure = .early };
+const result = try p.compiler.context.compileRound(source, &limits);
+if (result.winners == 0) return error.NoJointProgram;
+const pair = try p.compiler.context.projectRound(source, @intCast(@ctz(result.winners)), &limits);
+const x = try pair.a.choose(1, null);
+const y = try pair.b.choose(1, x);
+std.debug.assert(x ^ y == 1);
+```
+
+The default target is `a AND b`. Across all four worlds the sealed and late cases have no winner among 16 programs. Early delivery permits two of 64. A custodian selects one joint program before either input arrives. Give each actor only its own decision at the authorized view. The pair and the winning indices belong to the custodian. An unreachable observation fails, and a short search budget returns `Exhausted`.
+
+`compiler.context.issueRound(source, index, &limits)` checks the selection and returns two finite images by value. Use each image's `bytes()` and trusted identity while the pair lives. Keep the two identities together at the custodian. They cover the declared goal, worlds, timing, selection and respective roles. The runner accepts only a local bit or a delivery from the custodian. An early recipient waits until delivery. Late delivery cannot change an existing decision. The issuer and custodian are trusted to keep private observations separate.
+
+Run `zig build test-round` to compare a literal oracle, an independent full-history dispatcher and separate processes for the two admitted programs. It tries A first, B first, both parked and restored execution. These are inert trials with a trusted coordinator. The protocol does not establish live ownership.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

@@ -28,6 +28,9 @@ fn allowed(path: Text, name: Text) bool {
         return among(name, &.{ "praxis", "praxis_data", "check", "run" });
     }
     if (mem.startsWith(u8, path, "apps/")) return mem.eql(u8, name, "praxis");
+    if (mem.eql(u8, path, "src/round.zig")) {
+        return among(name, &.{ "praxis_data", "law", "derive", "check" });
+    }
     if (mem.eql(u8, path, "src/praxis.zig")) {
         return among(name, &.{
             "praxis_data",
