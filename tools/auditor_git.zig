@@ -35,7 +35,7 @@ pub const Lease = struct {
     }
 };
 
-pub fn prepare(init: std.process.Init, env: *Map, test_env: *Map) !Lease {
+pub fn prepare(init: std.process.Init, env: *Map) !Lease {
     const arena = init.arena.allocator();
     const io = init.io;
     const git = try tools.select(arena, io, env, "git");
@@ -61,7 +61,6 @@ pub fn prepare(init: std.process.Init, env: *Map, test_env: *Map) !Lease {
         .data = try std.mem.join(arena, "\x00", &.{ git.exe, path }),
     });
     try env.put("PATH", path);
-    try test_env.put("PATH", try std.mem.join(arena, ":", &.{ root, path }));
     return lease;
 }
 

@@ -70,9 +70,10 @@ Otherwise the selected Git tests file access against the empty staging
 repository with the caller’s protocol settings and no URL rewrites.
 The mirror fetch and its children can use only local files.
 
-The auditor runs its own tests with private Git settings. Some tests clear
-their environment before calling Git. A temporary copy of the Zig runner
-restores those settings and executes the selected Git for each test call.
-The compiler launcher keeps its own configuration in both phases.
+The compiler launcher runs in the project with the caller’s Git configuration
+for both compilation steps. The runner builds the auditor tests without
+executing them, then runs the test binary with private Git settings. Some
+tests clear their environment before calling Git. A temporary copy of the
+Zig runner restores those settings and executes the selected Git for each call.
 The final audit runs Git directly with the caller’s configuration and
 repository overrides removed.

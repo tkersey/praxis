@@ -31,7 +31,7 @@ const git_override_vars = [_][]const u8{
 
 const Options = struct {
     source: []const u8 = ".",
-    scratch: []const u8 = ".",
+    scratch: ?[]const u8 = null,
     head: []const u8 = "HEAD",
     offline: bool = false,
 };
@@ -74,11 +74,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer git_env.deinit();
     const arena = init.arena.allocator();
     try anchorEnvironment(&git_env, try std.process.currentPathAlloc(init.io, arena));
-    // Acquisition and verification already run Git in other directories.
-    // The compiler keeps its configuration. Only self-test Git uses the shim.
-    var test_env = try git_env.clone(allocator);
-    defer test_env.deinit();
-    var lease = try private_git.prepare(init, &git_env, &test_env);
+    var lease = try private_git.prepare(init, &git_env);
     defer lease.deinit(init.io);
 
     const repo_root = try resolveRepoRoot(allocator, init.io, &git_env, stderr, options.source);
@@ -103,9 +99,19 @@ pub fn main(init: std.process.Init) !u8 {
         "TigerStyle: head={s} auditor={s}\n",
         .{ options.head, auditor_revision },
     );
-    if (!try runChildStreaming(allocator, init.io, options.scratch, &test_env, &.{
-        zig_exe, "test", auditor_main,
+    // Both compiler invocations may use Git to select the toolchain.
+    // Only the emitted test program gets the fixture environment.
+    const tests = try std.fs.path.join(arena, &.{ lease.root, "tests" });
+    const emit = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{tests});
+    if (!try runChildStreaming(allocator, init.io, repo_root, &git_env, &.{
+        zig_exe, "test", auditor_main, "--test-no-exec", emit,
     })) return 2;
+    var test_env = try privateEnvironment(allocator, &git_env);
+    defer test_env.deinit();
+    const path = try std.mem.join(arena, ":", &.{ lease.root, git_env.get("PATH").? });
+    try test_env.put("PATH", path);
+    const scratch = options.scratch orelse lease.root;
+    if (!try runChildStreaming(allocator, init.io, scratch, &test_env, &.{tests})) return 2;
 
     var audit_argv: std.ArrayList([]const u8) = .empty;
     defer audit_argv.deinit(allocator);
@@ -660,7 +666,7 @@ test "parseOptions accepts audit, head, and offline flags" {
         "tiger_style", "--build", "src tree", "out:cache", "audit", "--head", "HEAD", "--offline",
     });
     try std.testing.expectEqualStrings("src tree", build.source);
-    try std.testing.expectEqualStrings("out:cache", build.scratch);
+    try std.testing.expectEqualStrings("out:cache", build.scratch.?);
     try std.testing.expect(build.offline);
     try std.testing.expectError(
         error.MissingPath,
