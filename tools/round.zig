@@ -7,11 +7,12 @@ const Event = enum { park_a, park_b, wait_b, restore, x0, x1, tell0, tell1, y0, 
 const Trace = struct { world: u2, schedule: Schedule, events: []const Event };
 const Record = struct { index: u8, traces: []const Trace };
 const Plan = struct { trusted: []const u8, image: []const u8 };
-const Pair = struct { index: u8, a: Plan, b: Plan };
+const Pair = struct { index: u8, a: Plan, b: Plan, delivery: ?Plan };
 
 const Actor = struct {
     child: std.process.Child,
     io: std.Io,
+    delivery: ?*Actor = null,
 
     fn start(r: *const Run, plan: Plan) !Actor {
         const child = try std.process.spawn(r.io, .{
@@ -24,6 +25,17 @@ const Actor = struct {
     }
 
     fn ask(self: *Actor, command: u8) !u8 {
+        if (self.delivery) |gate| {
+            switch (try gate.exchange(command)) {
+                2 => return 2,
+                4 => {},
+                else => return error.InvalidDelivery,
+            }
+        }
+        return self.exchange(command);
+    }
+
+    fn exchange(self: *Actor, command: u8) !u8 {
         try self.child.stdin.?.writeStreamingAll(self.io, &.{'0' + command});
         var bytes: [2]u8 = undefined;
         const n = try self.child.stdout.?.readStreaming(self.io, &.{&bytes});
@@ -131,7 +143,67 @@ fn restore(actors: Actors, events: *[]const Event) !void {
     try actors.both(5);
 }
 
-const Counts = struct { winners: usize = 0, plays: usize = 0 };
+const Rows = struct {
+    table: std.array_hash_map.String([4]u8) = .empty,
+    arena: std.mem.Allocator,
+
+    fn allow(self: *Rows, prefix: []const u8, command: u8, reply: u8) !void {
+        const entry = try self.table.getOrPut(self.arena, prefix);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = try self.arena.dupe(u8, prefix);
+            entry.value_ptr.* = @splat(2);
+        }
+        const cell = &entry.value_ptr[command];
+        if (cell.* != 2 and cell.* != reply) return error.ConflictingLocalResponses;
+        cell.* = reply;
+    }
+
+    fn check(self: Rows, actor: *Actor) !usize {
+        for (self.table.keys(), self.table.values()) |prefix, row| {
+            const next = for (row, 0..) |reply, i| {
+                if (reply != 2 and reply != 3) break i;
+            } else return error.NoContinuation;
+            for (row, 0..) |reply, command| {
+                errdefer std.debug.print("local prefix {any}, command {d}\n", .{ prefix, command });
+                try actor.send(6, 4);
+                for (prefix, 0..) |c, i| {
+                    const prior = self.table.get(prefix[0..i]) orelse return error.MissingPrefix;
+                    try actor.send(c, prior[c]);
+                }
+                try actor.send(5, 4);
+                try actor.send(@intCast(command), reply);
+                if (reply == 2 or reply == 3) try actor.send(@intCast(next), row[next]);
+            }
+        }
+        return self.table.count() * 4;
+    }
+};
+
+fn local(arena: std.mem.Allocator, actors: Actors, timing: Timing, plays: [4]?Play) !usize {
+    var a = Rows{ .arena = arena };
+    var b = Rows{ .arena = arena };
+    for (plays) |possible| {
+        const p = possible orelse continue;
+        try a.allow("", p.a, p.x);
+        try a.allow(&.{p.a}, p.a, p.x);
+
+        const history = [_]u8{ 2 + p.x, p.b };
+        if (timing == .early) {
+            try b.allow("", p.b, 3);
+            try b.allow("", history[0], 4);
+        }
+        const committed = if (timing == .early) history[0..] else history[1..];
+        try b.allow(committed[0 .. committed.len - 1], p.b, p.y);
+        try b.allow(committed, p.b, p.y);
+        if (timing == .late) {
+            try b.allow(committed, 2, 4);
+            try b.allow(committed, 3, 4);
+        }
+    }
+    return try a.check(actors.a) + try b.check(actors.b);
+}
+
+const Counts = struct { winners: usize = 0, plays: usize = 0, checks: usize = 0 };
 
 fn compareWorlds(r: *const Run, worlds: u4, timing: Timing, counts: *Counts) !void {
     const mask = try std.fmt.allocPrint(r.arena, "{d}", .{worlds});
@@ -160,6 +232,10 @@ fn compareWorlds(r: *const Run, worlds: u4, timing: Timing, counts: *Counts) !vo
         defer a.child.kill(r.io);
         var b = try Actor.start(r, pair.b);
         defer b.child.kill(r.io);
+        if ((timing == .early) != (pair.delivery != null)) return error.MissingDelivery;
+        var channel = if (pair.delivery) |image| try Actor.start(r, image) else null;
+        defer if (channel) |*gate| gate.child.kill(r.io);
+        if (channel) |*gate| b.delivery = gate;
         var traces = record.traces;
         for (plays, 0..) |possible, w| {
             const play = possible orelse continue;
@@ -176,8 +252,10 @@ fn compareWorlds(r: *const Run, worlds: u4, timing: Timing, counts: *Counts) !vo
             }
         }
         if (traces.len != 0) return error.ExtraTrace;
+        counts.checks += try local(r.arena, .{ .a = &a, .b = &b }, timing, plays);
         try a.close();
         try b.close();
+        if (channel) |*gate| try gate.close();
         try r.requireEmpty();
     }
     if (n != control.accepted.len or n != issued.accepted.len) return error.ExtraAssignment;
@@ -203,5 +281,7 @@ pub fn compare(r: *Run) ![]const u8 {
         }
     }
     if (counts.winners != 386 or counts.plays != 2528) return error.WrongTotals;
-    return "Checked 386 winning assignments and 2,528 private round transcripts per arm.\n";
+    if (counts.checks != 4 * (772 + 308 + 1100)) return error.WrongLocalCount;
+    return "Checked 8,720 commands from restored local histories.\n" ++
+        "Checked 386 winning assignments and 2,528 private round transcripts per arm.\n";
 }

@@ -92,19 +92,15 @@ pub fn compile(source: Round, limits: *Limits) !Result {
 }
 
 pub fn project(source: Round, index: u8, limits: *Limits) !Pair {
-    return select(source, index, limits, .reachable);
+    return (try programs(source, index, limits)).joint;
 }
 
-pub fn programs(source: Round, index: u8, limits: *Limits) !Pair {
-    return select(source, index, limits, .local);
-}
+const Programs = struct {
+    joint: Pair,
+    recipient: d.context.LocalChoice,
+};
 
-fn select(
-    source: Round,
-    index: u8,
-    limits: *Limits,
-    scope: enum { reachable, local },
-) !Pair {
+pub fn programs(source: Round, index: u8, limits: *Limits) !Programs {
     var scratch: Scratch = undefined;
     const game = try scratch.lower(source, limits);
     try limits.charge(2 * traversal(game));
@@ -113,15 +109,19 @@ fn select(
         .a = .{ .disclosed = false },
         .b = .{ .disclosed = source.disclosure == .early },
     };
+    var recipient = pair.b;
     for (game.nodes) |point| {
         if (point != .choose) continue;
         const i = @backingInt(point.choose.move);
         const binding = scratch.bindings[i];
-        if (scope == .reachable and !binding.reached) continue;
         const move = game.moves[i];
+        const view = @backingInt(move.history);
+        const value: u1 = @intCast(binding.action);
+        if (move.actor == second) recipient.actions[view] = value;
+        if (!binding.reached) continue;
         const actor = if (move.actor == first) &pair.a else &pair.b;
-        actor.actions[@backingInt(move.history)] = @intCast(binding.action);
+        actor.actions[view] = value;
     }
     try limits.charge(0);
-    return pair;
+    return .{ .joint = pair, .recipient = recipient };
 }

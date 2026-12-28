@@ -4,7 +4,7 @@ const check = @import("check");
 const derive = @import("derive");
 const Round = @import("law").context.Round;
 const Limits = d.DerivationLimits;
-const Role = enum(u8) { a, b };
+const Role = enum(u8) { a, b, delivery };
 
 const Program = struct {
     states: [7]d.State = undefined,
@@ -34,7 +34,7 @@ pub const Image = struct {
     }
 };
 
-pub const Pair = struct { a: Image, b: Image };
+pub const Pair = struct { a: Image, b: Image, delivery: ?Image };
 
 fn issue(
     source: Round,
@@ -51,13 +51,17 @@ fn issue(
         const own = if (local.disclosed) view / 2 else view;
         var parent = start;
         if (local.disclosed) {
-            program.actions(start)[own].output = 3;
+            program.actions(start)[own].output = if (role == .delivery) 4 else 3;
             const x = view % 2;
             if (told[x] == null) {
                 told[x] = program.row(1);
                 program.actions(start)[2 + x] = .{ .output = 4, .target = told[x].? };
             }
             parent = told[x].?;
+        }
+        if (role == .delivery) {
+            program.actions(parent)[own].output = 4;
+            continue;
         }
         const done = program.row(2);
         const reply = d.Edge{ .output = value, .target = done };
@@ -86,6 +90,7 @@ fn issue(
     });
     const binding = hash.finalResult();
     var image: Image = undefined;
+    image.storage = @splat(0);
     const bytes = try check.encodeInto(machine, binding, &image.storage);
     image.len = bytes.len;
     image.trusted = try check.identity(machine, binding);
@@ -96,8 +101,12 @@ pub fn build(source: Round, index: u8, limits: *Limits) !Pair {
     if (@sizeOf(Program) > limits.max_frontier_bytes) return error.Exhausted;
     const selected = try derive.round.programs(source, index, limits);
     const pair = Pair{
-        .a = try issue(source, index & 3, .a, selected.a, limits),
-        .b = try issue(source, index >> 2, .b, selected.b, limits),
+        .a = try issue(source, index & 3, .a, selected.joint.a, limits),
+        .b = try issue(source, index >> 2, .b, selected.recipient, limits),
+        .delivery = if (selected.recipient.disclosed)
+            try issue(source, index, .delivery, selected.joint.b, limits)
+        else
+            null,
     };
     try limits.charge(0);
     return pair;

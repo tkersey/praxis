@@ -1,7 +1,7 @@
 const std = @import("std");
 const p = @import("praxis");
 const Encoded = struct { trusted: []const u8, image: []const u8 };
-const Assignment = struct { index: u8, a: Encoded, b: Encoded };
+const Assignment = struct { index: u8, a: Encoded, b: Encoded, delivery: ?Encoded };
 
 fn encode(arena: std.mem.Allocator, program: anytype) !Encoded {
     return .{
@@ -31,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
             .index = index,
             .a = try encode(arena, &pair.a),
             .b = try encode(arena, &pair.b),
+            .delivery = if (pair.delivery) |*gate| try encode(arena, gate) else null,
         });
     }
     const json = try std.json.Stringify.valueAlloc(arena, .{

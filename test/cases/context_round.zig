@@ -172,6 +172,7 @@ test "P1.5 D the exact issue budget covers both roles together" {
     try equal(0, exact.max_work);
     try std.testing.expectEqualSlices(u8, pair.a.bytes(), next.a.bytes());
     try std.testing.expectEqualSlices(u8, pair.b.bytes(), next.b.bytes());
+    try sameDeployment(pair.delivery.?, next.delivery.?);
     try reject(error.InvalidProgram, issue(.{}, 10, &limits));
 }
 
@@ -230,6 +231,7 @@ fn comparePolicies(source: Round) !void {
         const i: u8 = @intCast(@ctz(winners));
         const pair = try issue(source, i, &limits);
         try std.testing.expect(!pair.a.trusted.eql(pair.b.trusted));
+        try equal(source.disclosure == .early, pair.delivery != null);
         try checkPolicy(&a, i % 4, pair.a);
         try checkPolicy(&b, i / 4, pair.b);
     }
@@ -245,4 +247,34 @@ test "§2.6 deployed bytes depend only on the round, role and local policy" {
             });
         };
     }
+}
+
+test "§2.6 a shared local program cannot replace the custodian's saved delivery" {
+    const issue = p.compiler.context.issueRound;
+    const source = Round{ .worlds = 7, .target = 0, .disclosure = .early };
+    var limits = Limits{};
+    const left = try issue(source, 41, &limits);
+    const right = try issue(source, 42, &limits);
+    try sameDeployment(left.b, right.b);
+    const channel = left.delivery.?;
+    const alloc = std.testing.allocator;
+    const plan = try p.check.admit(alloc, channel.bytes(), channel.trusted, .{});
+    defer plan.deinit();
+    const start = try p.run.enter(plan, .{ .identity = channel.trusted, .class = 0 });
+    const told = try p.run.step(plan, start, 2);
+    try equal(4, told.output);
+    var storage: [p.run.cut_size]u8 = undefined;
+    const bytes = try p.run.freeze(plan, told.cut, &storage);
+    for ([_]@TypeOf(channel){ left.a, left.b, right.delivery.? }) |wrong| {
+        const other = try p.check.admit(alloc, wrong.bytes(), wrong.trusted, .{});
+        defer other.deinit();
+        try reject(error.WrongPlan, p.run.restore(other, bytes));
+    }
+    const saved = try p.run.restore(plan, bytes);
+    for ([_]u16{ 1, 2, 3 }) |action| {
+        const refusal = try p.run.step(plan, saved, action);
+        try equal(2, refusal.output);
+        try equal(saved, refusal.cut);
+    }
+    try equal(4, (try p.run.step(plan, saved, 0)).output);
 }
