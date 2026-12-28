@@ -7,6 +7,7 @@ arena: Allocator,
 gpa: Allocator,
 io: Io,
 args: []const []const u8,
+streams: Io.Dir,
 cwd: Io.Dir,
 
 pub fn main(process: std.process.Init) !void {
@@ -34,14 +35,18 @@ fn verify(process: std.process.Init) ![]const u8 {
     try parent.createDir(io, name, .fromMode(0o700));
     errdefer parent.deleteTree(io, name) catch |err|
         std.debug.print("remove {s}/{s}: {t}\n", .{ tmp, name, err });
+    const streams = try parent.openDir(io, name, .{});
+    defer streams.close(io);
+    try streams.createDir(io, "work", .fromMode(0o700));
     const summary = result: {
-        const cwd = try parent.openDir(io, name, .{ .iterate = true });
+        const cwd = try streams.openDir(io, "work", .{ .iterate = true });
         defer cwd.close(io);
         var context: Run = .{
             .arena = arena,
             .gpa = process.gpa,
             .io = io,
             .args = args,
+            .streams = streams,
             .cwd = cwd,
         };
         break :result switch (suite) {
@@ -49,6 +54,7 @@ fn verify(process: std.process.Init) ![]const u8 {
             .protocol => try @import("protocol.zig").compare(&context),
         };
     };
+    try streams.deleteDir(io, "work");
     try parent.deleteDir(io, name);
     return summary;
 }
@@ -110,13 +116,6 @@ pub fn reject(
     _ = try r.execute(argv, input, "error: " ++ reason ++ "\n");
 }
 
-fn scratch(r: *const Run) !Io.File {
-    const file = try r.cwd.createFile(r.io, "stream", .{ .read = true, .exclusive = true });
-    errdefer file.close(r.io);
-    try r.cwd.deleteFile(r.io, "stream");
-    return file;
-}
-
 fn read(r: *const Run, allocator: Allocator, file: Io.File) ![]const u8 {
     const n = std.math.cast(usize, try file.length(r.io)) orelse return error.FileTooBig;
     const bytes = try allocator.alloc(u8, n);
@@ -136,12 +135,26 @@ fn execute(
     input: []const u8,
     rejection: ?[]const u8,
 ) ![]const u8 {
-    const stdin = try r.scratch();
+    const result = try r.capture(argv, input, rejection);
+    try r.streams.deleteFile(r.io, "in");
+    try r.streams.deleteFile(r.io, "out");
+    try r.streams.deleteFile(r.io, "err");
+    return result;
+}
+
+fn capture(
+    r: *const Run,
+    argv: []const []const u8,
+    input: []const u8,
+    rejection: ?[]const u8,
+) ![]const u8 {
+    const options = Io.Dir.CreateFileOptions{ .read = true, .exclusive = true };
+    const stdin = try r.streams.createFile(r.io, "in", options);
     defer stdin.close(r.io);
     try stdin.writePositionalAll(r.io, input, 0);
-    const stdout = try r.scratch();
+    const stdout = try r.streams.createFile(r.io, "out", options);
     defer stdout.close(r.io);
-    const stderr = try r.scratch();
+    const stderr = try r.streams.createFile(r.io, "err", options);
     defer stderr.close(r.io);
 
     var child = try std.process.spawn(r.io, .{
