@@ -259,3 +259,66 @@ test "§10.3 an impossible run leaves occupied storage reusable" {
         try expect(std.mem.allEqual(u8, prefix, 0xa1));
     }
 }
+
+test "§10.3 repeated refusals on a warm arena leave a smaller guest runnable" {
+    const program = try Checked.admit(alloc, source, .{});
+    defer program.deinit();
+    var data: [8192]u8 align(16) = undefined;
+    for ([_]usize{ 5, 7, 16 }) |divisor| {
+        var space = std.heap.FixedBufferAllocator.init(&data);
+        var arena = std.heap.ArenaAllocator.init(space.allocator());
+        defer arena.deinit();
+        const a = arena.allocator();
+        const live = try a.alloc(u8, 1);
+        live[0] = 57;
+        var capacity = small;
+        capacity.values = std.math.maxInt(usize) / divisor / (2 * @sizeOf(usize));
+        for (0..divisor + 1) |_| {
+            try fails(error.OutOfMemory, Dialog.start(a, program, true, &names, capacity));
+            try equal(57, live[0]);
+        }
+        const guest = try Dialog.start(a, program, true, &names, small);
+        defer guest.deinit();
+        try expect((try blocked(guest)).payload);
+        try equal(57, live[0]);
+    }
+}
+
+test "§10.3 failed admission and startup preserve the last available arena tail" {
+    var data: [8192]u8 align(16) = undefined;
+    const block: d.Block = .{ .signature = 0, .body = &body, .result = 3 };
+    const blocks: [128]d.Block = @splat(block);
+    var large = source;
+    large.blocks = &blocks;
+    for (0..16) |offset| {
+        var space = std.heap.FixedBufferAllocator.init(&data);
+        var arena = std.heap.ArenaAllocator.init(space.allocator());
+        defer arena.deinit();
+        const a = arena.allocator();
+        a.free(try a.alloc(u8, 2048));
+        const prefix = try a.alloc(u8, offset + 1);
+        @memset(prefix, 0x93);
+        const program = try Checked.admit(a, source, .{});
+        defer program.deinit();
+        const held = try Dialog.start(a, program, true, &names, small);
+        defer held.deinit();
+        const request = try blocked(held);
+        const rest = try space.allocator().alloc(u8, data.len - space.end_index);
+        defer space.allocator().free(rest);
+        @memset(rest, 0x52);
+
+        for (0..4) |_| {
+            try fails(error.OutOfMemory, Checked.admit(a, large, .{}));
+            try fails(error.OutOfMemory, Dialog.start(a, program, true, &names, .{}));
+            const next = try Checked.admit(a, source, .{});
+            defer next.deinit();
+            const guest = try Dialog.start(a, next, false, &names, small);
+            defer guest.deinit();
+            try expect(!(try blocked(guest)).payload);
+        }
+        var fuel: usize = 1;
+        try expect(try held.reply(request, false, &fuel));
+        try expect(std.mem.allEqual(u8, prefix, 0x93));
+        try expect(std.mem.allEqual(u8, rest, 0x52));
+    }
+}

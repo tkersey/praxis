@@ -3,6 +3,49 @@ const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 const Sort = d.Sort;
 const Fixed = std.heap.FixedBufferAllocator;
+const Arena = std.heap.ArenaAllocator;
+
+fn fixedCursor(alloc: Allocator) usize {
+    var empty = Fixed.init(&.{});
+    const request = alloc.vtable.alloc;
+    if (request != Fixed.alloc and request != empty.threadSafeAllocator().vtable.alloc) return 0;
+    const space: *Fixed = @ptrCast(@alignCast(alloc.ptr));
+    return if (request == Fixed.alloc) space.end_index else space.buffer.len;
+}
+
+fn arenaBytes(arena: *Arena, bytes: usize) Allocator.Error![]u8 {
+    const first = arena.state.used_list;
+    const Node = @TypeOf(first.?.*);
+    const header = @sizeOf(Node);
+    const mark = if (first) |node| node.end_index else 0;
+    const capacity = if (first) |node| @as(usize, @bitCast(node.size)) - header else 0;
+    const alloc = arena.allocator();
+    if (bytes <= capacity -| mark) return alloc.alloc(u8, bytes);
+
+    const max = std.math.maxInt(usize);
+    const cursor: u128 = fixedCursor(arena.child_allocator);
+    const resized = std.mem.alignForward(u128, header + @as(u128, mark) + 2 * bytes, 2);
+    const minimum = @as(u128, capacity) + header + 1 + bytes + 16;
+    const fresh = std.mem.alignForward(u128, minimum + minimum / 2, 2);
+    if (resized > max or cursor + (resized -| (capacity + header)) > max or
+        cursor + @alignOf(Node) - 1 + fresh > max) return error.OutOfMemory;
+
+    errdefer if (first) |node| {
+        node.end_index = mark;
+    };
+    return alloc.alloc(u8, bytes);
+}
+
+fn allocate(alloc: Allocator, bytes: usize) Allocator.Error![]u8 {
+    const max = std.math.maxInt(usize);
+    if (bytes > max / 4) return error.OutOfMemory;
+    var empty = Arena.init(alloc);
+    if (alloc.vtable.alloc == empty.allocator().vtable.alloc) {
+        return arenaBytes(@ptrCast(@alignCast(alloc.ptr)), bytes);
+    }
+    if (bytes > max - fixedCursor(alloc)) return error.OutOfMemory;
+    return alloc.alloc(u8, bytes);
+}
 
 pub fn reserve(alloc: Allocator, slices: anytype) ![]u8 {
     comptime var alignment = @alignOf(std.meta.Child(@TypeOf(slices[0][0].*)));
@@ -14,16 +57,7 @@ pub fn reserve(alloc: Allocator, slices: anytype) ![]u8 {
         const size = std.math.mul(usize, @sizeOf(T), part[1]) catch return error.OutOfMemory;
         bytes = std.math.add(usize, bytes, size) catch return error.OutOfMemory;
     }
-    const max = std.math.maxInt(usize);
-    if (bytes > max / 4) return error.OutOfMemory;
-    var empty = Fixed.init(&.{});
-    const request = alloc.vtable.alloc;
-    if (request == Fixed.alloc or request == empty.threadSafeAllocator().vtable.alloc) {
-        const space: *Fixed = @ptrCast(@alignCast(alloc.ptr));
-        const latest = if (request == Fixed.alloc) space.end_index else space.buffer.len;
-        if (bytes > max - latest) return error.OutOfMemory;
-    }
-    const memory = try alloc.alloc(u8, bytes);
+    const memory = try allocate(alloc, bytes);
     errdefer alloc.free(memory);
     var space = Fixed.init(memory);
     inline for (slices) |part| {

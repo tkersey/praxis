@@ -294,6 +294,10 @@ The checked program and each guest need one contiguous allocation apiece. Admiss
 
 When sharing a fixed buffer, serialize allocations and release guests in reverse order before releasing the program. Each release restores the previous buffer position, including any padding. A failed admission or start leaves the buffer at its original position.
 
+Give Praxis exclusive access to a direct Zig 0.17.1 `ArenaAllocator` during admission and startup, including through any allocator callbacks. Zig advances the current node’s cursor before trying to grow it. Praxis checks the arithmetic for resizing and adding a node, and restores that cursor if allocation fails. A smaller request can still use the remaining space. Successful allocations follow the arena’s usual release rules. Keep the arena alive until all programs and runs using it are released.
+
+Other allocators, including wrappers and arena backing allocators, must handle the sizes passed to them and remain usable after `OutOfMemory`. A wrapper that hides an arena must provide its own recovery guarantee.
+
 ### Let the guest choose an operation
 
 A program can declare an ordered set of bit-to-bit imports and mark the signatures that can request them. Admission checks the request site, payload and permission on calls and transfers. `run.context.Dialog.start` copies one 16-byte name per import. Two sites can name the same operation. The [guest example](test/cases/context_requests.zig) changes its second request according to a captured bit and the first reply.
