@@ -486,7 +486,7 @@ fn createStage(
     const name = "{s}/tiger-style-auditor-{x}";
     const path = try std.fmt.allocPrint(allocator, name, .{ parent, nonce });
     errdefer allocator.free(path);
-    if (cache) try std.Io.Dir.cwd().createDirPath(io, parent);
+    if (cache) try private_git.ensureCacheDir(io, parent);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDir(io, path, if (cache) .default_dir else .fromMode(0o700));
     errdefer cwd.deleteTree(io, path) catch |err| process.cleanupFailed(path, err);
@@ -857,6 +857,15 @@ test "Zig and filesystem cleanup agree on scratch through a symlink and parent" 
     defer alloc.free(expected);
     const absolute = try std.fs.path.join(alloc, &.{ cwd, "alias/../" });
     defer alloc.free(absolute);
+
+    const cache = try std.fs.path.join(alloc, &.{ cwd, "alias" });
+    defer alloc.free(cache);
+    var stage = try createStage(alloc, io, cache, true);
+    defer stage.deinit(alloc, io);
+    const child = std.fs.path.basename(stage.path);
+    const target = try std.fs.path.join(alloc, &.{ "point", "child", child });
+    defer alloc.free(target);
+    try tmp.dir.access(io, target, .{});
 
     for ([_][]const u8{ "alias/..", absolute }) |path| {
         var env = std.process.Environ.Map.init(alloc);

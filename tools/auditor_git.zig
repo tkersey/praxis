@@ -67,11 +67,16 @@ test "audit programs follow Zig cache selection independently of temporary data"
     try equal("/a/../local", env.get("ZIG_LOCAL_CACHE_DIR").?);
 }
 
+pub fn ensureCacheDir(io: std.Io, path: Text) !void {
+    var dir = try Dir.cwd().createDirPathOpen(io, path, .{});
+    dir.close(io);
+}
+
 fn create(init: std.process.Init, parent: Text, name: Text) !Lease {
     const arena = init.arena.allocator();
     const io = init.io;
     const cwd = Dir.cwd();
-    try cwd.createDirPath(io, parent);
+    try ensureCacheDir(io, parent);
     const physical = try cwd.realPathFileAlloc(io, parent, arena);
     const root = try std.fs.path.join(arena, &.{ physical, name });
     try cwd.createDir(io, root, .fromMode(0o700));
