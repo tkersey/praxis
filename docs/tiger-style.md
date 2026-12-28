@@ -107,17 +107,26 @@ repository overrides removed.
 
 For a foreground audit, the fetch group takes the controlling terminal
 before Git starts so even an immediate prompt can read it. The runner
-relays a terminal stop to the shell job. After `fg`, the prompt can read
-again. The runner restores the original group if the fetch still owns a live
-terminal. A direct audit started with `nohup` can outlive the shell that
-launched it.
+relays a terminal stop to the shell job. Use `fg` to answer a prompt, even
+if the fetch started in the background. A direct audit started with `nohup`
+can outlive the launching shell. A background prompt fails if the shell job
+can no longer stop for terminal access.
+
+The runner returns the terminal to the original job if the fetch still owns
+it. When the terminal helper receives INT or QUIT and the fetch dies from
+the same signal, the runner passes that interrupt to the job after cleanup.
+An interrupt sent to the runner alone cancels the audit. A transport that
+catches the signal and exits normally can also leave other steps running.
 
 The runner waits for command groups to stop before releasing their files.
 It buffers output until cleanup. A cleanup error makes the audit fail.
 If the audit already failed, the runner preserves its status and output.
 A command that exits with writers still active has two seconds to finish
-delivering output. Overflow also starts
-a two-second limit. Either excess output or missing EOF fails the run.
+delivering output. Overflow in the runner's command capture also starts a
+two-second limit. The checkout verifier drains excess output through command
+exit. Either excess output or missing EOF fails the run.
 Interrupts request shutdown of the active group and allow up to two seconds
-before escalation. Cleanup requires the runner to remain runnable and its
+before escalation. A short interruption report keeps the command, status and
+last 320 bytes of diagnostics. Long cleanup paths may be omitted.
+Cleanup requires the runner to remain runnable and its
 children to stay in their command group.

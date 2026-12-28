@@ -237,6 +237,12 @@ test "audit drains failed commands through exit and keeps the diagnostic tail" {
             .reason = "TigerStyle stopped: SIGQUIT",
             .detail = "git rev-parse exited with code 1: driver received TERM",
         },
+        .{
+            .mode = "late-audit",
+            .code = 1,
+            .reason = "TigerStyle stopped: SIGTERM",
+            .detail = "git rev-parse exited with code 73: ",
+        },
     };
     for (cases) |case| {
         try env.put("PRAXIS_TEST", case.mode);
@@ -255,6 +261,11 @@ test "audit drains failed commands through exit and keeps the diagnostic tail" {
         try expect(contains(result.stderr, case.detail));
         if (std.mem.eql(u8, case.mode, "oversize-diagnostic"))
             try expect(contains(result.stderr, "end of oversized diagnostic"));
+        if (std.mem.eql(u8, case.mode, "late-audit")) {
+            const tail: [317]u8 = @splat('x');
+            const end = tail ++ "end\ncleanup error: AccessDenied\n";
+            try expect(std.mem.endsWith(u8, result.stderr, end));
+        }
     }
 }
 

@@ -219,8 +219,7 @@ fn anchorEnvironment(io: std.Io, env: *std.process.Environ.Map, cwd: []const u8)
     const tmp = env.get("TMPDIR") orelse return;
     if (tmp.len == 0) return;
     const physical = std.Io.Dir.cwd().realPathFileAlloc(io, tmp, env.allocator) catch |err| {
-        if (!tools.unavailable(err) and err != error.FileNotFound and err != error.NotDir)
-            return err;
+        if (!tools.unavailable(err)) return err;
         _ = env.swapRemove("TMPDIR");
         return;
     };
@@ -302,14 +301,23 @@ fn acquireAuditorRevision(
 
     var publish = cache_path;
     if (cache_path) |cached| {
-        const verify = isVerifiedCleanCheckout;
-        const valid = verify(allocator, io, git, cached, expected_revision) catch |err| miss: {
-            if (err != error.CacheUnavailable) return err;
-            publish = null;
-            break :miss false;
-        };
-        if (valid) {
+        if (verifyPinned(allocator, io, git, cached, expected_revision)) {
             return .{ .path = try allocator.dupe(u8, cached), .temporary = false };
+        } else |err| switch (err) {
+            error.AuditorCacheMissing => {},
+            error.CacheUnavailable => {
+                if (offline) return err;
+                publish = null;
+            },
+            error.AuditorCacheCorrupted,
+            error.AuditorRevisionMismatch,
+            error.NotCheckoutRoot,
+            error.DirtyCheckout,
+            error.BlobMismatch,
+            error.IndexMismatch,
+            error.PathMismatch,
+            => if (offline) return err,
+            else => return err,
         }
     }
 
@@ -433,48 +441,33 @@ fn buildFetchEnv(
     return env;
 }
 
-fn unavailableCache(err: anyerror) bool {
-    return switch (err) {
-        error.NotDir, error.SymLinkLoop, error.NameTooLong, error.FileNotFound => true,
-        error.NoSpaceLeft, error.DiskQuota, error.NoExecutableBit => true,
-        else => tools.unavailable(err),
-    };
-}
-
-fn isVerifiedCleanCheckout(
+fn verifyPinned(
     allocator: std.mem.Allocator,
     io: std.Io,
     caller: AuditorGit,
     path: []const u8,
     expected_revision: []const u8,
-) !bool {
+) !void {
     const cwd = std.Io.Dir.cwd();
     const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
-        if (err == error.FileNotFound) return false;
-        return if (unavailableCache(err)) error.CacheUnavailable else err;
+        if (err == error.FileNotFound) return error.AuditorCacheMissing;
+        return if (tools.unavailable(err)) error.CacheUnavailable else err;
     };
-    if (stat.kind != .directory) return false;
+    if (stat.kind != .directory) return error.AuditorCacheCorrupted;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     // Do not let a missing cache checkout select a repository above it.
     const git = try std.fs.path.join(arena.allocator(), &.{ path, ".git" });
     const metadata = cwd.statFile(io, git, .{ .follow_symlinks = false }) catch |err| {
-        if (err == error.FileNotFound) return false;
-        return if (unavailableCache(err)) error.CacheUnavailable else err;
+        if (err == error.FileNotFound) return error.AuditorCacheCorrupted;
+        return if (tools.unavailable(err)) error.CacheUnavailable else err;
     };
-    if (metadata.kind != .directory and metadata.kind != .file) return false;
+    if (metadata.kind != .directory and metadata.kind != .file)
+        return error.AuditorCacheCorrupted;
     const verify = @import("checkout.zig").verifyAuditor;
-    const source = verify(arena.allocator(), io, caller, path) catch |err| switch (err) {
-        error.NotCheckoutRoot,
-        error.DirtyCheckout,
-        error.BlobMismatch,
-        error.IndexMismatch,
-        error.PathMismatch,
-        => return false,
-        else => return err,
-    };
-    return std.mem.eql(u8, source.commit, expected_revision);
+    const source = try verify(arena.allocator(), io, caller, path);
+    if (!std.mem.eql(u8, source.commit, expected_revision)) return error.AuditorRevisionMismatch;
 }
 
 fn createStage(
@@ -524,12 +517,11 @@ fn exportVerifiedCheckout(
     revision: []const u8,
     cache: ?[]const u8,
 ) !AuditorCheckout {
-    const tmp = caller.env.get("TMPDIR") orelse "";
-    const scratch = if (tmp.len == 0) "/tmp" else tmp;
+    const scratch = tools.temporaryRoot(caller.env);
     const parent = if (cache) |dest| std.fs.path.dirname(dest) orelse scratch else scratch;
     var publish = cache;
     var stage = createStage(allocator, io, parent, cache != null) catch |err| fallback: {
-        if (cache == null or !unavailableCache(err)) return err;
+        if (cache == null or !tools.unavailable(err)) return err;
         publish = null;
         break :fallback try createStage(allocator, io, scratch, false);
     };
@@ -544,8 +536,7 @@ fn exportVerifiedCheckout(
     const dest = publish orelse return stage;
     if (!stage.publish(io, dest)) return stage;
     // Another process may have published its own checkout first.
-    if (!try isVerifiedCleanCheckout(allocator, io, caller, dest, revision))
-        return error.AuditorCacheCorrupted;
+    try verifyPinned(allocator, io, caller, dest, revision);
     const owned = try allocator.dupe(u8, dest);
     stage.deinit(allocator, io);
     return .{ .path = owned, .temporary = false };
@@ -624,10 +615,7 @@ fn populateAuditorStage(
     }, 4096);
     allocator.free(checkout_out);
 
-    if (!try isVerifiedCleanCheckout(allocator, io, caller, transfer.stage, transfer.revision)) {
-        try writer.writeAll("TigerStyle auditor revision mismatch.\n");
-        return error.AuditorRevisionMismatch;
-    }
+    try verifyPinned(allocator, io, caller, transfer.stage, transfer.revision);
 }
 
 fn fetchRevision(
@@ -1092,7 +1080,7 @@ test "shared Git directories retain protected scopes, quoting and resets" {
     try equal("/a\x00\x00" ++ path ++ "\x00", read);
 }
 
-test "missing metadata is a miss but an unavailable Git is an operational failure" {
+test "distinguish missing cache metadata from an unavailable Git" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = try testScratch();
@@ -1104,9 +1092,12 @@ test "missing metadata is a miss but an unavailable Git is an operational failur
     try env.put("PATH", "/dev/null");
     var out = std.Io.Writer.Allocating.init(alloc);
     defer out.deinit();
-    const verify = isVerifiedCleanCheckout;
+    const verify = verifyPinned;
     const git = AuditorGit{ .env = &env, .scratch = root };
-    try std.testing.expect(!try verify(alloc, io, git, root, auditor_revision));
+    try std.testing.expectError(
+        error.AuditorCacheCorrupted,
+        verify(alloc, io, git, root, auditor_revision),
+    );
     try tmp.dir.createDir(io, ".git", .default_dir);
     const unavailable = error.ExecutableNotFound;
     try std.testing.expectError(unavailable, verify(alloc, io, git, root, auditor_revision));
@@ -1152,8 +1143,10 @@ test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cac
     );
     defer checkout.deinit(alloc, io);
     try std.testing.expect(!checkout.temporary);
-    const verify = isVerifiedCleanCheckout;
-    try std.testing.expect(try verify(alloc, io, git, checkout.path, fixture.sha));
+    const verify = verifyPinned;
+    try verify(alloc, io, git, checkout.path, fixture.sha);
+    const wrong = verify(alloc, io, git, checkout.path, auditor_revision);
+    try std.testing.expectError(error.AuditorRevisionMismatch, wrong);
 
     try testRunGit(&env, &out.writer, &.{
         "-C", checkout.path, "update-index", "--assume-unchanged", "a.zig",
@@ -1161,7 +1154,8 @@ test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cac
     const cached = try tmp.dir.openDir(io, checkout.path, .{});
     defer cached.close(io);
     try cached.writeFile(io, .{ .sub_path = "a.zig", .data = "changed\n" });
-    try std.testing.expect(!try verify(alloc, io, git, checkout.path, fixture.sha));
+    const changed = verify(alloc, io, git, checkout.path, fixture.sha);
+    try std.testing.expectError(error.BlobMismatch, changed);
 
     // Non-empty corrupt cache directory must fail cleanly without double-free.
     const corrupt_dest = try std.fs.path.join(alloc, &.{ tmp_path, "corrupt" });

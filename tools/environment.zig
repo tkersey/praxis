@@ -42,9 +42,16 @@ pub fn localReads(env: *Map) !void {
     try env.put("GIT_ALLOW_PROTOCOL", "");
 }
 
+pub fn temporaryRoot(env: *const Map) Text {
+    const tmp = env.get("TMPDIR") orelse "";
+    return if (tmp.len == 0) "/tmp" else tmp;
+}
+
 pub fn unavailable(err: anyerror) bool {
     return switch (err) {
         error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => true,
+        error.NotDir, error.SymLinkLoop, error.NameTooLong, error.FileNotFound => true,
+        error.NoSpaceLeft, error.DiskQuota, error.NoExecutableBit => true,
         else => false,
     };
 }

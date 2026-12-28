@@ -93,8 +93,8 @@ pub fn prepare(init: std.process.Init, env: *Map, build_cache: ?Text) !Lease {
     const arena = init.arena.allocator();
     const io = init.io;
     const git = try tools.resolve(arena, io, env, "git");
-    const tmp = env.get("TMPDIR") orelse "";
-    const scratch = if (tmp.len == 0 or std.mem.findScalar(u8, tmp, ':') != null) "/tmp" else tmp;
+    const tmp = tools.temporaryRoot(env);
+    const scratch = if (std.mem.findScalar(u8, tmp, ':') != null) "/tmp" else tmp;
     var nonce: [12]u8 = undefined;
     io.random(&nonce);
     const name = try std.fmt.allocPrint(arena, "praxis-git-{x}", .{&nonce});
@@ -103,8 +103,23 @@ pub fn prepare(init: std.process.Init, env: *Map, build_cache: ?Text) !Lease {
         else => return err,
     };
     // An installed runner or a compiler launcher may have no writable cache here.
-    var lease = create(init, cache, name) catch |err|
-        if (tools.unavailable(err)) try create(init, scratch, name) else return err;
+    return prepareAt(init, env, git, cache, scratch, name) catch |err| {
+        if (!tools.unavailable(err) or std.mem.eql(u8, cache, scratch)) return err;
+        return prepareAt(init, env, git, scratch, scratch, name);
+    };
+}
+
+fn prepareAt(
+    init: std.process.Init,
+    env: *Map,
+    git: Text,
+    cache: Text,
+    scratch: Text,
+    name: Text,
+) !Lease {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    var lease = try create(init, cache, name);
     errdefer lease.deinit(io);
     // A colon-free spelling is needed only for PATH, never for execution storage.
     if (std.mem.findScalar(u8, lease.root, ':') != null) {

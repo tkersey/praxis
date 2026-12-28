@@ -17,7 +17,7 @@ pub const inputs = [_]Text{
 // Lexical containment misses aliases on a case-insensitive volume. Compare each
 // ancestor to the source before creating any directory, even a cache.
 fn temporary(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Text {
-    const parent = try Dir.cwd().realPathFileAlloc(io, env.get("TMPDIR") orelse "/tmp", arena);
+    const parent = try Dir.cwd().realPathFileAlloc(io, environment.temporaryRoot(env), arena);
     var path_to_check: ?Text = parent;
     const root = try environment.identity(.cwd(), ".");
     while (path_to_check) |here| : (path_to_check = std.fs.path.dirname(here)) {

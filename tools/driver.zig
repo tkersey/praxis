@@ -65,6 +65,11 @@ fn audit(init: std.process.Init, git: []const u8) !u8 {
         .cwd = .inherit,
         .limit = 4096,
     }, 4096);
+    if (eql(u8, init.environ_map.get("PRAXIS_TEST").?, "late-audit")) {
+        const long_path: [500]u8 = @splat('p');
+        process.cleanupFailed(&long_path, error.AccessDenied);
+        try posix.kill(posix.system.getpid(), .TERM);
+    }
     process.finish() catch return 1;
     try std.Io.File.stderr().writeStreamingAll(init.io, log.written());
     _ = result catch |err| {
@@ -137,6 +142,11 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         if (eql(u8, mode, "oversize")) return oversizedGit(io, .stdout);
+        if (eql(u8, mode, "late-audit")) {
+            const log: [520]u8 = @splat('x');
+            try std.Io.File.stderr().writeStreamingAll(io, &log ++ "end");
+            return 73;
+        }
         if (eql(u8, mode, "oversize-diagnostic")) return oversizedGit(io, .stderr);
         if (eql(u8, mode, "diagnostic")) {
             const log = std.Io.File.stderr();
