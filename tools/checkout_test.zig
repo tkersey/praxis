@@ -112,6 +112,34 @@ fn checkReferences(repo: *Repo, expected: checkout.Source, required: []const Tex
     }));
 }
 
+test "private setup and caller scans agree even with a system excludes file" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = try Repo.tmpDir();
+    defer tmp.cleanup();
+    var repo = try Repo.init(alloc, tmp.dir);
+    defer repo.dir.close(io);
+
+    try write(tmp.dir, "system", "[core]\nexcludesFile = ~/excludes\n");
+    try write(tmp.dir, "excludes", "*.zig\n");
+    const system = try tmp.dir.realPathFileAlloc(io, "system", alloc);
+    try repo.git_tool.env.put("GIT_CONFIG_SYSTEM", system);
+    try repo.env.put("GIT_CONFIG_SYSTEM", system);
+    try write(repo.dir, "input", "original");
+    try write(repo.dir, "tracked.zig", "");
+    try repo.git(&.{ "add", "input", "tracked.zig" });
+    try repo.commit();
+    const clean = try check(&repo);
+    try write(repo.dir, "other.zig", "");
+    try fails(error.DirtyCheckout, check(&repo));
+
+    // An ordinary caller can choose to use the same system file.
+    _ = repo.env.swapRemove("GIT_CONFIG_NOSYSTEM");
+    try std.testing.expectEqualDeep(clean, try check(&repo));
+    try fails(error.DirtyCheckout, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+}
+
 test "only caller checkouts honor the selected global Git excludes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -132,6 +160,7 @@ test "only caller checkouts honor the selected global Git excludes" {
     try write(repo.dir, "build.o", "output");
     try std.testing.expectEqualDeep(clean, try check(&repo));
     // Even without a gitconfig, Git normally reads the XDG ignore file.
+    try repo.env.put("XDG_CONFIG_HOME", repo.root);
     try tmp.dir.createDirPath(io, "git");
     try write(tmp.dir, "git/ignore", "build.o\n");
     try fails(error.DirtyCheckout, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));

@@ -121,8 +121,10 @@ fn checkoutGit(
         try tools.isolateConfig(&git.env);
     } else {
         // Keep caller-selected configuration files, never repository redirects.
-        const files = [_]Text{ "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM" };
-        for (files) |key| if (env.get(key)) |value| try git.env.put(key, value);
+        const settings = [_]Text{
+            "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM",
+        };
+        for (settings) |key| if (env.get(key)) |value| try git.env.put(key, value);
         try tools.anchorPaths(&git.env, try std.process.currentPathAlloc(io, arena), &.{
             "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
         });

@@ -1,5 +1,5 @@
-//! A disposable checkout for the tool tests. Setup and verification see the
-//! same empty home, independent of the caller's hooks, ignores and signing.
+//! A disposable checkout for the tool tests. Setup retains its selected Git
+//! while tests can change the caller's PATH and configuration independently.
 const std = @import("std");
 const io = std.testing.io;
 const Text = []const u8;
@@ -47,7 +47,9 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
     var env = std.process.Environ.Map.init(arena);
     try env.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
     try env.put("HOME", root);
-    try env.put("XDG_CONFIG_HOME", root);
+    var setup = try tools.select(arena, io, &env, "git");
+    try tools.isolateConfig(&setup.env);
+    try tools.isolateConfig(&env);
     const dir = try tmp.createDirPathOpen(io, "work:sample", .{});
     errdefer dir.close(io);
     const repo = Repo{
@@ -56,7 +58,7 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
         .cwd = try dir.realPathFileAlloc(io, ".", arena),
         .dir = dir,
         .env = env,
-        .git_tool = try tools.select(arena, io, &env, "git"),
+        .git_tool = setup,
     };
     try repo.git(&.{ "init", "--template=", "-q" });
     try repo.git(&.{ "config", "core.autocrlf", "false" });
