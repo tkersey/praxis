@@ -81,7 +81,7 @@ pub fn main(init: std.process.Init) !u8 {
     var git_env = try sanitizeGitEnv(allocator, init.environ_map);
     defer git_env.deinit();
     const arena = init.arena.allocator();
-    try anchorEnvironment(&git_env, try std.process.currentPathAlloc(init.io, arena));
+    try anchorEnvironment(init.io, &git_env, try std.process.currentPathAlloc(init.io, arena));
     var lease = try private_git.prepare(init, &git_env);
     defer lease.deinit(init.io);
 
@@ -178,13 +178,20 @@ fn resolveZigExecutable(env: *const std.process.Environ.Map) []const u8 {
     return "zig";
 }
 
-fn anchorEnvironment(env: *std.process.Environ.Map, cwd: []const u8) !void {
+fn anchorEnvironment(io: std.Io, env: *std.process.Environ.Map, cwd: []const u8) !void {
     try tools.anchorPaths(env, cwd, &tools.compiler_inputs);
     try tools.anchorPaths(env, cwd, &tools.caches);
     try tools.anchorPaths(env, cwd, &.{
         "HOME",       "TMPDIR",            "XDG_CACHE_HOME",    "XDG_CONFIG_HOME",
         "GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL",
     });
+    // Zig normalizes cache paths lexically. Bind the physical scratch parent
+    // before deriving any owned paths, leaving caller-owned caches untouched.
+    const tmp = env.get("TMPDIR") orelse return;
+    if (tmp.len == 0) return;
+    const physical = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp, env.allocator);
+    defer env.allocator.free(physical);
+    try env.put("TMPDIR", physical);
 }
 
 fn sanitizeGitEnv(
@@ -652,7 +659,7 @@ test "compiler paths keep their caller context and only private Git work drops c
     try caller.put("GIT_CONFIG_COUNT", "1");
     try caller.put("GIT_CONFIG_KEY_0", "core.bigFileThreshold");
     try caller.put("GIT_CONFIG_VALUE_0", "1");
-    try anchorEnvironment(&caller, "/work");
+    try anchorEnvironment(std.testing.io, &caller, "/work");
     var private = try privateEnvironment(alloc, &caller);
     defer private.deinit();
 
@@ -672,6 +679,33 @@ test "compiler paths keep their caller context and only private Git work drops c
 fn testScratch() !std.testing.TmpDir {
     const tmp = std.testing.environ.getPosix("TMPDIR") orelse "/tmp";
     return @import("fixture.zig").tmpDirAt(if (tmp.len == 0) "/tmp" else tmp);
+}
+
+test "Zig and filesystem cleanup agree on scratch through a symlink and parent" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try testScratch();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "point/child");
+    try tmp.dir.symLink(io, "point/child", "alias", .{ .is_directory = true });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(cwd);
+    const expected = try tmp.dir.realPathFileAlloc(io, "point", alloc);
+    defer alloc.free(expected);
+    const absolute = try std.fs.path.join(alloc, &.{ cwd, "alias/../" });
+    defer alloc.free(absolute);
+
+    for ([_][]const u8{ "alias/..", absolute }) |path| {
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("TMPDIR", path);
+        try anchorEnvironment(io, &env, cwd);
+        const parent = env.get("TMPDIR").?;
+        const lexical = try std.fs.path.resolve(alloc, &.{parent});
+        defer alloc.free(lexical);
+        try std.testing.expectEqualStrings(expected, lexical);
+        try std.testing.expectEqualStrings(expected, parent);
+    }
 }
 
 test "offline acquisition fails closed when cache is missing and exports local mirrors" {
@@ -778,7 +812,7 @@ test "fetch configuration defaults to the selected checkout and honors an explic
     });
     try env.put("GIT_CONFIG", "/dev/null");
     try env.put("XDG_CONFIG_HOME", "helpers");
-    try anchorEnvironment(&env, root);
+    try anchorEnvironment(io, &env, root);
     var fetch = try buildFetchEnv(alloc, io, &env, selected, false);
     defer fetch.deinit();
     const helpers = try std.fs.path.join(alloc, &.{ root, "helpers" });
