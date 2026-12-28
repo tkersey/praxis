@@ -58,14 +58,13 @@ const Repo = struct {
         return mem.trimEnd(u8, line, "\n");
     }
 
-    fn checkUntracked(self: *Repo, caller: ?*const std.process.Environ.Map) !void {
-        // Let Git resolve command overrides, includes and standard ignores.
-        // They can change file classification, never the root we just verified
-        // or the separate proof of the commit, index and physical files.
+    // Command overrides can grant access and classify files, but must never
+    // move the root or change the contents we are certifying.
+    fn configure(self: *Repo, env: *const std.process.Environ.Map, kind: Checkout) !Repo {
         var scan = self.*;
-        if (caller) |env| {
-            scan.env = try self.env.clone(self.arena);
-            try scan.env.put("GIT_WORK_TREE", ".");
+        scan.env = try self.env.clone(self.arena);
+        const commanded = env.contains("GIT_CONFIG_COUNT") or env.contains("GIT_CONFIG_PARAMETERS");
+        if (commanded) {
             var it = env.iterator();
             while (it.next()) |entry| {
                 const key = entry.key_ptr.*;
@@ -76,6 +75,19 @@ const Repo = struct {
                     try scan.env.put(key, entry.value_ptr.*);
             }
         }
+        if (kind == .auditor) try tools.isolateConfig(&self.env);
+        if (commanded or kind == .auditor) {
+            // Keep repository config out of protected directory decisions.
+            const records = try scan.git(&tools.directory_query, 1 << 20);
+            const project = tools.directoryPolicy;
+            try project(&self.env, records, if (kind == .auditor) .auditor else .caller);
+        }
+        if (kind == .auditor) return self.*;
+        try scan.env.put("GIT_WORK_TREE", ".");
+        return scan;
+    }
+
+    fn checkUntracked(self: *Repo, scan: *const Repo) !void {
         const others = [_]Text{ "ls-files", "--others", "--exclude-standard", "-z" };
         try scan.expectEmpty(&others, error.DirtyCheckout);
         const query = others ++ .{ "--ignored", "--directory" };
@@ -148,25 +160,17 @@ fn checkoutGit(
     arena: mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
-    comptime kind: Checkout,
 ) !tools.Tool {
     var git = try tools.select(arena, io, env, "git");
-    if (kind == .auditor) {
-        try tools.isolateConfig(&git.env);
-    } else {
-        // Keep caller-selected configuration files, never repository redirects.
-        const settings = [_]Text{
-            "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM",
-        };
-        for (settings) |key| if (env.get(key)) |value| try git.env.put(key, value);
-        try tools.anchorPaths(&git.env, try std.process.currentPathAlloc(io, arena), &.{
-            "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-        });
-    }
-    // Reading an absent tree in a partial clone can otherwise start a fetch.
-    // The transport restriction also covers Git predating NO_LAZY_FETCH.
-    try git.env.put("GIT_NO_LAZY_FETCH", "1");
-    try git.env.put("GIT_ALLOW_PROTOCOL", "");
+    // Keep caller-selected configuration files, never repository redirects.
+    const settings = [_]Text{
+        "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM",
+    };
+    for (settings) |key| if (env.get(key)) |value| try git.env.put(key, value);
+    try tools.anchorPaths(&git.env, try std.process.currentPathAlloc(io, arena), &.{
+        "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    });
+    try tools.localReads(&git.env);
     return git;
 }
 
@@ -181,7 +185,7 @@ fn verifyCheckout(
 ) !Source {
     const root = try Dir.cwd().openDir(io, directory, .{});
     defer root.close(io);
-    var git = try checkoutGit(arena, io, env, kind);
+    var git = try checkoutGit(arena, io, env);
     if (measurement) |m| try git.env.put("TMPDIR", m.scratch);
     var repo = Repo{
         .arena = arena,
@@ -191,13 +195,14 @@ fn verifyCheckout(
         .root = root,
         .measurement = measurement,
     };
+    const scan = try repo.configure(env, kind);
     const root_query = &.{ "rev-parse", "--is-inside-work-tree", "--show-prefix" };
     const prefix = try repo.git(root_query, 4096);
     if (!mem.eql(u8, prefix, "true\n\n")) return error.NotCheckoutRoot;
     const commit = try repo.oid("HEAD^{commit}");
     const tree = try repo.oid(try mem.concat(arena, u8, &.{ commit, "^{tree}" }));
 
-    try repo.checkUntracked(if (kind == .caller) env else null);
+    try repo.checkUntracked(&scan);
 
     const snapshot = if (measurement) |m| m.snapshot else null;
     const copy = if (snapshot) |dest| try Dir.cwd().openDir(io, dest, .{}) else null;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const cleanupFailed = @import("process.zig").cleanupFailed;
 const tools = @import("environment.zig");
 const Dir = std.Io.Dir;
 const Map = std.process.Environ.Map;
@@ -34,12 +35,9 @@ pub const Lease = struct {
     }
 
     pub fn deinit(self: Lease, io: std.Io) void {
-        if (self.alias) |path| Dir.cwd().deleteFile(io, path) catch |err| {
-            std.debug.print("warning: failed to unlink {s}: {s}\n", .{ path, @errorName(err) });
-        };
-        Dir.cwd().deleteTree(io, self.root) catch |err| {
-            std.debug.print("warning: failed to clean {s}: {s}\n", .{ self.root, @errorName(err) });
-        };
+        if (self.alias) |path|
+            Dir.cwd().deleteFile(io, path) catch |err| cleanupFailed(path, err);
+        Dir.cwd().deleteTree(io, self.root) catch |err| cleanupFailed(self.root, err);
     }
 };
 
@@ -100,13 +98,8 @@ pub fn prepare(init: std.process.Init, env: *Map, build_cache: ?Text) !Lease {
         else => return err,
     };
     // An installed runner or a compiler launcher may have no writable cache here.
-    var lease = create(init, cache, name) catch |err| switch (err) {
-        error.AccessDenied,
-        error.PermissionDenied,
-        error.ReadOnlyFileSystem,
-        => try create(init, scratch, name),
-        else => return err,
-    };
+    var lease = create(init, cache, name) catch |err|
+        if (tools.unavailable(err)) try create(init, scratch, name) else return err;
     errdefer lease.deinit(io);
     // A colon-free spelling is needed only for PATH, never for execution storage.
     if (std.mem.findScalar(u8, lease.root, ':') != null) {

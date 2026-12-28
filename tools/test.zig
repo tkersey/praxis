@@ -201,6 +201,63 @@ test "Git requires waitable status and complete output without collecting siblin
     try std.testing.expectError(incomplete, process.git(a, io, cmd, "rev-parse", false));
 }
 
+test "audit drains failed commands through exit and keeps the diagnostic tail" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var tmp = try Repo.tmpDir();
+    defer tmp.cleanup();
+    const driver = try Dir.cwd().realPathFileAlloc(io, paths.driver, a);
+    try tmp.dir.symLink(io, driver, "git", .{});
+    var env = std.process.Environ.Map.init(a);
+    const failed = "git rev-parse exited with code 78: failed scan";
+    const cases = [_]struct { mode: Text, code: u8, reason: Text, detail: Text }{
+        .{ .mode = "oversize-failure", .code = 2, .reason = "StreamTooLong", .detail = failed },
+        .{
+            .mode = "oversize-stall",
+            .code = 2,
+            .reason = "StreamTooLong",
+            .detail = "git rev-parse SIGKILL: failed scan",
+        },
+        .{
+            .mode = "oversize-diagnostic",
+            .code = 2,
+            .reason = "StreamTooLong",
+            .detail = "git rev-parse exited with code 79: [diagnostic truncated]",
+        },
+        .{
+            .mode = "linger-failure",
+            .code = 2,
+            .reason = "IncompleteCommandOutput",
+            .detail = failed,
+        },
+        .{
+            .mode = "stop-audit",
+            .code = 1,
+            .reason = "TigerStyle stopped: SIGQUIT",
+            .detail = "git rev-parse exited with code 1: driver received TERM",
+        },
+    };
+    for (cases) |case| {
+        try env.put("PRAXIS_TEST", case.mode);
+        const result = try std.process.run(a, io, .{
+            .argv = &.{ driver, "audit", "./git" },
+            .cwd = .{ .dir = tmp.dir },
+            .environ_map = &env,
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+            .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } },
+        });
+        errdefer std.debug.print("{s}: {f}\n{s}\n", .{ case.mode, result.term, result.stderr });
+        try expect(result.term == .exited and result.term.exited == case.code);
+        try expect(result.stdout.len == 0);
+        try expect(contains(result.stderr, case.reason));
+        try expect(contains(result.stderr, case.detail));
+        if (std.mem.eql(u8, case.mode, "oversize-diagnostic"))
+            try expect(contains(result.stderr, "end of oversized diagnostic"));
+    }
+}
+
 test "private measurement releases its build, workers and scratch on every failure" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const posix = std.posix;
 const SIG = posix.SIG;
@@ -6,19 +7,23 @@ const Child = std.process.Child;
 
 var signal = std.atomic.Value(u32).init(0);
 var parent: ?posix.pid_t = null;
+var audit: ?*Io.Writer = null;
+var cleanup_error: ?anyerror = null;
 const delivering: u32 = 1 << 31;
 const managed_signals = [_]SIG{ .HUP, .INT, .QUIT, .TERM };
 
 fn cancel(sig: SIG) callconv(.c) void {
     if (signal.cmpxchgStrong(0, @backingInt(sig), .monotonic, .monotonic)) |old| {
-        if (old & delivering != 0) std.c._exit(1);
+        if (old & delivering == 0) return;
+        if (builtin.link_libc) std.c._exit(1);
+        std.os.linux.exit_group(1);
     }
 }
 
 fn reason() ?SIG {
     const raw = signal.load(.monotonic) & ~delivering;
     if (raw != 0) return @fromBackingInt(raw);
-    if (parent) |expected| if (std.c.getppid() != expected) return .HUP;
+    if (parent) |expected| if (posix.getppid() != expected) return .HUP;
     return null;
 }
 
@@ -35,7 +40,14 @@ fn endDeferral() ?SIG {
 }
 
 pub fn finish() !void {
-    if (endDeferral() != null) return error.Interrupted;
+    if (endDeferral()) |sig| {
+        if (audit) |writer| {
+            const detail = writer.buffered();
+            _ = stopped(sig, detail[detail.len -| 448..]);
+        }
+        return error.Interrupted;
+    }
+    if (cleanup_error) |err| return err;
 }
 
 var failure: ?struct { git: ?Text, status: Child.Term, log: Text, truncated: bool } = null;
@@ -53,8 +65,8 @@ fn stopped(sig: SIG, detail: Text) u8 {
     var fds = [_]posix.pollfd{.{ .fd = 2, .events = posix.POLL.OUT, .revents = 0 }};
     if ((posix.poll(&fds, 0) catch 0) != 0 and fds[0].revents & posix.POLL.OUT != 0) {
         var buf: [512]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "Benchmark stopped: SIG{t}\n{s}", .{
-            sig, detail[0..@min(448, detail.len)],
+        const msg = std.fmt.bufPrint(&buf, "{s} stopped: SIG{t}\n{s}", .{
+            if (audit != null) "TigerStyle" else "Benchmark", sig, detail[0..@min(448, detail.len)],
         }) catch return 1;
         // Another writer can fill the pipe after poll. Bound this last
         // attempt without changing the caller's shared descriptor flags.
@@ -63,8 +75,16 @@ fn stopped(sig: SIG, detail: Text) u8 {
         var mask = posix.sigemptyset();
         posix.sigaddset(&mask, .ALRM);
         posix.sigprocmask(SIG.UNBLOCK, &mask, null);
-        _ = std.c.alarm(1);
-        _ = std.c.write(2, msg.ptr, msg.len);
+        if (builtin.link_libc) {
+            _ = std.c.alarm(1);
+        } else {
+            const linux = std.os.linux;
+            if (linux.setitimer(@backingInt(linux.ITIMER.REAL), &.{
+                .it_interval = .{ .sec = 0, .nsec = 0 },
+                .it_value = .{ .sec = 1, .nsec = 0 },
+            }, null) != 0) return 1;
+        }
+        _ = posix.system.write(2, msg.ptr, msg.len);
     }
     return 1;
 }
@@ -142,7 +162,7 @@ fn reserveStreams() !void {
             1 => return error.ClosedOutput,
             2 => return,
             else => {
-                _ = std.c.close(fd);
+                _ = posix.system.close(fd);
                 return;
             },
         }
@@ -168,8 +188,27 @@ fn manageSignals() void {
     posix.sigprocmask(SIG.UNBLOCK, &managed, null);
 }
 
-fn beginWorker(id: Text) !void {
-    parent = try std.fmt.parseInt(posix.pid_t, id, 10);
+// Defers can still owe other cleanup. Delay external I/O until all have run.
+pub fn cleanupFailed(path: Text, err: anyerror) void {
+    const message = "failed to remove {s}: {s}\n";
+    const args = .{ path, @errorName(err) };
+    const writer = audit orelse return std.debug.print(message, args);
+    cleanup_error = err;
+    writer.print(message, args) catch |failure_err| {
+        cleanup_error = failure_err;
+    };
+}
+
+pub fn beginAudit(stderr: *Io.Writer) !void {
+    const caller = posix.getppid();
+    manageSignals();
+    try reserveStreams();
+    try beginWorker(caller);
+    audit = stderr;
+}
+
+fn beginWorker(caller: posix.pid_t) !void {
+    parent = caller;
     setHandler(.XFSZ, fileLimit);
     // Only this single-command worker can inherit orphaned helpers.
     if (@import("builtin").os.tag == .linux) {
@@ -193,7 +232,7 @@ pub fn begin(init: std.process.Init) !?u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len == 3 and std.mem.eql(u8, args[1], "--worker")) {
-        try beginWorker(args[2]);
+        try beginWorker(try std.fmt.parseInt(posix.pid_t, args[2], 10));
         return null;
     }
     if (args.len != 1) return error.UnexpectedArgument;
@@ -206,7 +245,8 @@ pub fn begin(init: std.process.Init) !?u8 {
 
     // Drain reports larger than a pipe while supervising even a silent build.
     // Only the launcher commits a successful sample to the caller's stdout.
-    var report = Capture.start(arena, &worker, 16 << 20);
+    var report = Capture{ .arena = arena, .limit = 16 << 20 };
+    report.takeStreams(&worker);
     defer report.close();
     var forwarded = false;
     while (report.pending()) {
@@ -258,28 +298,23 @@ fn send(pid: posix.pid_t, sig: SIG) !void {
 const Text = []const u8;
 const tail_bytes = 320;
 const log_bytes_max = 4 << 20;
+const grace_ms = 2000;
 
 // File capture can silently lose a Git warning at a write limit.
 const Capture = struct {
     arena: std.mem.Allocator,
     limit: usize,
-    fds: [2]posix.pollfd,
+    fds: [2]posix.pollfd = undefined,
     out: std.ArrayList(u8) = .empty,
     log: std.ArrayList(u8) = .empty,
-    // Ordinary tools need both complete streams. Checkout instead retains
-    // diagnostics through terminal status, even after an oversized response.
     stderr_limit: ?usize = null,
     truncated: bool = false,
     overflow: bool = false,
     stopping: bool = false,
     incomplete: bool = false,
 
-    fn start(arena: std.mem.Allocator, child: *Child, limit: usize) Capture {
-        return .{
-            .arena = arena,
-            .limit = limit,
-            .fds = .{ take(&child.stdout), take(&child.stderr) },
-        };
+    fn takeStreams(self: *Capture, child: *Child) void {
+        self.fds = .{ take(&child.stdout), take(&child.stderr) };
     }
 
     fn take(file: *?Io.File) posix.pollfd {
@@ -346,15 +381,13 @@ const Capture = struct {
 
     // Retention can end before drainage. Keep waiting for EOF and exit status.
     fn record(self: *Capture, channel: usize, bytes: Text) !void {
-        if (self.stderr_limit) |limit| {
-            const stream = if (channel == 0) &self.out else &self.log;
-            const max = if (channel == 0) self.limit else limit;
-            if (bytes.len > max - stream.items.len) return error.StreamTooLong;
-            return stream.appendSlice(self.arena, bytes);
-        }
         if (channel == 1) {
-            if (bytes.len > log_bytes_max - self.log.items.len) self.truncated = true;
             if (self.stopping or self.truncated) return self.appendTail(bytes);
+            const limit = self.stderr_limit orelse log_bytes_max;
+            if (bytes.len > limit - self.log.items.len) {
+                self.truncated = true;
+                return self.appendTail(bytes);
+            }
             return self.log.appendSlice(self.arena, bytes);
         }
         if (self.stopping or self.overflow) return;
@@ -387,8 +420,10 @@ fn observe(io: Io, pid: posix.pid_t, capture: *Capture, comptime supervised: boo
     var ending: ?Io.Timestamp = null;
     var delay_ms: i32 = 1;
     while (true) { // tiger: event-loop -- drain through driver exit and EOF or grace expiry.
+        const exceeded = capture.stderr_limit != null and (capture.overflow or capture.truncated);
+        if (exceeded and ending == null) ending = .now(io, .awake);
         // With no cancellation duty and both EOFs, a blocking wait is exact.
-        if (!supervised and !capture.pending()) return;
+        if (!supervised and !exceeded and !capture.pending()) return;
         if (supervised and !capture.stopping and reason() != null) {
             // No more commands will be launched. Protect the first reason
             // and its acknowledgment from subsequent foreground signals.
@@ -401,12 +436,14 @@ fn observe(io: Io, pid: posix.pid_t, capture: *Capture, comptime supervised: boo
         }
         // The leader can exit while a helper is forwarding a warning.
         // EOF caused by killing that helper cannot establish a clean scan.
-        if (try dead(pid)) {
+        const done = try dead(pid);
+        if (done) {
             if (!capture.pending()) return;
             if (ending == null) ending = .now(io, .awake);
         }
         if (ending) |started| {
-            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= 2000) {
+            if (started.durationTo(.now(io, .awake)).toMilliseconds() >= grace_ms) {
+                if (!supervised and !done) try send(pid, .KILL);
                 capture.incomplete = capture.pending();
                 return;
             }
@@ -447,7 +484,8 @@ fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
         // Subreaping closes the gap between requesting death and the
         // kernel actually releasing descendants' open files.
         while (true) { // tiger: event-loop -- reap adopted children until ECHILD.
-            const rc = std.c.waitpid(-pid, null, 0);
+            var info: i32 = undefined;
+            const rc = posix.system.waitpid(-pid, &info, 0);
             switch (posix.errno(rc)) {
                 .SUCCESS, .INTR => continue,
                 .CHILD => break,
@@ -457,7 +495,21 @@ fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
     }
     try killed;
     try observed;
-    while (capture.pending()) try capture.drain(0);
+    if (!capture.pending()) return status;
+    const started = Io.Timestamp.now(io, .awake);
+    while (capture.pending()) {
+        if (started.durationTo(.now(io, .awake)).toMilliseconds() >= grace_ms) {
+            capture.incomplete = true;
+            break;
+        }
+        capture.drain(0) catch |err| switch (err) {
+            error.IncompleteCommandOutput => {
+                capture.incomplete = true;
+                break;
+            },
+            else => return err,
+        };
+    }
     return status;
 }
 
@@ -467,11 +519,21 @@ pub const Command = struct {
     env: *const std.process.Environ.Map,
     limit: usize,
 
-    fn spawn(self: Command, io: Io, supervised: bool, diagnostic_pipe: bool) !Child {
+    fn execute(
+        self: Command,
+        io: Io,
+        capture: *Capture,
+        benchmark: bool,
+        subcommand: ?Text,
+    ) !Child.Term {
+        const supervised = benchmark or audit != null;
+        if (supervised) try interrupted();
+        const diagnostic_pipe = !benchmark or subcommand != null;
+        if (diagnostic_pipe) try capture.log.ensureTotalCapacity(capture.arena, tail_bytes);
         // An inherited SIG_IGN automatically reaps children on Linux.
         // Every command here needs its own waitable terminal status.
         setHandler(.CHLD, SIG.DFL);
-        return std.process.spawn(io, .{
+        var child = try std.process.spawn(io, .{
             .argv = self.argv,
             .environ_map = self.env,
             .cwd = self.cwd,
@@ -480,11 +542,53 @@ pub const Command = struct {
             .stdout = .pipe,
             .stderr = if (diagnostic_pipe) .pipe else .inherit,
         });
+        defer child.kill(io);
+        capture.takeStreams(&child);
+        defer capture.close();
+        const status = if (supervised)
+            try wait(io, &child, capture)
+        else
+            try collect(io, &child, capture);
+        if (audit) |writer| {
+            const stopping = reason() != null;
+            const failed_git = subcommand != null and
+                (!status.success() or capture.log.items.len != 0);
+            const invalid = capture.incomplete or capture.overflow or capture.truncated;
+            if (stopping or failed_git or invalid)
+                try self.report(writer, subcommand, status, capture, stopping);
+            if (stopping) return error.Interrupted;
+        }
+        return status;
+    }
+
+    fn report(
+        self: Command,
+        writer: *Io.Writer,
+        subcommand: ?Text,
+        status: Child.Term,
+        capture: *const Capture,
+        stopping: bool,
+    ) !void {
+        var buf: [64]u8 = undefined;
+        const exe = std.fs.path.basename(self.argv[0]);
+        try writer.print("{s} ", .{exe});
+        if (subcommand) |name| {
+            try writer.print("{s} ", .{name});
+        } else if (std.mem.eql(u8, exe, "git")) {
+            var args = self.argv[1..];
+            while (args.len >= 2 and
+                (std.mem.eql(u8, args[0], "-C") or std.mem.eql(u8, args[0], "-c")))
+                args = args[2..];
+            if (args.len > 0) try writer.print("{s} ", .{args[0]});
+        }
+        try writer.print("{s}: ", .{describe(status, &buf)});
+        if (capture.truncated and !stopping) try writer.writeAll("[diagnostic truncated] ");
+        const log = capture.log.items;
+        try writer.writeAll(if (stopping) log[log.len -| tail_bytes..] else log);
+        try writer.writeByte('\n');
     }
 };
 
-// Keep foreground helpers in the caller's job. Only the private benchmark
-// worker owns a separate process group. Both need exit and natural EOF.
 fn collect(io: Io, child: *Child, capture: *Capture) !Child.Term {
     const pid = child.id.?;
     observe(io, pid, capture, false) catch |err| {
@@ -502,14 +606,11 @@ pub fn foreground(
     cmd: Command,
     stderr_limit: usize,
 ) !std.process.RunResult {
-    var child = try cmd.spawn(io, false, true);
-    defer child.kill(io);
-    var capture = Capture.start(alloc, &child, cmd.limit);
-    defer capture.close();
+    var capture = Capture{ .arena = alloc, .limit = cmd.limit, .stderr_limit = stderr_limit };
     defer capture.out.deinit(alloc);
     defer capture.log.deinit(alloc);
-    capture.stderr_limit = stderr_limit;
-    const status = try collect(io, &child, &capture);
+    const status = try cmd.execute(io, &capture, false, null);
+    if (capture.overflow or capture.truncated) return error.StreamTooLong;
     if (capture.incomplete) return error.IncompleteCommandOutput;
     const stdout = try capture.out.toOwnedSlice(alloc);
     errdefer alloc.free(stdout);
@@ -534,20 +635,8 @@ fn run(
     subcommand: ?Text,
     comptime supervised: bool,
 ) !Text {
-    if (supervised) try interrupted();
-    const log: std.ArrayList(u8) = if (subcommand != null)
-        try .initCapacity(arena, tail_bytes)
-    else
-        .empty;
-    var driver = try cmd.spawn(io, supervised, subcommand != null);
-    defer driver.kill(io);
-    var capture = Capture.start(arena, &driver, cmd.limit);
-    capture.log = log;
-    defer capture.close();
-    const status = if (supervised)
-        try wait(io, &driver, &capture)
-    else
-        try collect(io, &driver, &capture);
+    var capture = Capture{ .arena = arena, .limit = cmd.limit };
+    const status = try cmd.execute(io, &capture, supervised, subcommand);
     if (!status.success() or capture.log.items.len != 0 or (supervised and reason() != null)) {
         if (supervised) {
             failure = .{
@@ -557,7 +646,7 @@ fn run(
                 .truncated = capture.truncated,
             };
             try interrupted();
-        } else if (!@import("builtin").is_test) {
+        } else if (audit == null and !builtin.is_test) {
             const name = subcommand orelse return error.BuildFailed;
             var buf: [64]u8 = undefined;
             const note = if (capture.truncated) "[diagnostic truncated] " else "";

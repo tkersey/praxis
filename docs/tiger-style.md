@@ -55,8 +55,9 @@ zig run tools/tiger_style.zig -- audit --head HEAD
 ```
 
 Pass `--offline` (or set `TIGER_STYLE_AUDITOR_DIR` to a local `skills-zig`
-checkout containing the pinned commit) to run the gate completely offline from
-the verified local cache.
+checkout containing the pinned commit) to run the gate offline. The project
+audit requires all needed objects locally, even after online acquisition of the
+auditor. A partial clone with missing objects fails without fetching them.
 
 When using `--build-file` from another directory, specify compiler, cache and
 local mirror paths relative to the directory you invoke Zig from. For a local
@@ -70,7 +71,12 @@ staging repository using the selected project's protocol settings without
 URL rewrites. Only local files are available to the mirror fetch and its
 children. Online acquisition can publish a verified checkout to the cache.
 If another process publishes first, the runner verifies that checkout before
-using it.
+using it. Published directories follow the caller’s umask. If the cache cannot
+be used for staging, the runner can verify a temporary export instead. It
+still checks the physical paths, modes and bytes. Shared checkouts require
+Git’s normal approval. A repository cannot grant itself access through its
+own configuration. Local mirror helpers receive the system and global
+directory settings separately from command overrides.
 
 The compiler launcher runs in the project with the caller’s Git configuration
 for both compilation steps. The runner builds the auditor tests without
@@ -86,3 +92,11 @@ if the path contains a colon. Its copy of the Zig runner restores private
 settings and the caller's helper path before executing the selected Git.
 The final audit runs Git directly with the caller’s configuration and
 repository overrides removed.
+
+The runner waits for command groups to stop before releasing their files.
+It buffers output until cleanup. A command that exits with writers still
+active has two seconds to finish delivering output. Overflow also starts
+a two-second limit. Either excess output or missing EOF fails the run.
+Interrupts request shutdown of the active group and allow up to two seconds
+before escalation. Cleanup requires the runner to remain runnable and its
+children to stay in their command group.

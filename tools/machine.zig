@@ -11,6 +11,8 @@ pub const Environment = struct {
     release: Text,
     external_limits: Text,
     zig: Text,
+    zig_lib_dir: ?Text,
+    zig_libc: ?Text,
     filesystem_type: u64,
 };
 
@@ -32,6 +34,8 @@ pub fn describe(
         .release = try arena.dupe(u8, std.mem.sliceTo(&uname.release, 0)),
         .external_limits = limits,
         .zig = zig_version,
+        .zig_lib_dir = env.get("ZIG_LIB_DIR"),
+        .zig_libc = env.get("ZIG_LIBC"),
         .filesystem_type = try filesystemType(dir),
     };
 }
@@ -149,6 +153,25 @@ fn iso8601(arena: Allocator, millis: i64) !Text {
         time.getHoursIntoDay(), time.getMinutesIntoHour(), time.getSecondsIntoMinute(),
         ms % 1000,
     });
+}
+
+test "sample preserves Zig overrides as null, strings or raw path bytes" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("ZIG_LIBC", "");
+    const initial = try describe(arena, std.testing.io, &env, ".", "test");
+    const defaults = try std.json.Stringify.valueAlloc(arena, initial, .{});
+    try std.testing.expect(std.mem.find(u8, defaults, "\"zig_lib_dir\":null") != null);
+    try std.testing.expect(std.mem.find(u8, defaults, "\"zig_libc\":\"\"") != null);
+
+    try env.put("ZIG_LIB_DIR", "/work/link/../lib");
+    try env.put("ZIG_LIBC", "/\xff");
+    const selected = try describe(arena, std.testing.io, &env, ".", "test");
+    const json = try std.json.Stringify.valueAlloc(arena, selected, .{});
+    try std.testing.expect(std.mem.find(u8, json, "\"zig_lib_dir\":\"/work/link/../lib\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"zig_libc\":[47,255]") != null);
 }
 
 test "sample describes the actual filesystem and resource declaration" {

@@ -36,6 +36,78 @@ pub const Tool = struct { exe: Text, env: Map };
 pub const compiler_inputs = [_]Text{ "ZIG_LIB_DIR", "ZIG_LIBC" };
 pub const caches = [_]Text{ "ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_PKG_DIR" };
 
+pub fn localReads(env: *Map) !void {
+    // The transport restriction also covers Git predating NO_LAZY_FETCH.
+    try env.put("GIT_NO_LAZY_FETCH", "1");
+    try env.put("GIT_ALLOW_PROTOCOL", "");
+}
+
+pub fn unavailable(err: anyerror) bool {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => true,
+        else => false,
+    };
+}
+
+// Git resolves includes and quoting. Preserve its order, including empty values.
+pub fn configPair(env: *Map, index: usize, key: Text, value: Text) !void {
+    var buf: [64]u8 = undefined;
+    try env.put(try std.fmt.bufPrint(&buf, "GIT_CONFIG_KEY_{d}", .{index}), key);
+    try env.put(try std.fmt.bufPrint(&buf, "GIT_CONFIG_VALUE_{d}", .{index}), value);
+}
+
+pub fn configCount(env: *Map, count: usize) !void {
+    var buf: [24]u8 = undefined;
+    try env.put("GIT_CONFIG_COUNT", try std.fmt.bufPrint(&buf, "{d}", .{count}));
+}
+
+// Keep repository-local grants out of the protected settings. An extra match
+// makes an empty list distinguishable from a failed configuration read.
+pub const directory_query = [_]Text{
+    "--git-dir=/dev/null", "-c", "praxis.probe=1", "config", "--includes",
+} ++ [_]Text{
+    "--show-scope", "-z", "--get-regexp", "^(safe\\.directory|praxis\\.probe)$",
+};
+
+const Access = union(enum) { caller, auditor, mirror: *std.Io.Writer };
+
+pub fn directoryPolicy(env: *Map, records: Text, destination: Access) !void {
+    var fields = std.mem.tokenizeScalar(u8, records, 0);
+    const start = try std.fmt.parseInt(usize, env.get("GIT_CONFIG_COUNT") orelse "0", 10);
+    var count = start;
+    while (fields.next()) |scope| {
+        const record = fields.next() orelse return error.InvalidConfig;
+        // A bare key resets earlier entries just like an explicit empty value.
+        const path: Text = if (std.mem.eql(u8, record, "safe.directory"))
+            ""
+        else
+            std.mem.cutPrefix(u8, record, "safe.directory\n") orelse continue;
+        const file = std.mem.eql(u8, scope, "system") or std.mem.eql(u8, scope, "global");
+        if (file) switch (destination) {
+            .caller => continue, // Git already reads those files.
+            .auditor => {},
+            .mirror => |out| {
+                try directorySetting(out, path);
+                continue;
+            },
+        } else if (!std.mem.eql(u8, scope, "command")) continue;
+        try configPair(env, count, "safe.directory", path);
+        count += 1;
+    }
+    if (count != start) try configCount(env, count);
+}
+
+// upload-pack inherits file settings even when Git strips command overrides.
+fn directorySetting(out: *std.Io.Writer, path: Text) !void {
+    try out.writeAll("[safe]\n\tdirectory = \"");
+    for (path) |c| switch (c) {
+        '\\', '"' => try out.writeAll(&.{ '\\', c }),
+        '\n' => try out.writeAll("\\n"),
+        else => try out.writeByte(c),
+    };
+    try out.writeAll("\"\n");
+}
+
 // A private checkout and its verification must see the same Git policy.
 // Git also reads per-user ignores and attributes independently of gitconfig.
 pub fn isolateConfig(env: *Map) !void {

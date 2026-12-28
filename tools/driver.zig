@@ -42,7 +42,7 @@ fn wait(io: std.Io, calls: ?[]const u8, stubborn: bool) !u8 {
 }
 
 fn forward(io: std.Io, mode: []const u8) !u8 {
-    if (eql(u8, mode, "linger")) {
+    if (std.mem.startsWith(u8, mode, "linger")) {
         // Hold the stream past the grace period but leave when the reader
         // closes it, even when this is a foreground command with no group.
         var fds = [_]posix.pollfd{.{ .fd = 2, .events = 0, .revents = 0 }};
@@ -54,23 +54,60 @@ fn forward(io: std.Io, mode: []const u8) !u8 {
     return 0;
 }
 
+fn audit(init: std.process.Init, git: []const u8) !u8 {
+    const process = @import("process.zig");
+    const arena = init.arena.allocator();
+    var log = std.Io.Writer.Allocating.init(arena);
+    try process.beginAudit(&log.writer);
+    const result = process.foreground(arena, init.io, .{
+        .argv = &.{ git, "-C", ".", "rev-parse" },
+        .env = init.environ_map,
+        .cwd = .inherit,
+        .limit = 4096,
+    }, 4096);
+    process.finish() catch return 1;
+    try std.Io.File.stderr().writeStreamingAll(init.io, log.written());
+    _ = result catch |err| {
+        std.debug.print("error: {s}\n", .{@errorName(err)});
+        return 2;
+    };
+    return 0;
+}
+
+fn auditFailure(io: std.Io, mode: []const u8, exe: []const u8) !u8 {
+    if (eql(u8, mode, "stop-audit")) {
+        setHandler(.TERM, stopped);
+        try posix.kill(posix.getppid(), .QUIT);
+        try io.sleep(.fromSeconds(5), .awake);
+        return 0;
+    }
+    if (eql(u8, mode, "linger-failure")) {
+        _ = try std.process.spawn(io, .{ .argv = &.{ exe, "forward" } });
+    } else try largeOutput(io, .stdout());
+    try std.Io.File.stderr().writeStreamingAll(io, "failed scan\n");
+    if (eql(u8, mode, "oversize-stall")) try io.sleep(.fromSeconds(5), .awake);
+    return 78;
+}
+
+// Establish a blocked, catchable HUP even when tests run under nohup.
+fn masked(io: std.Io, exe: []const u8) !u8 {
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, .HUP);
+    posix.sigaddset(&mask, .TERM);
+    posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
+    setHandler(.HUP, posix.SIG.DFL);
+    return std.process.replace(io, .{ .argv = &.{exe} });
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
     const env = init.environ_map;
     const mode = env.get("PRAXIS_TEST") orelse return error.NoFixture;
-    // Establish a blocked, catchable HUP even when tests run under nohup.
-    // Do this in the child so the test process retains its own disposition.
-    if (eql(u8, args[1], "masked")) {
-        var mask = posix.sigemptyset();
-        posix.sigaddset(&mask, .HUP);
-        posix.sigaddset(&mask, .TERM);
-        posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
-        setHandler(.HUP, posix.SIG.DFL);
-        return std.process.replace(io, .{ .argv = &.{args[2]} });
-    }
+    if (eql(u8, args[1], "masked")) return masked(io, args[2]);
     if (eql(u8, args[1], "forward")) return forward(io, mode);
+    if (eql(u8, args[1], "audit")) return audit(init, args[2]);
     const parent = posix.getppid();
     if (parent <= 1) return error.MissingParent;
     _ = std.c.alarm(10);
@@ -80,6 +117,9 @@ pub fn main(init: std.process.Init) !u8 {
         return wait(io, env.get("PRAXIS_GIT_CALLS").?, false);
     }
     if (eql(u8, std.fs.path.basename(args[0]), "git")) {
+        if (eql(u8, mode, "stop-audit") or eql(u8, mode, "linger-failure") or
+            eql(u8, mode, "oversize-failure") or eql(u8, mode, "oversize-stall"))
+            return auditFailure(io, mode, args[0]);
         if (eql(u8, mode, "repeat")) return wait(io, env.get("PRAXIS_GIT_CALLS").?, true);
         if (eql(u8, mode, "forward") or eql(u8, mode, "linger")) {
             // The helper owns the last bytes even after this wrapper returns.
