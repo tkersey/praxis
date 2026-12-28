@@ -151,7 +151,10 @@ fn chains(r: *Run, issue: []const u8, recover: []const u8, full: []const u8) !vo
                 const needed = route[0] | route[1];
                 var table: [64]u8 = @splat(255);
                 for (rows) |row| for (0..8) |mask| {
-                    table[8 * (row & 7) + mask] = if (mask & needed == needed) row >> 3 else 4;
+                    const expected = if (mask & needed == needed) row >> 3 else 4;
+                    const slot = &table[8 * (row & mask) + mask];
+                    if (slot.* != 255 and slot.* != expected) return error.ConflictingAnswers;
+                    slot.* = expected;
                 };
                 try batch.add(&table);
             }

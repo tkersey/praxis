@@ -53,6 +53,15 @@ fn list(comptime count: usize, index: usize) [count]u64 {
     return row;
 }
 
+fn recover(route: *const factor.Lift, observed: usize, available: usize) !u8 {
+    const answer = route.decode(observed, available) catch |err| switch (err) {
+        error.MissingSupport => return 4,
+        else => return err,
+    };
+    if (answer >= 4) return error.InvalidAnswer;
+    return @intCast(answer);
+}
+
 fn chains(out: *std.Io.Writer) !void {
     for (0..64) |i| {
         const j = list(3, i);
@@ -71,11 +80,11 @@ fn chains(out: *std.Io.Writer) !void {
                     for (0..4) |history| {
                         const old: usize = @intCast(try factor.answers(history, &j));
                         for (0..8) |available| {
-                            const result = route.decode(old, available) catch |err| switch (err) {
-                                error.MissingSupport => 4,
-                                else => return err,
-                            };
-                            outputs[8 * old + available] = @intCast(result);
+                            const visible = old & available;
+                            const slot = &outputs[8 * visible + available];
+                            if (slot.* == 255) slot.* = try recover(&route, visible, available);
+                            if (slot.* != try recover(&route, old, available))
+                                return error.WithdrawalChangedAnswer;
                         }
                     }
                     var hash = std.crypto.hash.sha2.Sha256.init(.{});
