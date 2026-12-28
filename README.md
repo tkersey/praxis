@@ -290,6 +290,8 @@ Use `run.context.Guest.start` with the admitted program, a Boolean input and cap
 
 This path executes the literal blocks in memory. It has no external effects, portable encoding, host callbacks or specialization. Discarding a suspended run needs no outside cleanup.
 
+The checked program and each guest need one contiguous allocation apiece. Admission also uses temporary storage to check the slots. With a shared fixed buffer, release guests in reverse order and then release the program. Each release restores the previous buffer position, including any padding. A failed admission or start leaves the buffer at its original position.
+
 ### Let the guest choose an operation
 
 A program can declare an ordered set of bit-to-bit imports and mark the signatures that can request them. Admission checks the request site, payload and permission on calls and transfers. `run.context.Dialog.start` copies one 16-byte name per import. Two sites can name the same operation. The [guest example](test/cases/context_requests.zig) changes its second request according to a captured bit and the first reply.

@@ -152,3 +152,90 @@ test "§5 discard and recreate a paused dialog in the same fixed storage" {
         try equal(0, space.end_index);
     }
 }
+
+const small: p.run.context.Capacity = .{ .frames = 1, .values = 4, .closures = 1, .cells = 1 };
+
+fn suspendPair(space: *std.heap.FixedBufferAllocator) !void {
+    const a = space.allocator();
+    const program = try Checked.admit(a, source, .{});
+    defer program.deinit();
+    const admitted = space.end_index;
+    {
+        const first = try Dialog.start(a, program, true, &names, small);
+        defer first.deinit();
+        const request = try blocked(first);
+        const held = space.end_index;
+        {
+            const second = try Dialog.start(a, program, false, &names, small);
+            defer second.deinit();
+            try expect(!(try blocked(second)).payload);
+        }
+        try equal(held, space.end_index);
+        var fuel: usize = 1;
+        try expect(try first.reply(request, false, &fuel));
+    }
+    try equal(admitted, space.end_index);
+}
+
+test "§10.3 shared storage returns each prefix on exhaustion and reverse release" {
+    var data: [4096]u8 align(16) = undefined;
+    for (0..16) |offset| {
+        for (offset..data.len + 1) |limit| {
+            var space = std.heap.FixedBufferAllocator.init(data[0..limit]);
+            const a = space.allocator();
+            const prefix = try a.alloc(u8, offset);
+            @memset(prefix, 0xb4);
+            const result = suspendPair(&space);
+            try equal(offset, space.end_index);
+            try expect(std.mem.allEqual(u8, prefix, 0xb4));
+            result catch |err| switch (err) {
+                error.OutOfMemory => continue,
+                else => return err,
+            };
+            break;
+        } else return error.NoSuccessfulReservation;
+    }
+}
+
+test "§10.3 rejected blocks and failed starts restore the caller's mark" {
+    var data: [4096]u8 align(16) = undefined;
+    var invalid = source;
+    invalid.blocks = &.{.{ .signature = 0, .body = &body, .result = 4 }};
+    for (0..16) |offset| {
+        var space = std.heap.FixedBufferAllocator.init(&data);
+        const a = space.allocator();
+        _ = try a.alloc(u8, offset);
+        try fails(error.InvalidSlot, Checked.admit(a, invalid, .{}));
+        try equal(offset, space.end_index);
+        const program = try Checked.admit(a, source, .{});
+        const admitted = space.end_index;
+        var capacity = small;
+        capacity.frames = 0;
+        try fails(error.NoSpace, Dialog.start(a, program, true, &names, capacity));
+        try equal(admitted, space.end_index);
+        capacity.frames = std.math.maxInt(usize);
+        try fails(error.OutOfMemory, Dialog.start(a, program, true, &names, capacity));
+        try equal(admitted, space.end_index);
+        const guest = try Dialog.start(a, program, true, &names, small);
+        _ = try blocked(guest);
+        guest.deinit();
+        try equal(admitted, space.end_index);
+        program.deinit();
+        try equal(offset, space.end_index);
+    }
+}
+
+test "§10.3 an impossible run cannot wrap the end of an occupied buffer" {
+    const program = try Checked.admit(alloc, source, .{});
+    defer program.deinit();
+    var data: [4096]u8 = undefined;
+    var space = std.heap.FixedBufferAllocator.init(&data);
+    const a = space.allocator();
+    const prefix = try a.alloc(u8, 2048);
+    @memset(prefix, 0xa1);
+    var capacity = small;
+    capacity.values = (std.math.maxInt(usize) - 1024) / (2 * @sizeOf(usize));
+    try fails(error.OutOfMemory, Dialog.start(a, program, true, &names, capacity));
+    try equal(prefix.len, space.end_index);
+    try expect(std.mem.allEqual(u8, prefix, 0xa1));
+}

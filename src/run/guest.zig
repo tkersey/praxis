@@ -19,12 +19,13 @@ pub const Capacity = struct {
 
 const Run = struct {
     alloc: Allocator,
+    memory: []u8,
     program: *const Program,
     frames: []Frame,
     values: []Value,
     closures: []Closure,
     cells: []Value,
-    names: []const Dialog.Name,
+    names: []Dialog.Name,
     generation: usize,
     ordinal: u64 = 0,
     pending: ?Dialog.Request = null,
@@ -136,31 +137,37 @@ const Run = struct {
         capacity: Capacity,
     ) !*Run {
         if (bindings.len != program.imports()) return error.WrongBindings;
-        const run = try alloc.create(Run);
-        errdefer alloc.destroy(run);
-        const frames = try alloc.alloc(Frame, capacity.frames);
-        errdefer alloc.free(frames);
-        const values = try alloc.alloc(Value, capacity.values);
-        errdefer alloc.free(values);
-        const closures = try alloc.alloc(Closure, capacity.closures);
-        errdefer alloc.free(closures);
-        const names = try alloc.dupe(Dialog.Name, bindings);
-        errdefer alloc.free(names);
-        const cells = try alloc.alloc(Value, capacity.cells);
-        errdefer alloc.free(cells);
-        run.* = .{
+        const run = try reserve(alloc, program, capacity);
+        errdefer run.destroy();
+        @memcpy(run.names, bindings);
+        try run.enter(0, 0, .{ .block = program.entry(), .capture = .unit }, .{ .bit = bit });
+        if (bindings.len != 0) run.generation = try Dialog.issue();
+        return run;
+    }
+
+    fn reserve(alloc: Allocator, program: *const Program, capacity: Capacity) !*Run {
+        var owner: []Run = undefined;
+        var run: Run = .{
             .alloc = alloc,
+            .memory = undefined,
             .program = program,
-            .frames = frames,
-            .values = values,
-            .closures = closures,
-            .cells = cells,
-            .names = names,
+            .frames = undefined,
+            .values = undefined,
+            .closures = undefined,
+            .cells = undefined,
+            .names = undefined,
             .generation = 0,
         };
-        try run.enter(0, 0, .{ .block = program.entry(), .capture = .unit }, .{ .bit = bit });
-        if (names.len != 0) run.generation = try Dialog.issue();
-        return run;
+        run.memory = try @import("check").context.reserve(alloc, .{
+            .{ &owner, 1 },
+            .{ &run.frames, capacity.frames },
+            .{ &run.values, capacity.values },
+            .{ &run.closures, capacity.closures },
+            .{ &run.cells, capacity.cells },
+            .{ &run.names, program.imports() },
+        });
+        owner[0] = run;
+        return &owner[0];
     }
 
     fn pump(run: *Run, fuel: *usize) !?bool {
@@ -173,12 +180,7 @@ const Run = struct {
     }
 
     fn destroy(run: *Run) void {
-        run.alloc.free(run.cells);
-        run.alloc.free(run.names);
-        run.alloc.free(run.closures);
-        run.alloc.free(run.values);
-        run.alloc.free(run.frames);
-        run.alloc.destroy(run);
+        run.alloc.free(run.memory);
     }
 };
 

@@ -2,13 +2,41 @@ const std = @import("std");
 const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 const Sort = d.Sort;
+const Fixed = std.heap.FixedBufferAllocator;
+
+pub fn reserve(alloc: Allocator, slices: anytype) ![]u8 {
+    comptime var alignment = @alignOf(std.meta.Child(@TypeOf(slices[0][0].*)));
+    var bytes: usize = alignment - 1;
+    inline for (slices) |part| {
+        const T = std.meta.Child(@TypeOf(part[0].*));
+        if (@alignOf(T) > alignment) @compileError("reserve in descending alignment order");
+        alignment = @alignOf(T);
+        const size = std.math.mul(usize, @sizeOf(T), part[1]) catch return error.OutOfMemory;
+        bytes = std.math.add(usize, bytes, size) catch return error.OutOfMemory;
+    }
+    const v = alloc.vtable;
+    if (v.alloc == Fixed.alloc and v.resize == Fixed.resize and
+        v.remap == Fixed.remap and v.free == Fixed.free)
+    {
+        const space: *Fixed = @ptrCast(@alignCast(alloc.ptr));
+        if (bytes > space.buffer.len - space.end_index) return error.OutOfMemory;
+    }
+    const memory = try alloc.alloc(u8, bytes);
+    errdefer alloc.free(memory);
+    var space = Fixed.init(memory);
+    inline for (slices) |part| {
+        const T = std.meta.Child(@TypeOf(part[0].*));
+        part[0].* = try space.allocator().alloc(T, part[1]);
+    }
+    return memory;
+}
 
 const Storage = struct {
     alloc: Allocator,
+    memory: []u8,
     entry: usize,
     operations: usize,
     blocks: []d.Block,
-    ops: []d.Op,
 };
 
 pub const Limits = struct {
@@ -25,9 +53,7 @@ pub const CheckedProgram = opaque {
 
     pub fn deinit(self: *const CheckedProgram) void {
         const s = self.storage();
-        s.alloc.free(s.ops);
-        s.alloc.free(s.blocks);
-        s.alloc.destroy(s);
+        s.alloc.free(s.memory);
     }
 
     pub fn entry(self: *const CheckedProgram) usize {
@@ -71,21 +97,23 @@ pub const CheckedProgram = opaque {
             return error.InvalidEntry;
         }
 
-        const result = try alloc.create(Storage);
-        errdefer alloc.destroy(result);
-        const blocks = try alloc.dupe(d.Block, source.blocks);
-        errdefer alloc.free(blocks);
-        const ops = try alloc.alloc(d.Op, count);
-        errdefer alloc.free(ops);
+        var owner: []Storage = undefined;
+        var blocks: []d.Block = undefined;
+        var ops: []d.Op = undefined;
+        const memory = try reserve(alloc, .{
+            .{ &owner, 1 }, .{ &blocks, source.blocks.len }, .{ &ops, count },
+        });
+        errdefer alloc.free(memory);
+        @memcpy(blocks, source.blocks);
         try checkBlocks(alloc, source, width, blocks, ops);
-        result.* = .{
+        owner[0] = .{
             .alloc = alloc,
+            .memory = memory,
             .entry = source.entry,
             .operations = source.operations,
             .blocks = blocks,
-            .ops = ops,
         };
-        return @ptrCast(result);
+        return @ptrCast(&owner[0]);
     }
 
     fn checkBlocks(
@@ -95,8 +123,9 @@ pub const CheckedProgram = opaque {
         blocks: []d.Block,
         ops: []d.Op,
     ) !void {
-        const slots = try alloc.alloc(Sort, width);
-        defer alloc.free(slots);
+        var slots: []Sort = undefined;
+        const scratch = try reserve(alloc, .{.{ &slots, width }});
+        defer alloc.free(scratch);
         var pos: usize = 0;
         for (blocks) |*b| {
             const signature = source.signatures[b.signature];
