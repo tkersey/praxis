@@ -148,13 +148,57 @@ fn oversizedGit(repo: *Repo) !void {
     // The plain verifier runs in this process, outside the fixture's relative PATH.
     const git = try std.fs.path.join(repo.arena, &.{ repo.root, "bin", "git" });
     const process = @import("process.zig");
-    try std.testing.expectError(error.StreamTooLong, process.run(repo.arena, io, .{
+    try std.testing.expectError(error.StreamTooLong, process.git(repo.arena, io, .{
         .argv = &.{ git, "rev-parse" },
         .cwd = .{ .dir = repo.dir },
         .env = &repo.env,
         .limit = 0,
     }, "rev-parse", false));
     try run(repo, "oversize-diagnostic", null, "git rev-parse exited with code 79:");
+}
+
+test "Git requires waitable status and complete output without collecting sibling processes" {
+    const process = @import("process.zig");
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var tmp = try Repo.tmpDir();
+    defer tmp.cleanup();
+    const driver = try Dir.cwd().realPathFileAlloc(io, paths.driver, a);
+    try tmp.dir.symLink(io, driver, "git", .{});
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const git = try std.fs.path.join(a, &.{ root, "git" });
+    var env = std.process.Environ.Map.init(a);
+    try env.put("PRAXIS_TEST", "forward");
+    const cmd = process.Command{
+        .argv = &.{ git, "rev-parse" },
+        .env = &env,
+        .cwd = .{ .dir = tmp.dir },
+        .limit = 4096,
+    };
+    var previous: posix.Sigaction = undefined;
+    posix.sigaction(.CHLD, &.{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    }, &previous);
+    defer posix.sigaction(.CHLD, &previous, null);
+    try std.testing.expectError(error.GitFailed, process.git(a, io, cmd, "rev-parse", false));
+    var sibling = try std.process.spawn(io, .{
+        .argv = &.{ driver, "forward" },
+        .environ_map = &env,
+        .stderr = .ignore,
+    });
+    defer sibling.kill(io);
+    try std.testing.expectError(error.GitFailed, process.git(a, io, cmd, "rev-parse", true));
+    try expect((try sibling.wait(io)).success());
+    const warning = try process.foreground(a, io, cmd, 13);
+    try expect(warning.term.success());
+    try std.testing.expectEqualStrings("late warning\n", warning.stderr);
+    try std.testing.expectError(error.StreamTooLong, process.foreground(a, io, cmd, 12));
+    try env.put("PRAXIS_TEST", "linger");
+    const incomplete = error.IncompleteCommandOutput;
+    try std.testing.expectError(incomplete, process.git(a, io, cmd, "rev-parse", false));
 }
 
 test "private measurement releases its build, workers and scratch on every failure" {

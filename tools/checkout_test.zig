@@ -50,6 +50,7 @@ test "the snapshot, index and literal worktree all agree with the reported commi
     const via_source = try checkout.verify(alloc, io, &repo.env, via, required, null);
     try std.testing.expectEqualDeep(expected, via_source);
 
+    try dir.createDirPath(io, "src/empty-dir");
     try dir.createDirPath(io, "out/snapshot");
     const nested = try dir.realPathFileAlloc(io, "out", alloc);
     const snapshot = try dir.realPathFileAlloc(io, "out/snapshot", alloc);
@@ -69,6 +70,7 @@ test "the snapshot, index and literal worktree all agree with the reported commi
         try dir.readFileAlloc(io, "out/snapshot/src/main.zig", alloc, .unlimited),
     );
     try fails(error.FileNotFound, dir.access(io, "out/snapshot/src/local.zig", .{}));
+    try fails(error.FileNotFound, dir.access(io, "out/snapshot/src/empty-dir", .{}));
     try fails(error.FileNotFound, dir.access(io, "out/snapshot/out", .{}));
 
     try checkIndex(&repo);

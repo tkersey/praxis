@@ -47,7 +47,10 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
     // different implementation in the measured commit.
     inline for (sources) |path| {
         const compiled = @embedFile(path["tools/".len..]);
-        const saved = try files.readFileAlloc(io, path, arena, .unlimited);
+        // One extra byte distinguishes an exact file from a matching prefix.
+        const buffer = try arena.alloc(u8, compiled.len + 1);
+        defer arena.free(buffer);
+        const saved = try files.readFile(io, path, buffer);
         if (!std.mem.eql(u8, saved, compiled)) return error.RebuildMeasurementTool;
     }
     const manifest = try workload.load(arena, io, files);

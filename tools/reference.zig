@@ -35,7 +35,7 @@ fn text(object: Value, key: Text) !Text {
 fn manifest(arena: mem.Allocator, io: std.Io, root: Dir, comptime name: Text) !Value {
     errdefer std.log.info("Reading {s} manifest", .{name});
     const path = "test/reference/" ++ name ++ ".v1.json";
-    const bytes = try root.readFileAlloc(io, path, arena, .unlimited);
+    const bytes = try root.readFileAlloc(io, path, arena, .limited(1 << 20));
     const value = try std.json.parseFromSliceLeaky(Value, arena, bytes, .{});
     if ((try field(value, "version", .integer)).integer != 1) return error.WrongVersion;
     return value;
@@ -109,7 +109,7 @@ fn inventory(arena: mem.Allocator, data: Value) !Inventory {
 }
 
 fn load(arena: mem.Allocator, io: std.Io, root: Dir) !Inventory {
-    const zig = try root.readFileAlloc(io, ".zigversion", arena, .unlimited);
+    const zig = try root.readFileAlloc(io, ".zigversion", arena, .limited(128));
     const sample = try workload.load(arena, io, root);
     try assumptions(
         io,

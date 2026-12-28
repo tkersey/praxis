@@ -43,7 +43,10 @@ fn wait(io: std.Io, calls: ?[]const u8, stubborn: bool) !u8 {
 
 fn forward(io: std.Io, mode: []const u8) !u8 {
     if (eql(u8, mode, "linger")) {
-        try io.sleep(.fromSeconds(5), .awake);
+        // Hold the stream past the grace period but leave when the reader
+        // closes it, even when this is a foreground command with no group.
+        var fds = [_]posix.pollfd{.{ .fd = 2, .events = 0, .revents = 0 }};
+        _ = try posix.poll(&fds, 5000);
         return 0;
     }
     try io.sleep(.fromMilliseconds(150), .awake);

@@ -311,7 +311,9 @@ Use stable, unfiltered checkouts for both the reference check and the benchmark.
 
 Verification reads Git configuration files and standard ignores selected by the caller. Private auditor checkouts and self-tests exclude user and system settings. The final project audit uses the caller’s configuration.
 
-Each Git index, tree or ignored-path listing can occupy up to 16 MiB. Larger listings stop verification. The verifier drains staged-change and untracked-file lists without storing them. It records the exit status and up to 4 MiB of diagnostics per command. For a longer diagnostic it reports truncation and keeps the final 320 bytes. The measurement launcher accepts reports up to 16 MiB.
+Each Git index, tree or ignored-path listing can occupy up to 16 MiB. The verifier drains staged-change and untracked-file lists without storing them. Across the directories it opens in one checkout, it examines at most 524,288 entries and retains up to 16 MiB of name bytes. Empty subdirectories count toward these limits. The import check accepts Zig files up to 16 MiB. Each reference manifest must be smaller than 1 MiB and the compiler pin smaller than 128 bytes.
+
+Verification requires both a successful Git exit and complete output. Once it observes exit, the verifier gives any remaining writers two seconds to close the pipes. It records up to 4 MiB of diagnostics per command. For a longer diagnostic it reports truncation and keeps the final 320 bytes. The measurement launcher accepts reports up to 16 MiB.
 
 Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Keep upstream tools and builds outside the Praxis build graph.
 

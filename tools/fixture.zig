@@ -45,7 +45,7 @@ pub fn tmpDirAt(parent: Text) !std.testing.TmpDir {
 pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
     const root = try tmp.realPathFileAlloc(io, ".", arena);
     var env = std.process.Environ.Map.init(arena);
-    try env.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
+    try env.put("PATH", std.testing.environ.getPosix("PATH") orelse std.Io.Threaded.default_PATH);
     try env.put("HOME", root);
     var setup = try tools.select(arena, io, &env, "git");
     try tools.isolateConfig(&setup.env);
@@ -67,11 +67,12 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
 }
 
 pub fn read(repo: *const Repo, args: []const Text) !Text {
-    const result = try std.process.run(repo.arena, io, .{
+    const result = try @import("process.zig").foreground(repo.arena, io, .{
         .argv = try std.mem.concat(repo.arena, Text, &.{ &.{repo.git_tool.exe}, args }),
         .cwd = .{ .dir = repo.dir },
-        .environ_map = &repo.git_tool.env,
-    });
+        .env = &repo.git_tool.env,
+        .limit = 1 << 20,
+    }, 1 << 20);
     if (!result.term.success()) {
         std.debug.print("git {s} {f}: {s}", .{ args[0], result.term, result.stderr });
         return error.FixtureFailed;

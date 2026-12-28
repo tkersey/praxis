@@ -266,6 +266,9 @@ const Capture = struct {
     fds: [2]posix.pollfd,
     out: std.ArrayList(u8) = .empty,
     log: std.ArrayList(u8) = .empty,
+    // Ordinary tools need both complete streams. Checkout instead retains
+    // diagnostics through terminal status, even after an oversized response.
+    stderr_limit: ?usize = null,
     truncated: bool = false,
     overflow: bool = false,
     stopping: bool = false,
@@ -343,6 +346,12 @@ const Capture = struct {
 
     // Retention can end before drainage. Keep waiting for EOF and exit status.
     fn record(self: *Capture, channel: usize, bytes: Text) !void {
+        if (self.stderr_limit) |limit| {
+            const stream = if (channel == 0) &self.out else &self.log;
+            const max = if (channel == 0) self.limit else limit;
+            if (bytes.len > max - stream.items.len) return error.StreamTooLong;
+            return stream.appendSlice(self.arena, bytes);
+        }
         if (channel == 1) {
             if (bytes.len > log_bytes_max - self.log.items.len) self.truncated = true;
             if (self.stopping or self.truncated) return self.appendTail(bytes);
@@ -358,9 +367,15 @@ const Capture = struct {
 };
 
 fn dead(pid: posix.pid_t) !bool {
-    var info: posix.siginfo_t = undefined;
+    const linux = std.os.linux;
+    const on_linux = @import("builtin").os.tag == .linux;
+    var info: if (on_linux) linux.siginfo_t else posix.siginfo_t = undefined;
     info.signo = @fromBackingInt(0);
-    return switch (posix.errno(waitid(1, pid, &info, wait_flags))) {
+    const result = if (on_linux)
+        linux.errno(linux.waitid(.PID, pid, &info, wait_flags, null))
+    else
+        posix.errno(waitid(1, pid, &info, wait_flags));
+    return switch (result) {
         // Darwin also reports stops. Only exit, kill and dump are terminal.
         .SUCCESS => info.signo == .CHLD and info.code >= 1 and info.code <= 3,
         .INTR => false,
@@ -368,11 +383,13 @@ fn dead(pid: posix.pid_t) !bool {
     };
 }
 
-fn observe(io: Io, pid: posix.pid_t, capture: *Capture) !void {
+fn observe(io: Io, pid: posix.pid_t, capture: *Capture, comptime supervised: bool) !void {
     var ending: ?Io.Timestamp = null;
     var delay_ms: i32 = 1;
     while (true) { // tiger: event-loop -- drain through driver exit and EOF or grace expiry.
-        if (!capture.stopping and reason() != null) {
+        // With no cancellation duty and both EOFs, a blocking wait is exact.
+        if (!supervised and !capture.pending()) return;
+        if (supervised and !capture.stopping and reason() != null) {
             // No more commands will be launched. Protect the first reason
             // and its acknowledgment from subsequent foreground signals.
             var mask = posix.sigemptyset();
@@ -422,7 +439,7 @@ fn waitDarwin(io: Io, pid: posix.pid_t) !void {
 
 fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
     const pid = child.id.?;
-    const observed = observe(io, pid, capture);
+    const observed = observe(io, pid, capture, true);
     const killed = send(-pid, .KILL);
     if (@import("builtin").os.tag == .macos) try waitDarwin(io, pid);
     const status = try child.wait(io);
@@ -430,7 +447,7 @@ fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
         // Subreaping closes the gap between requesting death and the
         // kernel actually releasing descendants' open files.
         while (true) { // tiger: event-loop -- reap adopted children until ECHILD.
-            const rc = std.c.waitpid(-1, null, 0);
+            const rc = std.c.waitpid(-pid, null, 0);
             switch (posix.errno(rc)) {
                 .SUCCESS, .INTR => continue,
                 .CHILD => break,
@@ -449,35 +466,80 @@ pub const Command = struct {
     cwd: Child.Cwd,
     env: *const std.process.Environ.Map,
     limit: usize,
+
+    fn spawn(self: Command, io: Io, supervised: bool, diagnostic_pipe: bool) !Child {
+        // An inherited SIG_IGN automatically reaps children on Linux.
+        // Every command here needs its own waitable terminal status.
+        setHandler(.CHLD, SIG.DFL);
+        return std.process.spawn(io, .{
+            .argv = self.argv,
+            .environ_map = self.env,
+            .cwd = self.cwd,
+            .pgid = if (supervised) 0 else null,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = if (diagnostic_pipe) .pipe else .inherit,
+        });
+    }
 };
 
+// Keep foreground helpers in the caller's job. Only the private benchmark
+// worker owns a separate process group. Both need exit and natural EOF.
 fn collect(io: Io, child: *Child, capture: *Capture) !Child.Term {
-    while (capture.pending()) try capture.drain(-1);
+    const pid = child.id.?;
+    observe(io, pid, capture, false) catch |err| {
+        // On local failure even a command ignoring TERM must be waitable.
+        try send(pid, .KILL);
+        _ = try child.wait(io);
+        return err;
+    };
     return child.wait(io);
 }
 
-// Zig streams diagnostics live. Git warnings invalidate a scan.
-pub fn run(
+pub fn foreground(
+    alloc: std.mem.Allocator,
+    io: Io,
+    cmd: Command,
+    stderr_limit: usize,
+) !std.process.RunResult {
+    var child = try cmd.spawn(io, false, true);
+    defer child.kill(io);
+    var capture = Capture.start(alloc, &child, cmd.limit);
+    defer capture.close();
+    defer capture.out.deinit(alloc);
+    defer capture.log.deinit(alloc);
+    capture.stderr_limit = stderr_limit;
+    const status = try collect(io, &child, &capture);
+    if (capture.incomplete) return error.IncompleteCommandOutput;
+    const stdout = try capture.out.toOwnedSlice(alloc);
+    errdefer alloc.free(stdout);
+    return .{ .term = status, .stdout = stdout, .stderr = try capture.log.toOwnedSlice(alloc) };
+}
+
+pub fn git(
     arena: std.mem.Allocator,
     io: Io,
     cmd: Command,
-    git: ?Text,
+    name: Text,
+    comptime supervised: bool,
+) !Text {
+    return run(arena, io, cmd, name, supervised);
+}
+
+// Zig streams diagnostics live. Git warnings invalidate a scan.
+fn run(
+    arena: std.mem.Allocator,
+    io: Io,
+    cmd: Command,
+    subcommand: ?Text,
     comptime supervised: bool,
 ) !Text {
     if (supervised) try interrupted();
-    const log: std.ArrayList(u8) = if (git != null)
+    const log: std.ArrayList(u8) = if (subcommand != null)
         try .initCapacity(arena, tail_bytes)
     else
         .empty;
-    var driver = try std.process.spawn(io, .{
-        .argv = cmd.argv,
-        .environ_map = cmd.env,
-        .cwd = cmd.cwd,
-        .pgid = if (supervised) 0 else null,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = if (git != null) .pipe else .inherit,
-    });
+    var driver = try cmd.spawn(io, supervised, subcommand != null);
     defer driver.kill(io);
     var capture = Capture.start(arena, &driver, cmd.limit);
     capture.log = log;
@@ -489,20 +551,21 @@ pub fn run(
     if (!status.success() or capture.log.items.len != 0 or (supervised and reason() != null)) {
         if (supervised) {
             failure = .{
-                .git = git,
+                .git = subcommand,
                 .status = status,
                 .log = capture.log.items,
                 .truncated = capture.truncated,
             };
             try interrupted();
         } else if (!@import("builtin").is_test) {
+            const name = subcommand orelse return error.BuildFailed;
             var buf: [64]u8 = undefined;
             const note = if (capture.truncated) "[diagnostic truncated] " else "";
             std.debug.print("git {s} {s}: {s}{s}", .{
-                git.?, describe(status, &buf), note, capture.log.items,
+                name, describe(status, &buf), note, capture.log.items,
             });
         }
-        return if (git != null) error.GitFailed else error.BuildFailed;
+        return if (subcommand != null) error.GitFailed else error.BuildFailed;
     }
     if (capture.incomplete) return error.IncompleteCommandOutput;
     if (capture.overflow) return error.StreamTooLong;

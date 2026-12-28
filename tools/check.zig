@@ -162,7 +162,10 @@ fn outputLink(dir: std.Io.Dir, name: Text) !bool {
 }
 
 fn checkImports(dir: std.Io.Dir, name: Text, path: Text) !void {
-    const source = try dir.readFileAllocOptions(io, name, alloc, .unlimited, .of(u8), 0);
+    // Match the pinned auditor's file bound. readFileAllocOptions excludes its limit.
+    const file_bytes_max = 16 << 20;
+    const limit = std.Io.Limit.limited(file_bytes_max + 1);
+    const source = try dir.readFileAllocOptions(io, name, alloc, limit, .of(u8), 0);
     defer alloc.free(source);
     try imports(path, source);
 }

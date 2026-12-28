@@ -22,6 +22,8 @@ const Repo = struct {
     root: Dir,
     measurement: ?Measurement,
     directories: std.StringHashMapUnmanaged(Names) = .empty,
+    entries_left: usize = 1 << 19,
+    name_bytes_left: usize = 16 << 20,
 
     fn git(self: *const Repo, args: []const Text, limit: usize) !Text {
         const prefix = [_]Text{
@@ -40,8 +42,8 @@ const Repo = struct {
             .limit = limit,
         };
         if (builtin.link_libc and self.measurement != null)
-            return process.run(self.arena, self.io, cmd, args[0], true);
-        return process.run(self.arena, self.io, cmd, args[0], false);
+            return process.git(self.arena, self.io, cmd, args[0], true);
+        return process.git(self.arena, self.io, cmd, args[0], false);
     }
 
     fn expectEmpty(self: *const Repo, args: []const Text, comptime mismatch: anyerror) !void {
@@ -59,6 +61,7 @@ const Repo = struct {
     // Opening a name is insufficient on a case-insensitive volume. Even
     // .gitignore may resolve to a differently named file that ignores itself.
     fn entries(self: *Repo, path: Text) !Names {
+        if (builtin.link_libc and self.measurement != null) try process.interrupted();
         const parent = std.fs.path.dirname(path) orelse ".";
         const result = try self.directories.getOrPut(self.arena, parent);
         if (result.found_existing) return result.value_ptr.*;
@@ -68,6 +71,11 @@ const Repo = struct {
         names.* = .empty;
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
+            if (builtin.link_libc and self.measurement != null) try process.interrupted();
+            if (self.entries_left == 0 or entry.name.len > self.name_bytes_left)
+                return error.CheckoutTooLarge;
+            self.entries_left -= 1;
+            self.name_bytes_left -= entry.name.len;
             try names.put(self.arena, try self.arena.dupe(u8, entry.name), {});
         }
         if (!names.contains(".gitignore")) {
@@ -217,7 +225,6 @@ fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, comptime kind: Checkout
     var records = mem.tokenizeScalar(u8, tree, 0);
     var blobs: Blobs = .empty;
     while (records.next()) |record| {
-        if (builtin.link_libc and repo.measurement != null) try process.interrupted();
         const tab = mem.findScalar(u8, record, '\t') orelse return error.GitFailed;
         const path = record[tab + 1 ..];
         const names = try repo.entries(path);
@@ -261,4 +268,34 @@ fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, comptime kind: Checkout
     }
     if (index.next() != null) return error.IndexMismatch;
     return blobs;
+}
+
+test "physical name limits span directories and charge empty children only once" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const tmp_root = std.testing.environ.getPosix("TMPDIR") orelse "/tmp";
+    const fixture = @import("fixture.zig");
+    var tmp = try fixture.tmpDirAt(if (tmp_root.len == 0) "/tmp" else tmp_root);
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/bb");
+    try tmp.dir.createDirPath(io, "c/ddd");
+    try tmp.dir.createDirPath(io, "e/f");
+
+    for ([_]usize{ 2, 3 }, [_]usize{ 6, 5 }) |entries_left, name_bytes_left| {
+        var repo = Repo{
+            .arena = arena.allocator(),
+            .io = io,
+            .env = .init(arena.allocator()),
+            .git_exe = "",
+            .root = tmp.dir,
+            .measurement = null,
+            .entries_left = entries_left,
+            .name_bytes_left = name_bytes_left,
+        };
+        try std.testing.expect((try repo.entries("a/bb")).contains("bb"));
+        try std.testing.expect((try repo.entries("a/other")).contains("bb"));
+        try std.testing.expect((try repo.entries("c/ddd")).contains("ddd"));
+        try std.testing.expectError(error.CheckoutTooLarge, repo.entries("e/f"));
+    }
 }
