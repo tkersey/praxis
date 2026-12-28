@@ -63,11 +63,16 @@ local mirror paths relative to the directory you invoke Zig from. On a cache
 miss, Git reads transport settings from the selected project unless you set
 `PROTEAN_QUALIFICATION_GIT_SOURCE`. The query reads the configuration that
 Git fetch uses in that checkout. A `GIT_CONFIG` override specific to
-`git config` cannot redirect it. An explicit local mirror requires Git's
-`file` transport to be allowed by `GIT_ALLOW_PROTOCOL` when set.
+`git config` cannot redirect it.
+
+For an explicit local mirror, the runner checks `GIT_ALLOW_PROTOCOL` if set.
+Otherwise the selected Git tests file access against the empty staging
+repository with the caller’s protocol settings and no URL rewrites.
+The mirror fetch and its children can use only local files.
 
 The auditor runs its own tests with private Git settings. Some tests clear
 their environment before calling Git. A temporary copy of the Zig runner
 restores those settings and executes the selected Git for each test call.
+The compiler launcher keeps its own configuration in both phases.
 The final audit runs Git directly with the caller’s configuration and
 repository overrides removed.

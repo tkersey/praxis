@@ -74,6 +74,12 @@ pub fn main(init: std.process.Init) !u8 {
     defer git_env.deinit();
     const arena = init.arena.allocator();
     try anchorEnvironment(&git_env, try std.process.currentPathAlloc(init.io, arena));
+    // Acquisition and verification already run Git in other directories.
+    // The compiler keeps its configuration. Only self-test Git uses the shim.
+    var test_env = try git_env.clone(allocator);
+    defer test_env.deinit();
+    var lease = try private_git.prepare(init, &git_env, &test_env);
+    defer lease.deinit(init.io);
 
     const repo_root = try resolveRepoRoot(allocator, init.io, &git_env, stderr, options.source);
     defer allocator.free(repo_root);
@@ -97,12 +103,6 @@ pub fn main(init: std.process.Init) !u8 {
         "TigerStyle: head={s} auditor={s}\n",
         .{ options.head, auditor_revision },
     );
-    // The auditor's self-tests create private commits. They must run with
-    // just Git, even when the user's normal commits require a signing tool.
-    var test_env = try privateEnvironment(allocator, &git_env);
-    defer test_env.deinit();
-    var lease = try private_git.prepare(init, &git_env, &test_env);
-    defer lease.deinit(init.io);
     if (!try runChildStreaming(allocator, init.io, options.scratch, &test_env, &.{
         zig_exe, "test", auditor_main,
     })) return 2;
@@ -228,23 +228,13 @@ fn acquireAuditorRevision(
 ) !AuditorCheckout {
     if (git_env.get("TIGER_STYLE_AUDITOR_DIR")) |local_source| {
         if (local_source.len > 0) {
-            // The mirror can narrow the caller's allowlist, never extend it.
-            if (git_env.get("GIT_ALLOW_PROTOCOL")) |allowed| {
-                var protocols = std.mem.splitScalar(u8, allowed, ':');
-                while (protocols.next()) |protocol| {
-                    if (std.mem.eql(u8, protocol, "file")) break;
-                } else return error.FileTransportDenied;
-            }
             // Resolve relative mirrors against caller CWD before git runs with -C stage_dir.
             const resolved = try std.Io.Dir.cwd().realPathFileAlloc(io, local_source, allocator);
             defer allocator.free(resolved);
-            var local_env = try privateEnvironment(allocator, git_env);
-            defer local_env.deinit();
-            try local_env.put("GIT_ALLOW_PROTOCOL", "file");
             return exportVerifiedCheckout(
                 allocator,
                 io,
-                &local_env,
+                git_env,
                 writer,
                 resolved,
                 expected_revision,
@@ -329,15 +319,27 @@ fn buildFetchEnv(
     repo_root: []const u8,
 ) !std.process.Environ.Map {
     const config_source = git_env.get("PROTEAN_QUALIFICATION_GIT_SOURCE") orelse repo_root;
+    return transportEnvironment(allocator, io, git_env, config_source, .online);
+}
+
+fn transportEnvironment(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    git_env: *const std.process.Environ.Map,
+    config_source: []const u8,
+    comptime kind: enum { online, mirror },
+) !std.process.Environ.Map {
     var env = try git_env.clone(allocator);
     errdefer env.deinit();
     // GIT_CONFIG acts as --file for git config alone. Read the settings
     // that a fetch in the selected project would actually consult.
     _ = env.swapRemove("GIT_CONFIG");
     // Guarantee a match so stderr tracing and a failed query are unambiguous.
-    const transport_pattern =
-        "^(url|http|https|credential|protocol|transfer)\\." ++
-        "|^core\\.(sshcommand|gitproxy|askpass)$|^praxis\\.transportprobe$";
+    const transport_pattern = switch (kind) {
+        .online => "^(url|http|https|credential|protocol|transfer)\\." ++
+            "|^core\\.(sshcommand|gitproxy|askpass)$|^praxis\\.transportprobe$",
+        .mirror => "^(protocol(\\.file)?\\.allow|praxis\\.transportprobe)$",
+    };
     const transport_res = try captureGit(allocator, io, &env, &.{
         "-C",              config_source, "-c", "praxis.transportprobe=1",
         "config",          "--includes",  "-z", "--get-regexp",
@@ -350,10 +352,12 @@ fn buildFetchEnv(
 
     try tools.isolateConfig(&env);
     // Helpers run only during fetch and need their caller-relative settings.
-    if (git_env.get("XDG_CONFIG_HOME")) |xdg| {
-        try env.put("XDG_CONFIG_HOME", xdg);
-    } else {
-        _ = env.swapRemove("XDG_CONFIG_HOME");
+    if (kind == .online) {
+        if (git_env.get("XDG_CONFIG_HOME")) |xdg| {
+            try env.put("XDG_CONFIG_HOME", xdg);
+        } else {
+            _ = env.swapRemove("XDG_CONFIG_HOME");
+        }
     }
     var count: usize = 0;
     var entries = std.mem.tokenizeScalar(u8, transport_res.stdout, 0);
@@ -483,6 +487,35 @@ fn exportVerifiedCheckout(
     return .{ .path = owned, .temporary = true };
 }
 
+// Git versions differ on the default file policy. Ask the selected Git in
+// the empty stage, without URL rewrites or contact with the mirror. Only
+// then narrow the real fetch and its descendants to local files.
+fn mirrorEnvironment(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    caller: *const std.process.Environ.Map,
+    writer: anytype,
+    stage: []const u8,
+) !std.process.Environ.Map {
+    if (caller.get("GIT_ALLOW_PROTOCOL")) |allowed| {
+        var protocols = std.mem.splitScalar(u8, allowed, ':');
+        while (protocols.next()) |protocol| {
+            if (std.mem.eql(u8, protocol, "file")) break;
+        } else return error.FileTransportDenied;
+    } else {
+        var policy = try transportEnvironment(allocator, io, caller, stage, .mirror);
+        defer policy.deinit();
+        const refs = try runCapture(allocator, io, &policy, writer, &.{
+            "-C", stage, "ls-remote", ".",
+        }, 4096);
+        allocator.free(refs);
+    }
+    var env = try privateEnvironment(allocator, caller);
+    errdefer env.deinit();
+    try env.put("GIT_ALLOW_PROTOCOL", "file");
+    return env;
+}
+
 fn populateAuditorStage(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -499,7 +532,13 @@ fn populateAuditorStage(
     }, 4096);
     allocator.free(init_out);
 
-    const fetch_out = try runCapture(allocator, io, env, writer, &.{
+    var local = if (std.fs.path.isAbsolute(source_url))
+        try mirrorEnvironment(allocator, io, env, writer, stage_dir)
+    else
+        null;
+    defer if (local) |*settings| settings.deinit();
+    const fetch_env = if (local) |*settings| settings else env;
+    const fetch_out = try runCapture(allocator, io, fetch_env, writer, &.{
         "-C",
         stage_dir,
         "-c",
@@ -898,6 +937,47 @@ test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cac
             corrupt_dest,
         ),
     );
+}
+
+test "a local mirror uses Git's file policy before narrowing an allowed fetch" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = try testScratch();
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("TMPDIR", root);
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    const fixture = try testSetupMirror(&tmp, root, "mirror", &env, &out.writer);
+    defer alloc.free(fixture.mirror);
+    defer alloc.free(fixture.sha);
+    try env.put("TIGER_STYLE_AUDITOR_DIR", fixture.mirror);
+    try env.put("GIT_PROTOCOL_FROM_USER", "0");
+    try env.put("GIT_CONFIG_COUNT", "1");
+    try env.put("GIT_CONFIG_KEY_0", "protocol.file.allow");
+    const Case = struct { policy: []const u8, list: ?[]const u8 = null, allowed: bool };
+    for ([_]Case{
+        .{ .policy = "never", .allowed = false },
+        .{ .policy = "user", .allowed = false },
+        .{ .policy = "always", .allowed = true },
+        .{ .policy = "never", .list = "file:https", .allowed = true },
+    }) |case| {
+        try env.put("GIT_CONFIG_VALUE_0", case.policy);
+        _ = env.swapRemove("GIT_ALLOW_PROTOCOL");
+        if (case.list) |list| try env.put("GIT_ALLOW_PROTOCOL", list);
+        const acquire = acquireAuditorRevision;
+        if (acquire(alloc, io, &env, ".", &out.writer, true, fixture.sha)) |ok| {
+            var checkout = ok;
+            defer checkout.deinit(alloc, io);
+            try std.testing.expect(case.allowed);
+        } else |err| {
+            try std.testing.expect(!case.allowed);
+            try std.testing.expectEqual(error.CommandFailed, err);
+        }
+    }
 }
 
 test "relative local auditor mirror resolves against caller working directory" {

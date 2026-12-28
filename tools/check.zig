@@ -212,7 +212,9 @@ test "every Zig source respects its layer and case files match registered suites
                 if (entry.kind == .file and entry.basename[0] == '.' and
                     among(extension, &.{ ".swp", ".swo", ".swn" })) continue;
                 if (among(extension, &.{ ".json", ".jsonl", ".zon" }) or
-                    mem.eql(u8, entry.basename, ".DS_Store")) continue;
+                    (entry.kind == .file and among(entry.basename, &.{
+                        ".DS_Store", ".gitignore", ".gitattributes",
+                    }))) continue;
                 std.debug.print("Unexpected source or fixture: {s}/{s}\n", .{ root, entry.path });
                 return error.UnexpectedFile;
             }
