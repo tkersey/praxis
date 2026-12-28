@@ -27,7 +27,8 @@ fn verify(process: std.process.Init) ![]const u8 {
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
     const name = try std.fmt.allocPrint(arena, "praxis-{x}", .{nonce});
-    const tmp = process.environ_map.get("TMPDIR") orelse "/tmp";
+    const dir = process.environ_map.get("TMPDIR") orelse "";
+    const tmp = if (dir.len == 0) "/tmp" else dir;
     const parent = try Io.Dir.cwd().openDir(io, tmp, .{});
     defer parent.close(io);
     try parent.createDir(io, name, .fromMode(0o700));
