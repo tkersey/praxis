@@ -121,8 +121,46 @@ fn check(r: *Run, n: usize, mode: Mode) !Trial {
     return .{ .trusted = trusted, .input = input, .rows = table.rows };
 }
 
+fn goals(r: *Run) !void {
+    const full = try r.parse(Table, try r.run(&.{ r.args[1], "2", "inspect" }, ""));
+    try verify(full, 2, .inspect, true);
+    var records = std.Io.Reader.fixed(try r.run(&.{ r.args[0], "--goals" }, ""));
+    var first: []const u8 = undefined;
+    var merges: usize = 0;
+    var states: usize = 0;
+    for (0..256) |goal| {
+        const size = try records.takeByte();
+        const trusted = try r.hex(try records.take(66));
+        const input = try records.take(size);
+        if (goal == 0) first = trusted;
+        if (goal == 1) try r.reject(&.{ r.args[2], first }, input, "WrongPlan");
+        const plan = try expand(r, try r.run(&.{ r.args[2], trusted }, input), 2);
+        try equal(0, plan.actions);
+        const masks = [_]usize{ goal % 16, goal / 16 };
+        var menus: [2]usize = undefined;
+        for (masks, plan.rows, &menus) |mask, row, *value| {
+            const permissions = unpack(mask);
+            value.* = menu(permissions[0..4]);
+            try equal(value.*, full.rows[mask].view);
+            try equal(value.*, row.view);
+            try equal(0, row.edges.len);
+        }
+        if (goal == 0x69) try equal([2]usize{ 2, 4 }, menus);
+        if (goal == 255) try equal([2]usize{ 15, 15 }, menus);
+        const merged = menus[0] == menus[1];
+        try equal(merged, plan.rows[0].class == plan.rows[1].class);
+        try equal(if (merged) @as(usize, 1) else 2, plan.states);
+        merges += @intFromBool(merged);
+        states += plan.states;
+    }
+    try equal(0, records.bufferedLen());
+    try equal(58, merges);
+    try equal(454, states);
+}
+
 pub fn compare(r: *Run) ![]const u8 {
     if (r.args.len != 3) return error.InvalidArguments;
+    try goals(r);
     var entries: usize = 0;
     var transitions: usize = 0;
     for (1..5) |n| {
@@ -142,7 +180,8 @@ pub fn compare(r: *Run) ![]const u8 {
     }
     return std.fmt.allocPrint(
         r.arena,
-        "Checked {d} amendment entries and {d} transitions per executable.\n",
+        "Checked 512 policy menus over 256 goals with 58 merges and 198 splits.\n" ++
+            "Checked {d} amendment entries and {d} transitions per executable.\n",
         .{ entries, transitions },
     );
 }

@@ -183,6 +183,24 @@ const Race = struct {
     receipts: [2]?usize,
 };
 
+const Migration = struct { constants: usize, menu: usize };
+
+fn checkMigrations(records: []const Migration) !void {
+    try equal(16, records.len);
+    var conflicts: usize = 0;
+    for (records, 0..) |record, mask| {
+        const choices = menu(mask);
+        try equal(Migration{ .constants = choices & 9, .menu = choices }, record);
+        const zeros: usize = @intFromBool(mask & 5 == 5);
+        try equal(zeros + 8 * @as(usize, @intFromBool(mask & 10 == 10)), record.constants);
+        for (records[0..mask]) |prior| {
+            if (prior.constants == record.constants and prior.menu != record.menu) conflicts += 1;
+        }
+    }
+    try equal(21, conflicts);
+    try equal([_]usize{ 1, 5, 3 }, .{ records[5].menu, records[7].menu, records[13].menu });
+}
+
 fn races(trials: []const Race, q: Query) !void {
     try equal(512, trials.len);
     var counts: [3]usize = @splat(0);
@@ -211,6 +229,8 @@ fn races(trials: []const Race, q: Query) !void {
     };
     try equal([_]usize{ 128, 128, 256 }, counts);
 }
+
+const Report = struct { trials: []const Race, migrations: []const Migration };
 
 fn fixture(r: *const Run) !void {
     const Record = struct { profile: Text, visible: usize, source: Text };
@@ -241,8 +261,9 @@ fn derive(r: *const Run, q: Query) !Trial {
     var sim: Simulation = .{};
     try sim.check(table, q, false);
     if (q.profile == .amend) {
-        const trials = try r.parse([]const Race, try r.run(&.{ r.args[3], trusted }, input));
-        try races(trials, q);
+        const report = try r.parse(Report, try r.run(&.{ r.args[3], trusted }, input));
+        try checkMigrations(report.migrations);
+        try races(report.trials, q);
     }
     return .{ .trusted = trusted, .input = input, .table = table, .pairs = try sim.minimum(table) };
 }
