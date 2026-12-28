@@ -441,6 +441,13 @@ fn buildFetchEnv(
     return env;
 }
 
+fn cacheError(err: anyerror, missing: anyerror) anyerror {
+    return switch (err) {
+        error.FileNotFound, error.NotDir => missing,
+        else => if (tools.unavailable(err)) error.CacheUnavailable else err,
+    };
+}
+
 fn verifyPinned(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -449,20 +456,16 @@ fn verifyPinned(
     expected_revision: []const u8,
 ) !void {
     const cwd = std.Io.Dir.cwd();
-    const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
-        if (err == error.FileNotFound) return error.AuditorCacheMissing;
-        return if (tools.unavailable(err)) error.CacheUnavailable else err;
-    };
+    const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+        return cacheError(err, error.AuditorCacheMissing);
     if (stat.kind != .directory) return error.AuditorCacheCorrupted;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     // Do not let a missing cache checkout select a repository above it.
     const git = try std.fs.path.join(arena.allocator(), &.{ path, ".git" });
-    const metadata = cwd.statFile(io, git, .{ .follow_symlinks = false }) catch |err| {
-        if (err == error.FileNotFound) return error.AuditorCacheCorrupted;
-        return if (tools.unavailable(err)) error.CacheUnavailable else err;
-    };
+    const metadata = cwd.statFile(io, git, .{ .follow_symlinks = false }) catch |err|
+        return cacheError(err, error.AuditorCacheCorrupted);
     if (metadata.kind != .directory and metadata.kind != .file)
         return error.AuditorCacheCorrupted;
     const verify = @import("checkout.zig").verifyAuditor;
