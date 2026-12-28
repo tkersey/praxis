@@ -287,6 +287,7 @@ fn addDetachedTests(
         .name = "praxis-owner",
         .root_module = owner,
     }));
+    verify_protocol.addFileArg(b.path("test/fixtures/source-v1.json"));
     protocol.dependOn(&verify_protocol.step);
     return verifier;
 }
@@ -404,6 +405,7 @@ fn registerCaseSuites(
         .{ lineage, "scoped" },
         .{ lineage, "owner" },
         .{ lineage, "wire" },
+        .{ lineage, "source" },
         .{ context, "context_late" },
         .{ context, "context_issue" },
         .{ context, "context_stream" },

@@ -32,6 +32,14 @@ For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection c
 
 `bench` writes deterministic JSON Lines. `test-lineage` checks them against [the versioned inventory](test/fixtures/boolean-v1.jsonl). Each runtime is shared by its cuts. A serialized cut costs 126 bytes. The simulation uses one u32 per raw state. Its first 64 entries supply the 256-byte entry map. The detached encoder costs 320 bytes including that map and one shared plan identity. The counts exclude build scratch, executable code, allocator overhead and host records. They measure representation size only.
 
+### Read or write a finite Boolean source
+
+`language.boolean.Source.init(term, promise)` and `Source.restore(bytes)` produce the same checked value. The source holds neither a binding for the first hole nor the permission mask. Both are entry arguments. Pass the term and promise to `compiler.compile`, then admit the resulting runtime with the trusted identity before execution.
+
+The [example record](test/fixtures/source-v1.json) encodes the XOR term with both edits enabled and both replies visible. The JSON wraps the hex bytes for inspection. The `PRAX` version-one source record uses kind 1. Its little-endian body starts with finite profile 1, Boolean form 1 and protocol 1–4, each a 16-bit tag. One byte selects visible replies by bit. A 64-bit instruction count precedes the [16-bit opcode tags](src/data/catalog.zig). There are at most 64 instructions. `source.freeze(&buffer)` writes into caller-owned storage of up to `Source.max_size` bytes.
+
+`zig build test-protocol` checks that the independently encoded record and the Zig builder produce identical runtime bytes and entries. The reader also validates the stack and rejects unsupported tags before compilation.
+
 ### Link independently supplied Boolean components
 
 `language.boolean.port(term, allowed)` emits a complete offer before either converter arrives. A recipient needs only this offer and the two converter records. Every field after the four ASCII version bytes occupies one byte.
