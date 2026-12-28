@@ -175,6 +175,43 @@ const Simulation = struct {
     }
 };
 
+const Race = struct {
+    entry: usize,
+    y: usize,
+    edit: usize,
+    activation: usize,
+    receipts: [2]?usize,
+};
+
+fn races(trials: []const Race, q: Query) !void {
+    try equal(512, trials.len);
+    var counts: [3]usize = @splat(0);
+    var i: usize = 0;
+    for (0..64) |entry| for (0..4) |y| {
+        if (menu(entry) & bit(y) == 0) continue;
+        for (0..8) |edit| {
+            var h = History{ .entry = entry };
+            _ = h.step(10 + edit, q);
+            const activation = h.step(y, q);
+            var receipts: [2]?usize = @splat(null);
+            if (activation == 1) for (&receipts, 4..) |*out, a| {
+                var branch = h;
+                out.* = branch.step(a, q);
+            };
+            try equal(Race{
+                .entry = entry,
+                .y = y,
+                .edit = edit,
+                .activation = activation,
+                .receipts = receipts,
+            }, trials[i]);
+            counts[if (activation == 2) 0 else if (h.entry != entry) 1 else 2] += 1;
+            i += 1;
+        }
+    };
+    try equal([_]usize{ 128, 128, 256 }, counts);
+}
+
 const Trial = struct { trusted: Text, input: Text, table: Table, pairs: usize };
 
 fn derive(r: *const Run, q: Query) !Trial {
@@ -186,6 +223,10 @@ fn derive(r: *const Run, q: Query) !Trial {
     const table = try r.parse(Table, try r.run(&.{ r.args[2], trusted }, input));
     var sim: Simulation = .{};
     try sim.check(table, q, false);
+    if (q.profile == .amend) {
+        const trials = try r.parse([]const Race, try r.run(&.{ r.args[3], trusted }, input));
+        try races(trials, q);
+    }
     return .{ .trusted = trusted, .input = input, .table = table, .pairs = try sim.minimum(table) };
 }
 
@@ -209,7 +250,8 @@ fn changedPromise(fixed: Table, q: Query) !void {
 }
 
 pub fn compare(r: *Run) ![]const u8 {
-    try equal(3, r.args.len);
+    try equal(4, r.args.len);
+    for (1..3) |visible| _ = try derive(r, .{ .profile = .amend, .visible = visible });
     var pairs: usize = 0;
     const profiles = [_]Profile{ .inspect, .activate, .remove, .amend };
     for (profiles, [_]usize{ 10, 69, 69, 96 }) |profile, states| {
@@ -244,7 +286,8 @@ pub fn compare(r: *Run) ![]const u8 {
         }
     }
     try equal(10779, pairs);
-    return "Replayed witnesses for 10,779 pairs of reachable rows across six profiles.\n" ++
+    return "Checked 512 owner races under each of three receipt promises.\n" ++
+        "Replayed witnesses for 10,779 pairs of reachable rows across six profiles.\n" ++
         "Checked 10,752 protocol edges per arm and " ++
         "128 fixed-dispatch disagreements per changed promise.\n";
 }
