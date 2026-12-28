@@ -73,11 +73,16 @@ If another process publishes first, the runner verifies that checkout before
 using it.
 
 The compiler launcher runs in the project with the caller’s Git configuration
-for both compilation steps. If the caller leaves `ZIG_LOCAL_CACHE_DIR` unset,
-the runner provides a temporary local cache. It builds the auditor tests without
-executing them, then runs the test binary with private Git settings. Some
-tests clear their environment before calling Git. The test program sees only
-a temporary copy of the Zig runner on its search path. This entry restores
-private settings and the caller's helper path before executing the selected Git.
+for both compilation steps. The runner builds the auditor tests without
+executing them, then runs them in a private directory with private Git settings.
+The directory holds the test binary and serves as the local compiler cache
+when `ZIG_LOCAL_CACHE_DIR` is unset. It lives in the build cache or, for a
+direct invocation, in Zig’s selected local or global cache. An installed
+runner can fall back to executable temporary storage if that cache is unavailable.
+
+Some tests clear their environment before calling Git. The test program sees
+only the private directory on its search path, through a temporary symlink
+if the path contains a colon. Its copy of the Zig runner restores private
+settings and the caller's helper path before executing the selected Git.
 The final audit runs Git directly with the caller’s configuration and
 repository overrides removed.

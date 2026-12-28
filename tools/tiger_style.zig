@@ -30,7 +30,7 @@ const git_override_vars = [_][]const u8{
 
 const Options = struct {
     source: []const u8 = ".",
-    scratch: ?[]const u8 = null,
+    build_cache: ?[]const u8 = null,
     head: []const u8 = "HEAD",
     offline: bool = false,
 };
@@ -82,7 +82,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer git_env.deinit();
     const arena = init.arena.allocator();
     try anchorEnvironment(init.io, &git_env, try std.process.currentPathAlloc(init.io, arena));
-    var lease = try private_git.prepare(init, &git_env);
+    var lease = try private_git.prepare(init, &git_env, options.build_cache);
     defer lease.deinit(init.io);
 
     const repo_root = try resolveRepoRoot(allocator, init.io, &git_env, stderr, options.source);
@@ -120,9 +120,8 @@ pub fn main(init: std.process.Init) !u8 {
     // The fixture runner can only find the private Git entry. It restores
     // the selected helper path even if a test replaces its entire environment.
     var test_env = try privateEnvironment(arena, &git_env);
-    try test_env.put("PATH", lease.root);
-    const scratch = options.scratch orelse lease.root;
-    if (!try runChildStreaming(allocator, init.io, scratch, &test_env, &.{tests})) return 2;
+    try test_env.put("PATH", lease.bin());
+    if (!try runChildStreaming(allocator, init.io, lease.root, &test_env, &.{tests})) return 2;
 
     if (!try runChildStreaming(allocator, init.io, repo_root, &git_env, &.{
         zig_exe,        "run",    auditor_main, "--",
@@ -138,7 +137,7 @@ fn parseOptions(argv: []const []const u8) !Options {
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--build")) {
         if (argv.len < 4) return error.MissingPath;
         options.source = argv[2];
-        options.scratch = argv[3];
+        options.build_cache = argv[3];
         index = 4;
     }
     while (index < argv.len) : (index += 1) {
@@ -596,6 +595,10 @@ fn runChildStreaming(
     return result.term == .exited and result.term.exited == 0;
 }
 
+test {
+    _ = private_git;
+}
+
 test "parseOptions accepts audit, head, and offline flags" {
     const defaults = try parseOptions(&.{"tiger_style"});
     try std.testing.expectEqualStrings("HEAD", defaults.head);
@@ -614,7 +617,7 @@ test "parseOptions accepts audit, head, and offline flags" {
         "tiger_style", "--build", "src tree", "out:cache", "audit", "--head", "HEAD", "--offline",
     });
     try std.testing.expectEqualStrings("src tree", build.source);
-    try std.testing.expectEqualStrings("out:cache", build.scratch.?);
+    try std.testing.expectEqualStrings("out:cache", build.build_cache.?);
     try std.testing.expect(build.offline);
     try std.testing.expectError(
         error.MissingPath,
