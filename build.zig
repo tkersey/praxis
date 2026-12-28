@@ -87,17 +87,26 @@ fn createCoreModules(
     b: *Build,
     target: Build.ResolvedTarget,
     optimize: std.lang.Optimize,
+    visibility: enum { public, private },
 ) CoreModules {
-    const data = b.addModule("praxis_data", .{
+    const data_options: Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/data/root.zig"),
         .target = target,
         .optimize = optimize,
-    });
-    const lib = b.addModule("praxis", .{
+    };
+    const lib_options: Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/praxis.zig"),
         .target = target,
         .optimize = optimize,
-    });
+    };
+    const data = switch (visibility) {
+        .public => b.addModule("praxis_data", data_options),
+        .private => b.createModule(data_options),
+    };
+    const lib = switch (visibility) {
+        .public => b.addModule("praxis", lib_options),
+        .private => b.createModule(lib_options),
+    };
     lib.addImport("praxis_data", data);
     const law = createModule(b, "src/law/root.zig", target, optimize);
     law.addImport("praxis_data", data);
@@ -202,6 +211,74 @@ fn addAuditStep(
     return .{ .step = audit_step, .root = audit_root, .run = audit, .outputs = outputs };
 }
 
+fn compareDetached(
+    b: *Build,
+    verifier: *Build.Step.Compile,
+    suite: []const u8,
+) *Build.Step.Run {
+    const comparison = b.addRunArtifact(verifier);
+    comparison.color = .disable;
+    comparison.addArg(suite);
+    return comparison;
+}
+
+fn addDetachedTests(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    boundary: *Build.Step,
+    protocol: *Build.Step,
+) void {
+    const host = b.graph.host;
+    const detached = createModule(b, "test/consumer/table_recover.zig", host, optimize);
+    detached.addImport("praxis_data", mods.data);
+    detached.addImport("check", mods.check);
+    detached.addImport("run", mods.run);
+    const runner = b.addExecutable(.{ .name = "praxis-table-run", .root_module = detached });
+
+    const amendments = b.step(
+        "test-amendments",
+        "Compare independent amendment programs after producer exit",
+    );
+    const issue = createModule(b, "apps/amendments.zig", host, optimize);
+    issue.addImport("praxis", mods.lib);
+    const edit_control = "test/conventional/amendments.zig";
+    runTests(b, amendments, createModule(b, edit_control, target, optimize));
+    const verifier = b.addExecutable(.{
+        .name = "verify-detached",
+        .root_module = hostModule(b, "tools/detached.zig", optimize),
+    });
+    const verify_edits = compareDetached(b, verifier, "amendments");
+    verify_edits.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-amend-issue",
+        .root_module = issue,
+    }));
+    verify_edits.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-amend-control",
+        .root_module = createModule(b, edit_control, host, optimize),
+    }));
+    verify_edits.addArtifactArg(runner);
+    amendments.dependOn(&verify_edits.step);
+    boundary.dependOn(amendments);
+
+    const source = createModule(b, "apps/protocol.zig", host, optimize);
+    source.addImport("praxis", mods.lib);
+    const history_control = "test/conventional/protocol.zig";
+    runTests(b, protocol, createModule(b, history_control, target, optimize));
+    const verify_protocol = compareDetached(b, verifier, "protocol");
+    verify_protocol.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-protocol-issue",
+        .root_module = source,
+    }));
+    verify_protocol.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-protocol-control",
+        .root_module = createModule(b, history_control, host, optimize),
+    }));
+    verify_protocol.addArtifactArg(runner);
+    protocol.dependOn(&verify_protocol.step);
+}
+
 fn addTestSuites(
     b: *Build,
     target: Build.ResolvedTarget,
@@ -233,6 +310,11 @@ fn addTestSuites(
     const stream = b.step("test-stream", "Check delayed interpretation and change of handler");
     const protocol = b.step("test-protocol", "Check serialized runtime against source histories");
     runTests(b, lineage, mods.conventional);
+    const local = if (target.query.isNative())
+        mods
+    else
+        createCoreModules(b, b.graph.host, optimize, .private);
+    addDetachedTests(b, target, optimize, local, boundary, protocol);
     kernel.dependOn(protocol);
     lineage.dependOn(protocol);
     all.dependOn(strategy);
@@ -501,7 +583,7 @@ fn addWasmRecovery(
 pub fn build(b: *Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const mods = createCoreModules(b, target, optimize);
+    const mods = createCoreModules(b, target, optimize, .public);
     const steps = addTestSuites(b, target, optimize, mods);
     addDemosAndWasm(b, target, optimize, mods, steps);
     steps.all.dependOn(steps.audit_step);
