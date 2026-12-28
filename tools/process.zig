@@ -541,8 +541,9 @@ const Terminal = struct {
             current = try foregroundGroup(self.fd, null);
         }
         if (current == self.caller) current = try foregroundGroup(self.fd, self.leader);
-        if (suspended) try send(-self.leader, .CONT);
-        return current != null and current != self.leader;
+        const in_background = current != null and current != self.leader;
+        if (suspended or !in_background) try send(-self.leader, .CONT);
+        return in_background;
     }
 
     fn hold(caller: posix.pid_t, shared: *Signal) noreturn {
