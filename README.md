@@ -286,6 +286,8 @@ The first action keeps or replaces the scoped installation. The next action perf
 
 For two identical inner functions, observing only the answer permits three states. Observing the recipient forces four. Explicit outer calls still need only three. The [scope test](test/cases/scoped.zig) exercises all 256 source and observation combinations against independent histories and the handwritten control.
 
+`zig build test-scope` runs the same family after the issuer exits. A literal oracle compares all seven accepted histories and every refusal against the conventional dispatcher and the detached runtime. The 256 images use 880 rows and 59,040 runtime bytes in total. Each directory adds 65 bytes for the plan identity and entry. The runner freezes and restores each row before use. A dispatcher that always hides the receiver disagrees on 384 outputs.
+
 ## Resource limits and reuse
 
 `compiler.compile` uses one logical work budget for source binding, port derivation, emission, refinement and the final simulation. It charges instruction visits, finite table coordinates, states, transitions and refinement work. The checker evaluates the 32 input triples directly and reuses those scalar answers across permission masks. Cancellation and exhaustion discard the candidate. The original term can still run. These counts describe logical operations, independent of elapsed time.

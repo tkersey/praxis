@@ -223,6 +223,8 @@ pub const compiler = struct {
         entry: run.Entry,
     };
 
+    pub const verifyScope = @import("simulation").verifyScope;
+
     pub fn compileScope(
         alloc: @import("std").mem.Allocator,
         source: language.Scope,
@@ -235,6 +237,7 @@ pub const compiler = struct {
         var result = try derive.emit.scoped(scratch.allocator(), source, &budget);
         defer result.deinit();
         const machine = result.machine;
+        try verifyScope(source, machine, result.classes, &budget);
         try budget.charge(1 + 2 * (machine.states.len + machine.edges.len));
         const binding = source.binding();
         const id = try check.identity(machine, binding);

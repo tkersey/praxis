@@ -119,3 +119,43 @@ pub fn verify(
 pub const action = @import("action_proof.zig");
 pub const support = @import("support.zig");
 pub const refinement = @import("refinement.zig");
+
+pub fn verifyScope(
+    source: law.Scope,
+    m: d.Machine,
+    map: []const u32,
+    budget: *d.DerivationLimits,
+) !void {
+    try budget.charge(4);
+    if (map.len != 4 or m.action_count != 4 or m.states.len > 4 or
+        m.edges.len != 4 * m.states.len) return invalid;
+    if (m.states.len > budget.max_states or m.edges.len > budget.max_edges) return error.Exhausted;
+    const choices = if (source.target == .outer) [2]u2{ 2, 2 } else [2]u2{ 0, 1 };
+    var answers: [2][2]u32 = undefined;
+    for (choices, &answers) |receiver, *pair| {
+        try budget.charge(2);
+        const bits = source.handlers[receiver];
+        const base: u32 = if (source.show_receiver) 2 + 2 * @as(u32, receiver) else 2;
+        pair.* = .{ base + (bits >> 1), base + (bits & 1) };
+    }
+    const split = !std.meta.eql(answers[0], answers[1]);
+    const terminal: u32 = if (split) 3 else 2;
+    if (m.states.len != terminal + 1) return invalid;
+    if (!std.mem.eql(u32, map, &.{ 0, 1, terminal - 1, terminal })) return invalid;
+    const sim = Simulation{ .m = m, .map = map, .budget = budget };
+    try sim.view(0, 3, 0);
+    try sim.view(3, 5, 0);
+    for (0..4) |a| {
+        const code: u16 = @intCast(a);
+        try sim.edge(0, code, @intFromBool(a < 2), if (a < 2) a + 1 else 0);
+        try sim.edge(3, code, 0, 3);
+    }
+    for (answers, 1..) |pair, i| {
+        try sim.view(i, 4, 0);
+        try sim.edge(i, 0, 0, i);
+        try sim.edge(i, 1, 0, i);
+        try sim.edge(i, 2, pair[0], 3);
+        try sim.edge(i, 3, pair[1], 3);
+    }
+    try budget.charge(0);
+}
