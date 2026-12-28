@@ -477,6 +477,7 @@ fn registerCaseSuites(
         .{ context, "context_coordination" },
         .{ context, "context_routes" },
         .{ context, "context_word" },
+        .{ context, "context_natural" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {

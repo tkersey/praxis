@@ -6,6 +6,8 @@ const d = @import("praxis_data");
 const Allocator = std.mem.Allocator;
 const Limits = d.DerivationLimits;
 
+pub const Natural = @import("natural.zig");
+
 const Index = struct {
     alloc: Allocator,
     storage: []u8,
