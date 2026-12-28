@@ -20,7 +20,7 @@ pub const Limits = struct {
     max_edges: usize = 1 << 22,
 };
 
-const header_size = 48;
+const header_size = d.envelope.header_size;
 const finite_profile = d.catalog.finite_profile;
 const binding_offset = header_size + 2;
 const payload_offset = binding_offset + Sha256.digest_length;
@@ -34,10 +34,7 @@ const Writer = struct {
         std.debug.assert(size >= header_size);
         if (out) |buf| std.debug.assert(buf.len == size);
         var w = Writer{ .out = out };
-        w.put("PRAX");
-        w.int(u16, d.catalog.version);
-        w.int(u16, @backingInt(kind));
-        w.int(u64, size - header_size);
+        w.put(&d.envelope.prefix(kind, size - header_size));
         w.offset = header_size;
         return w;
     }
@@ -74,23 +71,7 @@ fn read(comptime T: type, bytes: []const u8, offset: usize) T {
     return std.mem.readInt(T, bytes[offset..][0..@sizeOf(T)], .little);
 }
 
-fn envelope(kind: Kind, bytes: []const u8) !Digest {
-    if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..4], "PRAX")) return error.Malformed;
-    if (read(u16, bytes, 4) != d.catalog.version) return error.Unsupported;
-    if (read(u16, bytes, 6) != @backingInt(kind)) return error.WrongKind;
-    if (read(u64, bytes, 8) != bytes.len - header_size) return error.Malformed;
-    var hash = Sha256.init(.{});
-    hash.update(bytes[0..16]);
-    hash.update(bytes[header_size..]);
-    const digest = hash.finalResult();
-    if (!std.mem.eql(u8, bytes[16..header_size], &digest)) return error.BadDigest;
-    std.debug.assert(std.mem.eql(u8, bytes[0..4], "PRAX"));
-    std.debug.assert(read(u16, bytes, 4) == d.catalog.version);
-    std.debug.assert(read(u16, bytes, 6) == @backingInt(kind));
-    std.debug.assert(read(u64, bytes, 8) == bytes.len - header_size);
-    std.debug.assert(std.mem.eql(u8, bytes[16..header_size], &digest));
-    return digest;
-}
+const envelope = d.envelope.verify;
 
 const state_count_offset = payload_offset + 2;
 const state_offset = state_count_offset + 8;

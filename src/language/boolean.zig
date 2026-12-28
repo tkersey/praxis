@@ -1,6 +1,7 @@
 const std = @import("std");
 const law = @import("law");
 const l = @import("root.zig");
+pub const Source = @import("source.zig").Source;
 const Port = [21]u8;
 const Image = [28]u8;
 const Assignment = @import("assignment.zig");

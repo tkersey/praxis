@@ -45,3 +45,24 @@ pub const guest_cut_v1 = .{
     "payload_tag:u16",
     "class:u32",
 };
+
+pub const source_v1 = .{
+    "profile:u16",
+    "form:u16",
+    "protocol:u16",
+    "visible:u8",
+    "ops:vec(op:u16)",
+};
+pub const SourceForm = enum(u16) { boolean = 1 };
+pub const Protocol = enum(u16) { inspect = 1, activate = 2, remove = 3, amend = 4 };
+pub const BooleanOp = enum(u16) {
+    reply = 1,
+    zero = 2,
+    one = 3,
+    first = 4,
+    second = 5,
+    negate = 6,
+    xor_bits = 7,
+    both = 8,
+    either = 9,
+};

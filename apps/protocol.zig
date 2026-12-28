@@ -1,8 +1,17 @@
 const std = @import("std");
 const p = @import("praxis");
 
-pub fn main(init: std.process.Init) !void {
+const Source = p.language.boolean.Source;
+
+fn readSource(init: std.process.Init) !Source {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--source")) {
+        var storage: [Source.max_size]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(init.io, &storage);
+        const limit = std.Io.Limit.limited(Source.max_size);
+        const bytes = try reader.interface.allocRemaining(init.arena.allocator(), limit);
+        return Source.restore(bytes);
+    }
     if (args.len != 3 or args[2].len != 1 or args[2][0] < '0' or args[2][0] > '3')
         return error.InvalidPromise;
     const promise = p.language.Promise{
@@ -10,7 +19,12 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidPromise,
         .visible = @intCast(args[2][0] - '0'),
     };
-    var product = try p.compiler.compile(init.gpa, p.language.Term.xor(), promise, .{});
+    return Source.init(p.language.Term.xor(), promise);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const source = try readSource(init);
+    var product = try p.compiler.compile(init.gpa, source.term, source.promise, .{});
     defer product.deinit();
     const encoder = try product.encoder();
     const bytes = try p.check.encode(init.gpa, product.quotient.machine, encoder.identity.binding);

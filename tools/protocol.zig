@@ -212,6 +212,23 @@ fn races(trials: []const Race, q: Query) !void {
     try equal([_]usize{ 128, 128, 256 }, counts);
 }
 
+fn fixture(r: *const Run) !void {
+    const Record = struct { profile: Text, visible: usize, source: Text };
+    const json = try std.Io.Dir.cwd().readFileAlloc(r.io, r.args[4], r.arena, .limited(4096));
+    const record = try r.parse(Record, json);
+    if (!std.mem.eql(u8, record.profile, "amend") or record.visible != 3)
+        return error.WrongSourceExample;
+    const buffer = try r.arena.alloc(u8, record.source.len / 2);
+    const input = try std.fmt.hexToBytes(buffer, record.source);
+    try expect(input.len != 0);
+    const argv = [_]Text{ r.args[0], "--source" };
+    const imported = try r.run(&argv, input);
+    const visible = try std.fmt.allocPrint(r.arena, "{d}", .{record.visible});
+    const typed = try r.run(&.{ r.args[0], record.profile, visible }, "");
+    try equal(typed, imported);
+    try r.reject(&argv, input[0 .. input.len - 1], "Malformed");
+}
+
 const Trial = struct { trusted: Text, input: Text, table: Table, pairs: usize };
 
 fn derive(r: *const Run, q: Query) !Trial {
@@ -250,7 +267,8 @@ fn changedPromise(fixed: Table, q: Query) !void {
 }
 
 pub fn compare(r: *Run) ![]const u8 {
-    try equal(4, r.args.len);
+    try equal(5, r.args.len);
+    try fixture(r);
     for (1..3) |visible| _ = try derive(r, .{ .profile = .amend, .visible = visible });
     var pairs: usize = 0;
     const profiles = [_]Profile{ .inspect, .activate, .remove, .amend };
