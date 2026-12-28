@@ -272,6 +272,12 @@ Save and restore the custodian cut together with both actor cuts using their res
 
 Run `zig build test-round` to compare a literal oracle, an independent full-history dispatcher and separate processes for the two admitted programs. It tries A first, B first, both parked and restored execution. It also checks all 8,720 commands from reachable local histories after restore, including the continuation after every refusal or wait. These are inert trials with a trusted coordinator. The protocol does not establish live ownership.
 
+### Pause arithmetic on a large natural
+
+`run.context.Natural.start(.increment, input, scratch)` starts one operation on little-endian `u32` limbs. Zero is empty. A nonempty input must have a nonzero top limb. The other operation, `.pred0`, leaves zero at zero. Input and scratch must be disjoint.
+
+Call `cursor.pump(&fuel)` until it returns a slice. Each unit processes one input limb or appends one carry limb. Either operation on zero costs one unit. A null result means the same cursor has more work. Keep the input stable and the scratch buffer private until completion. The result borrows scratch. On `ShortOutput`, the original value is intact and a new cursor can retry with more storage. These pauses are internal to the arithmetic operation.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.
