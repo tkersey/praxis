@@ -202,6 +202,64 @@ fn addAuditStep(
     return .{ .step = audit_step, .root = audit_root, .run = audit, .outputs = outputs };
 }
 
+fn addDetachedTests(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    boundary: *Build.Step,
+    protocol: *Build.Step,
+) void {
+    const detached = createModule(b, "test/consumer/table_recover.zig", target, optimize);
+    detached.addImport("praxis_data", mods.data);
+    detached.addImport("check", mods.check);
+    detached.addImport("run", mods.run);
+    const runner = b.addExecutable(.{ .name = "praxis-table-run", .root_module = detached });
+
+    const amendments = b.step(
+        "test-amendments",
+        "Compare independent amendment programs after producer exit",
+    );
+    const issue = createModule(b, "apps/amendments.zig", target, optimize);
+    issue.addImport("praxis", mods.lib);
+    const full = createModule(b, "test/conventional/amendments.zig", target, optimize);
+    runTests(b, amendments, full);
+    const verifier = b.addExecutable(.{
+        .name = "verify-detached",
+        .root_module = hostModule(b, "tools/detached.zig", optimize),
+    });
+    const verify_edits = b.addRunArtifact(verifier);
+    verify_edits.addArg("amendments");
+    verify_edits.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-amend-issue",
+        .root_module = issue,
+    }));
+    verify_edits.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-amend-control",
+        .root_module = full,
+    }));
+    verify_edits.addArtifactArg(runner);
+    amendments.dependOn(&verify_edits.step);
+    boundary.dependOn(amendments);
+
+    const source = createModule(b, "apps/protocol.zig", target, optimize);
+    source.addImport("praxis", mods.lib);
+    const histories = createModule(b, "test/conventional/protocol.zig", target, optimize);
+    runTests(b, protocol, histories);
+    const verify_protocol = b.addRunArtifact(verifier);
+    verify_protocol.addArg("protocol");
+    verify_protocol.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-protocol-issue",
+        .root_module = source,
+    }));
+    verify_protocol.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-protocol-control",
+        .root_module = histories,
+    }));
+    verify_protocol.addArtifactArg(runner);
+    protocol.dependOn(&verify_protocol.step);
+}
+
 fn addTestSuites(
     b: *Build,
     target: Build.ResolvedTarget,
@@ -233,6 +291,7 @@ fn addTestSuites(
     const stream = b.step("test-stream", "Check delayed interpretation and change of handler");
     const protocol = b.step("test-protocol", "Check serialized runtime against source histories");
     runTests(b, lineage, mods.conventional);
+    addDetachedTests(b, target, optimize, mods, boundary, protocol);
     kernel.dependOn(protocol);
     lineage.dependOn(protocol);
     all.dependOn(strategy);
