@@ -8,6 +8,9 @@ const Text = []const u8;
 const Names = std.StringHashMapUnmanaged(void);
 const Blobs = std.StringArrayHashMapUnmanaged(Text);
 const process = @import("process.zig");
+const tools = @import("environment.zig");
+const listing_bytes_max = 16 << 20;
+const oid_line = 64 + 1; // At most one SHA-256 object name and LF.
 
 pub const Source = struct { commit: Text, tree: Text };
 
@@ -20,7 +23,7 @@ const Repo = struct {
     measurement: ?Measurement,
     directories: std.StringHashMapUnmanaged(Names) = .empty,
 
-    fn git(self: *const Repo, args: []const Text) !Text {
+    fn git(self: *const Repo, args: []const Text, limit: usize) !Text {
         const prefix = [_]Text{
             self.git_exe,
             "--no-replace-objects",
@@ -30,33 +33,27 @@ const Repo = struct {
             "-c", "core.fsmonitor=false",
             "-c", "core.ignoreCase=false",
         };
-        const argv = try mem.concat(self.arena, Text, &.{ &prefix, args });
-        if (builtin.link_libc and self.measurement != null) {
-            return process.run(self.arena, self.io, .{
-                .argv = argv,
-                .env = &self.env,
-                .cwd = .{ .dir = self.root },
-            }, args[0]);
-        }
-        const result = try std.process.run(self.arena, self.io, .{
-            .argv = argv,
-            .environ_map = &self.env,
+        const cmd = process.Command{
+            .argv = try mem.concat(self.arena, Text, &.{ &prefix, args }),
+            .env = &self.env,
             .cwd = .{ .dir = self.root },
-        });
-        // Git can succeed after warning that it skipped an unreadable directory.
-        if (!result.term.success() or result.stderr.len != 0) {
-            if (!builtin.is_test) {
-                var buf: [64]u8 = undefined;
-                const status = process.describe(result.term, &buf);
-                std.debug.print("git {s} {s}: {s}", .{ args[0], status, result.stderr });
-            }
-            return error.GitFailed;
-        }
-        return result.stdout;
+            .limit = limit,
+        };
+        if (builtin.link_libc and self.measurement != null)
+            return process.run(self.arena, self.io, cmd, args[0], true);
+        return process.run(self.arena, self.io, cmd, args[0], false);
+    }
+
+    fn expectEmpty(self: *const Repo, args: []const Text, comptime mismatch: anyerror) !void {
+        _ = self.git(args, 0) catch |err| switch (err) {
+            error.StreamTooLong => return mismatch,
+            else => return err,
+        };
     }
 
     fn oid(self: *const Repo, revision: Text) !Text {
-        return mem.trimEnd(u8, try self.git(&.{ "rev-parse", "--verify", revision }), "\n");
+        const line = try self.git(&.{ "rev-parse", "--verify", revision }, oid_line);
+        return mem.trimEnd(u8, line, "\n");
     }
 
     // Opening a name is insufficient on a case-insensitive volume. Even
@@ -90,7 +87,7 @@ const Repo = struct {
 /// directory, hashing the copied bytes that will actually enter the build.
 pub const Measurement = struct { scratch: Text, snapshot: ?Text = null };
 
-const Links = enum { reject, auditor_version };
+const Checkout = enum { caller, auditor };
 
 pub fn verify(
     arena: mem.Allocator,
@@ -101,7 +98,7 @@ pub fn verify(
     measurement: ?Measurement,
 ) !Source {
     if (!builtin.link_libc and measurement != null) return error.MeasurementRequiresLibc;
-    return verifyCheckout(arena, io, env, directory, required, measurement, .reject);
+    return verifyCheckout(arena, io, env, directory, required, measurement, .caller);
 }
 
 pub fn verifyAuditor(
@@ -110,7 +107,31 @@ pub fn verifyAuditor(
     env: *const std.process.Environ.Map,
     directory: Text,
 ) !Source {
-    return verifyCheckout(arena, io, env, directory, &.{}, null, .auditor_version);
+    return verifyCheckout(arena, io, env, directory, &.{}, null, .auditor);
+}
+
+fn checkoutGit(
+    arena: mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    comptime kind: Checkout,
+) !tools.Tool {
+    var git = try tools.select(arena, io, env, "git");
+    if (kind == .auditor) {
+        try tools.isolateConfig(&git.env);
+    } else {
+        // Keep caller-selected configuration files, never repository redirects.
+        const files = [_]Text{ "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM" };
+        for (files) |key| if (env.get(key)) |value| try git.env.put(key, value);
+        try tools.anchorPaths(&git.env, try std.process.currentPathAlloc(io, arena), &.{
+            "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+        });
+    }
+    // Reading an absent tree in a partial clone can otherwise start a fetch.
+    // The transport restriction also covers Git predating NO_LAZY_FETCH.
+    try git.env.put("GIT_NO_LAZY_FETCH", "1");
+    try git.env.put("GIT_ALLOW_PROTOCOL", "");
+    return git;
 }
 
 fn verifyCheckout(
@@ -120,16 +141,11 @@ fn verifyCheckout(
     directory: Text,
     required: []const Text,
     measurement: ?Measurement,
-    comptime links: Links,
+    comptime kind: Checkout,
 ) !Source {
     const root = try Dir.cwd().openDir(io, directory, .{});
     defer root.close(io);
-    const tools = @import("environment.zig");
-    var git = try tools.select(arena, io, env, "git");
-    // Reading an absent tree in a partial clone can otherwise start a fetch.
-    // The transport restriction also covers Git predating NO_LAZY_FETCH.
-    try git.env.put("GIT_NO_LAZY_FETCH", "1");
-    try git.env.put("GIT_ALLOW_PROTOCOL", "");
+    var git = try checkoutGit(arena, io, env, kind);
     if (measurement) |m| try git.env.put("TMPDIR", m.scratch);
     var repo = Repo{
         .arena = arena,
@@ -139,7 +155,8 @@ fn verifyCheckout(
         .root = root,
         .measurement = measurement,
     };
-    const prefix = try repo.git(&.{ "rev-parse", "--is-inside-work-tree", "--show-prefix" });
+    const root_query = &.{ "rev-parse", "--is-inside-work-tree", "--show-prefix" };
+    const prefix = try repo.git(root_query, 4096);
     if (!mem.eql(u8, prefix, "true\n\n")) return error.NotCheckoutRoot;
     const commit = try repo.oid("HEAD^{commit}");
     const tree = try repo.oid(try mem.concat(arena, u8, &.{ commit, "^{tree}" }));
@@ -147,8 +164,9 @@ fn verifyCheckout(
     // Ask only about untracked paths. Comparing raw bytes below needs no
     // clean filters. Explicitly ignored build directories remain opaque.
     const others = [_]Text{ "ls-files", "--others", "--exclude-standard", "-z" };
-    if ((try repo.git(&others)).len != 0) return error.DirtyCheckout;
-    const ignored_paths = try repo.git(&(others ++ .{ "--ignored", "--directory" }));
+    try repo.expectEmpty(&others, error.DirtyCheckout);
+    const ignored_query = others ++ .{ "--ignored", "--directory" };
+    const ignored_paths = try repo.git(&ignored_query, listing_bytes_max);
     var ignored = mem.tokenizeScalar(u8, ignored_paths, 0);
     while (ignored.next()) |path| _ = try repo.entries(path);
 
@@ -157,7 +175,7 @@ fn verifyCheckout(
     defer if (copy) |dir| dir.close(io);
     const destination = if (copy) |dir| try dir.realPathFileAlloc(io, ".", arena) else null;
     const source = Source{ .commit = commit, .tree = tree };
-    const blobs = try collectBlobs(&repo, source, copy, links);
+    const blobs = try collectBlobs(&repo, source, copy, kind);
     for (required) |path| if (!blobs.contains(path)) return error.UntrackedInput;
 
     const batch = 128; // Bound the argument vector even for long paths.
@@ -168,7 +186,8 @@ fn verifyCheckout(
         args[0..3].* = .{ "hash-object", "--no-filters", "--" };
         for (blobs.keys()[start..end], 3..) |path, i|
             args[i] = if (destination) |dir| try std.fs.path.join(arena, &.{ dir, path }) else path;
-        var actual = mem.tokenizeScalar(u8, try repo.git(args[0 .. 3 + end - start]), '\n');
+        const hashes = try repo.git(args[0 .. 3 + end - start], (end - start) * oid_line);
+        var actual = mem.tokenizeScalar(u8, hashes, '\n');
         for (blobs.values()[start..end]) |expected| {
             const hash = actual.next() orelse return error.GitFailed;
             if (!mem.eql(u8, expected, hash)) return error.BlobMismatch;
@@ -179,20 +198,21 @@ fn verifyCheckout(
     return source;
 }
 
-fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, comptime links: Links) !Blobs {
+fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, comptime kind: Checkout) !Blobs {
     const arena = repo.arena;
     const root = repo.root;
     const io = repo.io;
     const file_size_max = if (copy != null) (try std.posix.getrlimit(.FSIZE)).cur else 0;
     // Staged deletion plus intent-to-add of a tracked empty file has the
     // same stage-zero entry as the original. Check both content and intent.
-    const changed = try repo.git(&.{
+    try repo.expectEmpty(&.{
         "diff-index", "--cached", "--ita-invisible-in-index", "--name-only", source.commit, "--",
-    });
-    if (changed.len != 0) return error.IndexMismatch;
+    }, error.IndexMismatch);
     // Only the standard -z format consistently leaves path bytes unquoted.
-    var index = mem.tokenizeScalar(u8, try repo.git(&.{ "ls-files", "--stage", "-z" }), 0);
-    var records = mem.tokenizeScalar(u8, try repo.git(&.{ "ls-tree", "-rzt", source.tree }), 0);
+    const staged_files = try repo.git(&.{ "ls-files", "--stage", "-z" }, listing_bytes_max);
+    const tree = try repo.git(&.{ "ls-tree", "-rzt", source.tree }, listing_bytes_max);
+    var index = mem.tokenizeScalar(u8, staged_files, 0);
+    var records = mem.tokenizeScalar(u8, tree, 0);
     var blobs: Blobs = .empty;
     while (records.next()) |record| {
         if (builtin.link_libc and repo.measurement != null) try process.interrupted();
@@ -208,7 +228,7 @@ fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, comptime links: Links) 
         }
         const mode: Text = switch (stat.kind) {
             .file => if (stat.permissions.toMode() & 0o100 == 0) "100644" else "100755",
-            .sym_link => if (links == .auditor_version and
+            .sym_link => if (kind == .auditor and
                 mem.eql(u8, path, "apps/seq/src/v1/VERSION"))
                 "120000"
             else
@@ -223,7 +243,8 @@ fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, comptime links: Links) 
         if (stat.kind == .sym_link) {
             // hash-object follows links. Read one extra byte to reject truncated prefixes.
             const target = "../../VERSION";
-            const blob = try repo.git(&.{ "cat-file", "blob", oid });
+            const blob = repo.git(&.{ "cat-file", "blob", oid }, target.len) catch |err|
+                return if (err == error.StreamTooLong) error.BlobMismatch else err;
             if (!mem.eql(u8, blob, target)) return error.BlobMismatch;
             var buf: [target.len + 1]u8 = undefined;
             const n = try root.readLink(io, path, &buf);

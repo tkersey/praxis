@@ -112,6 +112,36 @@ fn checkReferences(repo: *Repo, expected: checkout.Source, required: []const Tex
     }));
 }
 
+test "only caller checkouts honor the selected global Git excludes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var tmp = try Repo.tmpDir();
+    defer tmp.cleanup();
+    var repo = try Repo.init(alloc, tmp.dir);
+    defer repo.dir.close(io);
+    try write(repo.dir, "input", "original");
+    try repo.git(&.{ "add", "input" });
+    try repo.commit();
+
+    try write(tmp.dir, ".gitconfig", "[broken\n");
+    try write(tmp.dir, "selected", "[core]\nexcludesFile = ~/excludes\n");
+    try write(tmp.dir, "excludes", "build.o\ninput\n");
+    try repo.env.put("GIT_CONFIG_GLOBAL", try tmp.dir.realPathFileAlloc(io, "selected", alloc));
+    const clean = try checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd);
+    try write(repo.dir, "build.o", "output");
+    try std.testing.expectEqualDeep(clean, try check(&repo));
+    // Even without a gitconfig, Git normally reads the XDG ignore file.
+    try tmp.dir.createDirPath(io, "git");
+    try write(tmp.dir, "git/ignore", "build.o\n");
+    try fails(error.DirtyCheckout, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try write(repo.dir, "input", "changed");
+    try fails(error.BlobMismatch, check(&repo));
+    try write(repo.dir, "input", "original");
+    try write(repo.dir, "extra", "untracked");
+    try fails(error.DirtyCheckout, check(&repo));
+}
+
 test "only auditor verification accepts the pinned VERSION link and its literal target" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -309,6 +309,10 @@ zig-out/bin/praxis-reference "$HOROS" "$KOSMOS" "$PROTEAN_ORIGINAL" "$PROTEAN_UP
 
 Use stable, unfiltered checkouts for both the reference check and the benchmark. The tools require the checkout root, compare tracked files and executable bits to the commit, and reject staged or untracked changes. They disable Git transports during verification. A missing commit or tree must be available locally before you run the check. Git diagnostics abort verification because an unreadable directory can otherwise appear clean. The scan matches paths and ignore patterns case-sensitively on every volume. A file that Git can open as `.gitignore` must have that exact spelling. Ignored build outputs are allowed. Leave the source unchanged during the run. Run `zig build test-tools` to exercise these checks in a temporary repository.
 
+Verification reads Git configuration files and standard ignores selected by the caller. Private auditor checkouts and self-tests exclude user and system settings. The final project audit uses the caller’s configuration.
+
+Each Git index, tree or ignored-path listing can occupy up to 16 MiB. Larger listings stop verification. The verifier drains staged-change and untracked-file lists without storing them. It records the exit status and up to 4 MiB of diagnostics per command. For a longer diagnostic it reports truncation and keeps the final 320 bytes. The measurement launcher accepts reports up to 16 MiB.
+
 Run each listed reference command separately from the corresponding project root. Use the pins in the inventory even if a pull request advances. Keep upstream tools and builds outside the Praxis build graph.
 
 ### Prepare Kosmos for offline comparisons

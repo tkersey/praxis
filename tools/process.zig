@@ -38,7 +38,7 @@ pub fn finish() !void {
     if (endDeferral() != null) return error.Interrupted;
 }
 
-var failure: ?struct { git: ?Text, status: Child.Term, log: Text } = null;
+var failure: ?struct { git: ?Text, status: Child.Term, log: Text, truncated: bool } = null;
 
 // The private worker pipe carries either a successful report or a diagnostic
 // (exit 2). Only the launcher can block on an external reader after cleanup.
@@ -119,6 +119,7 @@ fn writeFailure(out: *Io.Writer, err: anyerror, stopping: bool) !void {
         var buf: [64]u8 = undefined;
         if (f.git) |name| {
             try out.print("git {s} {s}: ", .{ name, describe(f.status, &buf) });
+            if (f.truncated and !stopping) try out.writeAll("[diagnostic truncated] ");
             // A helper acknowledges shutdown at the end of the log.
             try out.writeAll(if (stopping) f.log[f.log.len -| tail_bytes..] else f.log);
         } else switch (f.status) {
@@ -201,37 +202,24 @@ pub fn begin(init: std.process.Init) !?u8 {
     const id = try std.fmt.allocPrint(arena, "{d}", .{std.c.getpid()});
     const io = init.io;
     var worker = try std.process.spawn(io, .{ .argv = &.{ exe, "--worker", id }, .stdout = .pipe });
-    defer {
-        if (worker.stdout) |pipe| {
-            pipe.close(io);
-            worker.stdout = null;
-        }
-        worker.kill(io);
-    }
+    defer worker.kill(io);
 
     // Drain reports larger than a pipe while supervising even a silent build.
     // Only the launcher commits a successful sample to the caller's stdout.
-    var buffer: Io.File.MultiReader.Buffer(1) = undefined;
-    var report: Io.File.MultiReader = undefined;
-    report.init(arena, io, buffer.toStreams(), &.{worker.stdout.?});
-    defer report.deinit();
-    const poll: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } };
+    var report = Capture.start(arena, &worker, 16 << 20);
+    defer report.close();
     var forwarded = false;
-    while (true) { // tiger: event-loop -- poll for cancellation until worker pipe EOF.
+    while (report.pending()) {
         if (!forwarded) if (reason()) |sig| {
             try send(worker.id.?, sig);
             forwarded = true;
         };
-        report.fill(4096, poll) catch |err| switch (err) {
-            error.Timeout => continue,
-            error.EndOfStream => break,
-            else => return err,
-        };
+        try report.drain(20);
     }
-    try report.checkAnyError();
     const status = try worker.wait(io);
     if (status == .exited and status.exited == cancelled) return 1;
-    const bytes = report.reader(0).buffered();
+    if (report.overflow) return error.StreamTooLong;
+    const bytes = report.out.items;
     const failed_report = status == .exited and status.exited == diagnostic;
     if (endDeferral()) |sig| {
         if (!failed_report) return stopped(sig, "");
@@ -269,17 +257,27 @@ fn send(pid: posix.pid_t, sig: SIG) !void {
 
 const Text = []const u8;
 const tail_bytes = 320;
+const log_bytes_max = 4 << 20;
 
 // File capture can silently lose a Git warning at a write limit.
 const Capture = struct {
     arena: std.mem.Allocator,
-    git: bool,
+    limit: usize,
     fds: [2]posix.pollfd,
     out: std.ArrayList(u8) = .empty,
-    log: std.ArrayList(u8),
+    log: std.ArrayList(u8) = .empty,
+    truncated: bool = false,
     overflow: bool = false,
     stopping: bool = false,
     incomplete: bool = false,
+
+    fn start(arena: std.mem.Allocator, child: *Child, limit: usize) Capture {
+        return .{
+            .arena = arena,
+            .limit = limit,
+            .fds = .{ take(&child.stdout), take(&child.stderr) },
+        };
+    }
 
     fn take(file: *?Io.File) posix.pollfd {
         const fd = if (file.*) |f| f.handle else -1;
@@ -289,7 +287,7 @@ const Capture = struct {
 
     fn close(self: *Capture) void {
         for (self.fds) |fd| if (fd.fd >= 0) {
-            _ = std.c.close(fd.fd);
+            _ = posix.system.close(fd.fd);
         };
     }
 
@@ -313,7 +311,7 @@ const Capture = struct {
     fn drain(self: *Capture, timeout: i32) !void {
         // A retry inside posix.poll restarts the full timeout on every
         // signal, starving both cancellation and the shutdown deadline.
-        const ready = std.c.poll(&self.fds, self.fds.len, timeout);
+        const ready = posix.system.poll(&self.fds, self.fds.len, timeout);
         switch (posix.errno(ready)) {
             .SUCCESS => {},
             .INTR => return,
@@ -327,26 +325,35 @@ const Capture = struct {
         for (&self.fds, 0..) |*fd, i| {
             if (fd.fd < 0 or fd.revents == 0) continue;
             var buf: [16384]u8 = undefined;
-            const n = std.c.read(fd.fd, &buf, buf.len);
+            const n = posix.system.read(fd.fd, &buf, buf.len);
             switch (posix.errno(n)) {
                 .SUCCESS => {},
                 .INTR, .AGAIN => continue,
                 else => |err| return posix.unexpectedErrno(err),
             }
             if (n == 0) {
-                _ = std.c.close(fd.fd);
+                _ = posix.system.close(fd.fd);
                 fd.fd = -1;
                 continue;
             }
             const bytes = buf[0..@intCast(n)];
-            if (self.stopping) {
-                if (i == 1) self.appendTail(bytes);
-            } else if (i == 1) {
-                try self.log.appendSlice(self.arena, bytes);
-            } else if (!self.git and (self.overflow or bytes.len + self.out.items.len > 1 << 20)) {
-                self.overflow = true;
-            } else try self.out.appendSlice(self.arena, bytes);
+            try self.record(i, bytes);
         }
+    }
+
+    // Retention can end before drainage. Keep waiting for EOF and exit status.
+    fn record(self: *Capture, channel: usize, bytes: Text) !void {
+        if (channel == 1) {
+            if (bytes.len > log_bytes_max - self.log.items.len) self.truncated = true;
+            if (self.stopping or self.truncated) return self.appendTail(bytes);
+            return self.log.appendSlice(self.arena, bytes);
+        }
+        if (self.stopping or self.overflow) return;
+        if (bytes.len > self.limit - self.out.items.len) {
+            self.overflow = true;
+            return;
+        }
+        try self.out.appendSlice(self.arena, bytes);
     }
 };
 
@@ -441,11 +448,23 @@ pub const Command = struct {
     argv: []const Text,
     cwd: Child.Cwd,
     env: *const std.process.Environ.Map,
+    limit: usize,
 };
 
+fn collect(io: Io, child: *Child, capture: *Capture) !Child.Term {
+    while (capture.pending()) try capture.drain(-1);
+    return child.wait(io);
+}
+
 // Zig streams diagnostics live. Git warnings invalidate a scan.
-pub fn run(arena: std.mem.Allocator, io: Io, cmd: Command, git: ?Text) !Text {
-    try interrupted();
+pub fn run(
+    arena: std.mem.Allocator,
+    io: Io,
+    cmd: Command,
+    git: ?Text,
+    comptime supervised: bool,
+) !Text {
+    if (supervised) try interrupted();
     const log: std.ArrayList(u8) = if (git != null)
         try .initCapacity(arena, tail_bytes)
     else
@@ -454,23 +473,35 @@ pub fn run(arena: std.mem.Allocator, io: Io, cmd: Command, git: ?Text) !Text {
         .argv = cmd.argv,
         .environ_map = cmd.env,
         .cwd = cmd.cwd,
-        .pgid = 0,
+        .pgid = if (supervised) 0 else null,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = if (git != null) .pipe else .inherit,
     });
     defer driver.kill(io);
-    var capture: Capture = .{
-        .arena = arena,
-        .git = git != null,
-        .log = log,
-        .fds = .{ Capture.take(&driver.stdout), Capture.take(&driver.stderr) },
-    };
+    var capture = Capture.start(arena, &driver, cmd.limit);
+    capture.log = log;
     defer capture.close();
-    const status = try wait(io, &driver, &capture);
-    if (!status.success() or reason() != null or capture.log.items.len != 0) {
-        failure = .{ .git = git, .status = status, .log = capture.log.items };
-        try interrupted();
+    const status = if (supervised)
+        try wait(io, &driver, &capture)
+    else
+        try collect(io, &driver, &capture);
+    if (!status.success() or capture.log.items.len != 0 or (supervised and reason() != null)) {
+        if (supervised) {
+            failure = .{
+                .git = git,
+                .status = status,
+                .log = capture.log.items,
+                .truncated = capture.truncated,
+            };
+            try interrupted();
+        } else if (!@import("builtin").is_test) {
+            var buf: [64]u8 = undefined;
+            const note = if (capture.truncated) "[diagnostic truncated] " else "";
+            std.debug.print("git {s} {s}: {s}{s}", .{
+                git.?, describe(status, &buf), note, capture.log.items,
+            });
+        }
         return if (git != null) error.GitFailed else error.BuildFailed;
     }
     if (capture.incomplete) return error.IncompleteCommandOutput;
@@ -489,5 +520,6 @@ pub fn zig(
         .env = env,
         .cwd = .{ .path = cwd },
         .argv = argv,
-    }, null);
+        .limit = 1 << 20,
+    }, null, true);
 }

@@ -311,18 +311,8 @@ fn privateEnvironment(
 ) !std.process.Environ.Map {
     var private = try caller.clone(allocator);
     errdefer private.deinit();
-    try isolateConfig(&private);
+    try tools.isolateConfig(&private);
     return private;
-}
-
-fn isolateConfig(env: *std.process.Environ.Map) !void {
-    const keys = [_][]const u8{
-        "GIT_CONFIG",       "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
-        "GIT_TEMPLATE_DIR",
-    };
-    for (keys) |key| _ = env.swapRemove(key);
-    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
-    try env.put("GIT_CONFIG_NOSYSTEM", "1");
 }
 
 fn buildFetchEnv(
@@ -715,7 +705,7 @@ fn testSetupMirror(
     env: *std.process.Environ.Map,
     out: anytype,
 ) !struct { mirror: []u8, sha: []u8 } {
-    try isolateConfig(env);
+    try tools.isolateConfig(env);
     try env.put("PATH", std.testing.environ.getPosix("PATH") orelse return error.MissingPath);
     const mirror = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, sub_name });
     errdefer std.testing.allocator.free(mirror);

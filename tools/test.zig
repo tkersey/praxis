@@ -104,6 +104,11 @@ fn expectDiagnostics(mode: Text, signal: ?posix.SIG, log: Text) !void {
         try expect(log.len <= 512);
         try expect(contains(log, "git rev-parse "));
     }
+    if (std.mem.eql(u8, mode, "oversize-diagnostic")) {
+        try expect(log.len < 1024);
+        try expect(contains(log, "diagnostic truncated"));
+        try expect(contains(log, "end of oversized diagnostic"));
+    }
     if (std.mem.eql(u8, mode, "closed") or std.mem.eql(u8, mode, "open")) {
         try expect(contains(log, "worker ready") and !contains(log, "worker escaped"));
     }
@@ -136,6 +141,20 @@ fn prepareFixture(repo: *Repo, tmp: Dir) !void {
     // A selected Git wrapper may still need the caller's interpreter path.
     const path = repo.git_tool.env.get("PATH").?;
     try repo.env.put("PATH", try std.mem.concat(repo.arena, u8, &.{ "../current/..:..:", path }));
+}
+
+fn oversizedGit(repo: *Repo) !void {
+    try run(repo, "oversize", null, "StreamTooLong");
+    // The plain verifier runs in this process, outside the fixture's relative PATH.
+    const git = try std.fs.path.join(repo.arena, &.{ repo.root, "bin", "git" });
+    const process = @import("process.zig");
+    try std.testing.expectError(error.StreamTooLong, process.run(repo.arena, io, .{
+        .argv = &.{ git, "rev-parse" },
+        .cwd = .{ .dir = repo.dir },
+        .env = &repo.env,
+        .limit = 0,
+    }, "rev-parse", false));
+    try run(repo, "oversize-diagnostic", null, "git rev-parse exited with code 79:");
 }
 
 test "private measurement releases its build, workers and scratch on every failure" {
@@ -192,6 +211,7 @@ test "private measurement releases its build, workers and scratch on every failu
     try run(&repo, "forward", null, "git rev-parse exited with code 0: late warning");
     try run(&repo, "linger", null, "IncompleteCommandOutput");
     try run(&repo, "warning", null, "git rev-parse exited with code 0: skipped directory");
+    try oversizedGit(&repo);
     // Git's stderr is captured. Its first byte reaches us only when the
     // command is gone and the CLI is delivering more than a pipe can hold.
     try run(&repo, "diagnostic", null, "driver ready");

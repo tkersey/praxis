@@ -36,6 +36,20 @@ pub const Tool = struct { exe: Text, env: Map };
 pub const compiler_inputs = [_]Text{ "ZIG_LIB_DIR", "ZIG_LIBC" };
 pub const caches = [_]Text{ "ZIG_LOCAL_CACHE_DIR", "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_PKG_DIR" };
 
+// A private checkout and its verification must see the same Git policy.
+// Git also reads per-user ignores and attributes independently of gitconfig.
+pub fn isolateConfig(env: *Map) !void {
+    const keys = [_]Text{
+        "GIT_CONFIG",       "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
+        "GIT_TEMPLATE_DIR",
+    };
+    for (keys) |key| _ = env.swapRemove(key);
+    try env.put("GIT_CONFIG_GLOBAL", "/dev/null");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("GIT_ATTR_NOSYSTEM", "1");
+    try env.put("XDG_CONFIG_HOME", "/dev/null");
+}
+
 pub fn anchorPaths(env: *Map, cwd: Text, names: []const Text) !void {
     for (names) |name| {
         const path = env.get(name) orelse continue;

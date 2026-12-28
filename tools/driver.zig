@@ -93,6 +93,8 @@ pub fn main(init: std.process.Init) !u8 {
             _ = std.c.write(2, warning, warning.len);
             return 0;
         }
+        if (eql(u8, mode, "oversize")) return oversizedGit(io, .stdout);
+        if (eql(u8, mode, "oversize-diagnostic")) return oversizedGit(io, .stderr);
         if (eql(u8, mode, "diagnostic")) {
             const log = std.Io.File.stderr();
             try log.writeStreamingAll(io, "driver ready\n");
@@ -166,6 +168,17 @@ fn runZig(init: std.process.Init, command: []const u8, mode: []const u8) !u8 {
     });
     _ = try child.wait(io);
     return 3;
+}
+
+fn oversizedGit(io: std.Io, stream: enum { stdout, stderr }) !u8 {
+    if (stream == .stdout) {
+        try largeOutput(io, .stdout());
+        return 0;
+    }
+    const log = std.Io.File.stderr();
+    for (0..3) |_| try largeOutput(io, log);
+    try log.writeStreamingAll(io, "end of oversized diagnostic\n");
+    return 79;
 }
 
 fn largeOutput(io: std.Io, file: std.Io.File) !void {
