@@ -4,7 +4,9 @@ const run = @import("run");
 const d = @import("praxis_data");
 const Row = struct { class: u32, sort: u16, view: u32, edges: []const d.Edge };
 
-pub fn main(init: std.process.Init) !void {
+const Program = struct { plan: *const check.CheckedPlan, entries: []const u32 };
+
+pub fn load(init: std.process.Init) !Program {
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
     var directory: [64 + 256]u8 = undefined;
@@ -17,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
     var reader = std.Io.File.stdin().readerStreaming(init.io, &buffer);
     const image = try reader.interface.allocRemaining(alloc, .limited(limits.max_bytes));
     const plan = try check.admit(init.gpa, image, id, limits);
-    defer plan.deinit();
+    errdefer plan.deinit();
 
     const actions = plan.machine().action_count;
     if (actions > 18) return error.InvalidAlphabet;
@@ -26,6 +28,16 @@ pub fn main(init: std.process.Init) !void {
     for (starts, entries) |*start, class| {
         start.* = (try run.enter(plan, .{ .identity = id, .class = class })).class;
     }
+    return .{ .plan = plan, .entries = starts };
+}
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.arena.allocator();
+    const program = try load(init);
+    const plan = program.plan;
+    defer plan.deinit();
+    const id = plan.identity();
+    const actions = plan.machine().action_count;
     const rows = try alloc.alloc(Row, plan.machine().states.len);
     for (rows, 0..) |*row, class| {
         const start = run.Cut{ .identity = id, .class = @intCast(class) };
@@ -43,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     const report = try std.json.Stringify.valueAlloc(alloc, .{
         .actions = actions,
         .states = plan.machine().states.len,
-        .entries = starts,
+        .entries = program.entries,
         .rows = rows,
     }, .{});
     try std.Io.File.stdout().writeStreamingAll(init.io, report);

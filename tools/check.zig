@@ -18,6 +18,8 @@ fn allowed(path: Text, name: Text) bool {
     if (mem.eql(u8, path, "tools/fixture.zig") and mem.eql(u8, name, "test_paths")) return true;
     if (mem.startsWith(u8, path, "test/consumer/") and mem.endsWith(u8, path, "recover.zig"))
         return among(name, &.{ "praxis_data", "check", "run" });
+    if (mem.eql(u8, path, "test/consumer/owner_driver.zig"))
+        return among(name, &.{ "table_recover.zig", "host", "run" });
     if (mem.endsWith(u8, name, ".zig") and mem.findAny(u8, name, "/\\") == null) return true;
     if (mem.startsWith(u8, path, "test/cases/")) {
         return among(name, &.{ "praxis", "praxis_data", "oracle", "conventional" });
@@ -82,6 +84,13 @@ fn imports(path: Text, source: [:0]const u8) !void {
 test "complete imports keep their meaning across formatting and literal escapes" {
     const fails = std.testing.expectError;
     const oracle = "test/oracle/bits.zig";
+    const owner = "test/consumer/owner_driver.zig";
+    try fails(error.DisallowedDependency, imports(owner, "@import(\"praxis\")"));
+    try fails(error.DisallowedDependency, imports(owner, "@import(\"main.zig\")"));
+    try fails(
+        error.DisallowedDependency,
+        imports("test/consumer/table_recover.zig", "@import(\"host\")"),
+    );
     try fails(
         error.DisallowedDependency,
         imports("test/consumer/late_recover.zig", "@import(\"praxis\")"),

@@ -66,6 +66,7 @@ const CoreModules = struct {
     lib: *Build.Module,
     check: *Build.Module,
     run: *Build.Module,
+    host: *Build.Module,
     conventional: *Build.Module,
     oracle: *Build.Module,
 };
@@ -140,6 +141,7 @@ fn createCoreModules(
         .lib = lib,
         .check = check,
         .run = run,
+        .host = host,
         .conventional = createModule(b, "test/conventional/root.zig", target, optimize),
         .oracle = createModule(b, "test/oracle/bits.zig", target, optimize),
     };
@@ -276,6 +278,15 @@ fn addDetachedTests(
         .root_module = createModule(b, history_control, host, optimize),
     }));
     verify_protocol.addArtifactArg(runner);
+    const owner = createModule(b, "test/consumer/owner_driver.zig", host, optimize);
+    owner.addImport("praxis_data", mods.data);
+    owner.addImport("check", mods.check);
+    owner.addImport("run", mods.run);
+    owner.addImport("host", mods.host);
+    verify_protocol.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-owner",
+        .root_module = owner,
+    }));
     protocol.dependOn(&verify_protocol.step);
 }
 
