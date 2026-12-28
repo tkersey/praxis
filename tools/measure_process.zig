@@ -35,6 +35,11 @@ fn interrupted() !void {
 // defer termination. A signal either won before this handoff or exits
 // even in a blocked write. Never publish after the former.
 fn endDeferral() ?SIG {
+    for ([_]SIG{ .INT, .QUIT }) |sig| {
+        var action: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &action);
+        if (action.handler.handler == cancel) setHandler(sig, SIG.DFL);
+    }
     _ = signal.fetchOr(delivering, .monotonic);
     return reason();
 }

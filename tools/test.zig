@@ -86,8 +86,9 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
     });
     try expect(streams.reader(0).buffered().len == 0);
     try expect(pending == null and contains(log, evidence));
-    if (signal == .KILL) {
-        try expect(term == .signal and term.signal == .KILL);
+    const delivery = std.mem.eql(u8, mode, "diagnostic");
+    if (signal == .KILL or (delivery and (signal == .INT or signal == .QUIT))) {
+        try expect(term == .signal and term.signal == signal.?);
     } else try expect(term == .exited and term.exited != 0);
     try expectDiagnostics(mode, signal, log);
     var scratch = try Dir.cwd().openDir(io, repo.env.get("PRAXIS_SCRATCH").?, .{ .iterate = true });
@@ -330,7 +331,8 @@ test "private measurement releases its build, workers and scratch on every failu
     // Git's stderr is captured. Its first byte reaches us only when the
     // command is gone and the CLI is delivering more than a pipe can hold.
     try run(&repo, "diagnostic", null, "driver ready");
-    try run(&repo, "diagnostic", .TERM, "driver ready");
+    for ([_]posix.SIG{ .TERM, .INT, .QUIT }) |signal|
+        try run(&repo, "diagnostic", signal, "driver ready");
     try tmp.dir.deleteFile(io, "bin/git");
     try checkRunnerInputs(&repo);
 }

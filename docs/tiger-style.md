@@ -113,9 +113,11 @@ repository overrides removed.
 A cold cache triggers an unattended fetch of the public auditor pin.
 The runner disables Git and SSH prompts for that fetch and detaches the
 fetch process from the controlling terminal when it can open one.
-The shell keeps control of the pipeline. Configured transports and
-credential helpers must work without user interaction. If your setup requires a prompt, use Git in
-your own shell to obtain a local checkout containing the pinned revision,
+The shell keeps control of the pipeline. The fetch skips `GIT_ASKPASS`,
+`SSH_ASKPASS` and `core.askPass`, including scripts that supply answers
+automatically. Use a noninteractive Git credential helper or SSH agent.
+If your setup relies on a prompt or an askpass script, use Git in your
+own shell to obtain a local checkout containing the pinned revision,
 then set `TIGER_STYLE_AUDITOR_DIR` to that checkout. The same verification
 applies to downloads, mirrors and cached copies.
 

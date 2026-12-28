@@ -309,22 +309,9 @@ fn acquireAuditorRevision(
         if (verifyPinned(allocator, io, git, cached, expected_revision)) {
             return .{ .path = try allocator.dupe(u8, cached), .temporary = false };
         } else |err| if (err != error.AuditorCacheMissing) {
-            try writer.print("TigerStyle rejected cache {s}: {s}\n", .{
-                cached, @errorName(err),
-            });
+            try rejectCache(writer, cached, err);
             if (offline) return err;
-            switch (err) {
-                error.CacheUnavailable,
-                error.AuditorCacheCorrupted,
-                error.AuditorRevisionMismatch,
-                error.NotCheckoutRoot,
-                error.DirtyCheckout,
-                error.BlobMismatch,
-                error.IndexMismatch,
-                error.PathMismatch,
-                => publish = null,
-                else => return err,
-            }
+            publish = null;
         }
     }
 
@@ -352,6 +339,23 @@ fn acquireAuditorRevision(
         expected_revision,
         publish,
     );
+}
+
+fn rejectCache(writer: *Writer, path: Text, err: anyerror) !void {
+    try writer.print("TigerStyle rejected cache {s}: {s}\n", .{ path, @errorName(err) });
+    switch (err) {
+        error.AuditorCacheMissing,
+        error.CacheUnavailable,
+        error.AuditorCacheCorrupted,
+        error.AuditorRevisionMismatch,
+        error.NotCheckoutRoot,
+        error.DirtyCheckout,
+        error.BlobMismatch,
+        error.IndexMismatch,
+        error.PathMismatch,
+        => {},
+        else => return err,
+    }
 }
 
 fn resolveCachePath(
@@ -558,7 +562,11 @@ fn exportVerifiedCheckout(
     const dest = publish orelse return stage;
     if (!stage.publish(io, dest)) return stage;
     // Another process may have published its own checkout first.
-    try verifyPinned(allocator, io, caller, dest, revision);
+    verifyPinned(allocator, io, caller, dest, revision) catch |err| {
+        try rejectCache(writer, dest, err);
+        if (!stage.temporary) return err;
+        return stage;
+    };
     const owned = try allocator.dupe(u8, dest);
     stage.deinit(allocator, io);
     return .{ .path = owned, .temporary = false };
@@ -1288,24 +1296,36 @@ test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cac
     const changed = verify(alloc, io, git, checkout.path, fixture.sha);
     try std.testing.expectError(error.BlobMismatch, changed);
 
-    // Non-empty corrupt cache directory must fail cleanly without double-free.
-    const corrupt_dest = try std.fs.path.join(alloc, &.{ tmp_path, "corrupt" });
-    defer alloc.free(corrupt_dest);
-    try tmp.dir.createDir(io, "corrupt", .default_dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "corrupt/stray.txt", .data = "bad" });
-    try std.testing.expectError(
-        error.AuditorCacheCorrupted,
-        exportVerifiedCheckout(
-            alloc,
-            io,
-            git,
-            fixture.mirror,
-            &out.writer,
-            fixture.mirror,
-            fixture.sha,
-            corrupt_dest,
-        ),
-    );
+    try checkCompetingCache(tmp.dir, git, fixture.mirror, fixture.sha);
+}
+
+fn checkCompetingCache(tmp: std.Io.Dir, git: AuditorGit, mirror: Text, revision: Text) !void {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var log = Writer.Allocating.init(alloc);
+    defer log.deinit();
+    try tmp.createDir(io, "corrupt", .default_dir);
+    const marker = "corrupt/stray.txt";
+    try tmp.writeFile(io, .{ .sub_path = marker, .data = "bad" });
+    const dest = try tmp.realPathFileAlloc(io, "corrupt", alloc);
+    defer alloc.free(dest);
+    const rejected = verifyPinned(alloc, io, git, dest, revision);
+    try std.testing.expectError(error.AuditorCacheCorrupted, rejected);
+    const exportStage = exportVerifiedCheckout;
+    var stage = try exportStage(alloc, io, git, mirror, &log.writer, mirror, revision, dest);
+    const path = owned: {
+        defer stage.deinit(alloc, io);
+        try std.testing.expect(stage.temporary);
+        try std.testing.expect(!std.mem.eql(u8, dest, stage.path));
+        try verifyPinned(alloc, io, git, stage.path, revision);
+        try std.testing.expect(std.mem.find(u8, log.written(), dest) != null);
+        try std.testing.expect(std.mem.find(u8, log.written(), "AuditorCacheCorrupted") != null);
+        break :owned try alloc.dupe(u8, stage.path);
+    };
+    defer alloc.free(path);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("bad", try tmp.readFile(io, marker, &buf));
 }
 
 test "a local mirror uses Git's file policy before narrowing an allowed fetch" {

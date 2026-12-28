@@ -109,6 +109,7 @@ fn auditFailure(io: std.Io, mode: []const u8, exe: []const u8) !u8 {
 
 // Establish a blocked, catchable HUP even when tests run under nohup.
 fn masked(io: std.Io, exe: []const u8, mode: []const u8) !u8 {
+    try posix.setrlimit(.CORE, .{ .cur = 0, .max = 0 });
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .HUP);
     posix.sigaddset(&mask, .TERM);
