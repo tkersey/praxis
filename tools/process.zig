@@ -138,10 +138,6 @@ pub fn describe(status: Child.Term, buf: *[64]u8) Text {
 }
 
 fn writeFailure(out: *Io.Writer, err: anyerror, stopping: bool) !void {
-    if (!stopping) if (cleanup_failure) |problem| {
-        if (problem.scratch) |path|
-            try out.print(cleanup_message, .{ path, @errorName(problem.err) });
-    };
     if (failure) |f| {
         var buf: [64]u8 = undefined;
         if (f.git) |name| {
@@ -155,6 +151,16 @@ fn writeFailure(out: *Io.Writer, err: anyerror, stopping: bool) !void {
         }
     }
     try out.print("error: {s}\n", .{@errorName(err)});
+    if (cleanup_failure) |problem| {
+        if (problem.scratch) |path| {
+            const args = .{ path, @errorName(problem.err) };
+            if (stopping and std.fmt.count(cleanup_message, args) > out.unusedCapacityLen()) {
+                try out.print("cleanup error: {s}\n", .{@errorName(problem.err)});
+            } else {
+                try out.print(cleanup_message, args);
+            }
+        }
+    }
     if (!stopping) try out.flush();
 }
 
