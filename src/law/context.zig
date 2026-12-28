@@ -119,3 +119,9 @@ pub const Codec = struct {
         };
     }
 };
+
+pub const Round = struct {
+    worlds: u4 = 15,
+    target: u4 = 8,
+    disclosure: enum { sealed, early, late } = .sealed,
+};

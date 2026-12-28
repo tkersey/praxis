@@ -216,6 +216,33 @@ With all grants and three credits, an optional deniable read and a direct send b
 
 The finite model assumes two independent bits, public route selection, a single read attempt and the declared reliable delegation channel. It does not enforce physical delivery or custody of grants.
 
+### Commit with private inputs
+
+`compiler.context.compileRound` takes a nonempty four-bit set of worlds and a four-bit goal. Bit `2*a+b` specifies whether that pair of private inputs is possible and the required XOR of the two outputs. The result lists every winning assignment as a bit in `winners`. For assignment index `i`, A chooses bit `a` of `i`. B chooses bit `2+b`, or bit `2+2*b+x` when A discloses its choice `x` before B commits. Disclosure afterward leaves B's original decision unchanged.
+
+```zig
+var limits = p.data.DerivationLimits{};
+const source = p.law.context.Round{ .disclosure = .early };
+const result = try p.compiler.context.compileRound(source, &limits);
+if (result.winners == 0) return error.NoJointProgram;
+const pair = try p.compiler.context.projectRound(source, @intCast(@ctz(result.winners)), &limits);
+const x = try pair.a.choose(1, null);
+const y = try pair.b.choose(1, x);
+std.debug.assert(x ^ y == 1);
+```
+
+The default target is `a AND b`. Across all four worlds the sealed and late cases have no winner among 16 programs. Early delivery permits two of 64. A custodian selects one joint program before either input arrives. The custodian uses `projectRound` to check which observations the joint strategy can reach. An unreachable observation fails, and a short search budget returns `Exhausted`.
+
+`compiler.context.issueRound(source, index, &limits)` checks the selection and returns A's and B's programs by value. Use each image's `bytes()` and trusted identity while the pair lives. Each actor image covers the public round, its role and that role's own policy. Holding one policy fixed while changing the other leaves the entire local image unchanged. In particular, when B can receive a disclosure for a given input, its local program handles both values of `x`. Omitting one branch could reveal A's strategy.
+
+Keep each program, identity and saved cut as private as the policy itself. The trusted custodian holds the winning index and all expected identities. Give each actor only its own program. Supply the two private inputs separately and disclose only A's actual choice at the declared time.
+
+Early disclosure adds a private `delivery` program for the custodian. Admit it with its own expected identity and start at class zero. Submit each command for B to this program first. On output 2 refuse without forwarding. On 4 advance the custodian cut and forward the command to B. B waits for the first permitted disclosure. A repeated early delivery is refused, even for the same bit. In a late round, notice after commitment cannot change the decision. Repeating a committed local input replays the answer.
+
+Save and restore the custodian cut together with both actor cuts using their respective identities. Reject the whole restore on any mismatch. The issuer leaves before the trials. The custodian runs all three programs locally in separate processes for early rounds. These trials assume reliable delivery and stop on transport failure.
+
+Run `zig build test-round` to compare a literal oracle, an independent full-history dispatcher and separate processes for the two admitted programs. It tries A first, B first, both parked and restored execution. It also checks all 8,720 commands from reachable local histories after restore, including the continuation after every refusal or wait. These are inert trials with a trusted coordinator. The protocol does not establish live ownership.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

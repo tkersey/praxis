@@ -231,7 +231,7 @@ fn addDetachedTests(
     mods: CoreModules,
     boundary: *Build.Step,
     protocol: *Build.Step,
-) void {
+) *Build.Step.Compile {
     const host = b.graph.host;
     const detached = createModule(b, "test/consumer/table_recover.zig", host, optimize);
     detached.addImport("praxis_data", mods.data);
@@ -288,6 +288,39 @@ fn addDetachedTests(
         .root_module = owner,
     }));
     protocol.dependOn(&verify_protocol.step);
+    return verifier;
+}
+
+fn addRoundTests(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    verifier: *Build.Step.Compile,
+) *Build.Step {
+    const round = b.step("test-round", "Compare local private commitments after producer exit");
+    const joint = createModule(b, "apps/round.zig", b.graph.host, optimize);
+    joint.addImport("praxis", mods.lib);
+    const control = "test/conventional/round.zig";
+    runTests(b, round, createModule(b, control, target, optimize));
+    const actor = createModule(b, "test/consumer/round_recover.zig", b.graph.host, optimize);
+    actor.addImport("check", mods.check);
+    actor.addImport("run", mods.run);
+    const verify_round = compareDetached(b, verifier, "round");
+    verify_round.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-round-issue",
+        .root_module = joint,
+    }));
+    verify_round.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-round-control",
+        .root_module = createModule(b, control, b.graph.host, optimize),
+    }));
+    verify_round.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-round-actor",
+        .root_module = actor,
+    }));
+    round.dependOn(&verify_round.step);
+    return round;
 }
 
 fn addTestSuites(
@@ -325,9 +358,10 @@ fn addTestSuites(
         mods
     else
         createCoreModules(b, b.graph.host, optimize, .private);
-    addDetachedTests(b, target, optimize, local, boundary, protocol);
+    const verifier = addDetachedTests(b, target, optimize, local, boundary, protocol);
     kernel.dependOn(protocol);
     lineage.dependOn(protocol);
+    strategy.dependOn(addRoundTests(b, target, optimize, local, verifier));
     all.dependOn(strategy);
     all.dependOn(stream);
     registerCaseSuites(b, target, optimize, mods, audit, .{
@@ -373,6 +407,7 @@ fn registerCaseSuites(
         .{ context, "context_late" },
         .{ context, "context_issue" },
         .{ context, "context_stream" },
+        .{ context, "context_round" },
         .{ context, "context_join" },
         .{ context, "context_action" },
         .{ context, "context_support" },
