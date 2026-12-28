@@ -111,3 +111,53 @@ test "scoped scratch is reusable after short output and exhausted derivation" {
         try equal(0, region.end_index);
     }
 }
+
+test "an independent scope check detects a changed receipt, recipient, target or partition" {
+    const verify = p.compiler.verifyScope;
+    const source = p.language.Scope{
+        .handlers = .{ 1, 1, 3 },
+        .target = .scoped,
+        .show_receiver = true,
+    };
+    var out: [512]u8 = undefined;
+    const compiled = try p.compiler.compileScope(alloc, source, .{}, &out);
+    const plan = try p.check.admit(alloc, compiled.bytes, compiled.entry.identity, .{});
+    defer plan.deinit();
+    var rows = plan.machine().states[0..4].*;
+    var edges = plan.machine().edges[0..16].*;
+    const machine = p.data.Machine{ .states = &rows, .edges = &edges, .action_count = 4 };
+    const map = [_]u32{ 0, 1, 2, 3 };
+    var limits = p.data.DerivationLimits{};
+    const start = limits.max_work;
+    try verify(source, machine, &map, &limits);
+    const cost = start - limits.max_work;
+    for (&rows) |*row| {
+        row.sort +%= 1;
+        try fails(error.InvalidCertificate, verify(source, machine, &map, &limits));
+        row.sort -%= 1;
+        row.view ^= 1;
+        try fails(error.InvalidCertificate, verify(source, machine, &map, &limits));
+        row.view ^= 1;
+    }
+    for (&edges) |*edge| {
+        edge.output ^= 1;
+        try fails(error.InvalidCertificate, verify(source, machine, &map, &limits));
+        edge.output ^= 1;
+        edge.target ^= 1;
+        try fails(error.InvalidCertificate, verify(source, machine, &map, &limits));
+        edge.target ^= 1;
+    }
+    try fails(error.InvalidCertificate, verify(source, machine, &.{ 0, 1, 1, 2 }, &limits));
+    try fails(error.InvalidCertificate, verify(source, machine, &.{ 0, 2, 1, 3 }, &limits));
+    var hidden = source;
+    hidden.show_receiver = false;
+    try fails(error.InvalidCertificate, verify(hidden, machine, &map, &limits));
+    var outer = source;
+    outer.target = .outer;
+    try fails(error.InvalidCertificate, verify(outer, machine, &map, &limits));
+    var short = p.data.DerivationLimits{ .max_work = cost - 1 };
+    try fails(error.Exhausted, verify(source, machine, &map, &short));
+    var exact = p.data.DerivationLimits{ .max_work = cost };
+    try verify(source, machine, &map, &exact);
+    try equal(0, exact.max_work);
+}

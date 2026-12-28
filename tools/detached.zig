@@ -20,7 +20,7 @@ fn verify(process: std.process.Init) ![]const u8 {
     const io = process.io;
     const argv = try process.minimal.args.toSlice(arena);
     if (argv.len < 2) return error.InvalidArguments;
-    const Suite = enum { amendments, protocol, round };
+    const Suite = enum { amendments, protocol, round, scope };
     const suite = std.meta.stringToEnum(Suite, argv[1]) orelse return error.InvalidSuite;
     const args = try arena.alloc([]const u8, argv.len - 2);
     for (args, argv[2..]) |*arg, path| arg.* = try Io.Dir.cwd().realPathFileAlloc(io, path, arena);
@@ -51,6 +51,7 @@ fn verify(process: std.process.Init) ![]const u8 {
         };
         break :result switch (suite) {
             .amendments => try @import("amendments.zig").compare(&context),
+            .scope => try @import("scope.zig").compare(&context),
             .round => try @import("round.zig").compare(&context),
             .protocol => try @import("protocol.zig").compare(&context),
         };

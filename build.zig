@@ -224,6 +224,8 @@ fn compareDetached(
     return comparison;
 }
 
+const Detached = struct { verifier: *Build.Step.Compile, runner: *Build.Step.Compile };
+
 fn addDetachedTests(
     b: *Build,
     target: Build.ResolvedTarget,
@@ -231,7 +233,7 @@ fn addDetachedTests(
     mods: CoreModules,
     boundary: *Build.Step,
     protocol: *Build.Step,
-) *Build.Step.Compile {
+) Detached {
     const host = b.graph.host;
     const detached = createModule(b, "test/consumer/table_recover.zig", host, optimize);
     detached.addImport("praxis_data", mods.data);
@@ -289,7 +291,31 @@ fn addDetachedTests(
     }));
     verify_protocol.addFileArg(b.path("test/fixtures/source-v1.json"));
     protocol.dependOn(&verify_protocol.step);
-    return verifier;
+    return .{ .verifier = verifier, .runner = runner };
+}
+
+fn addScopeTests(
+    b: *Build,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    detached: Detached,
+) *Build.Step {
+    const scope = b.step("test-scope", "Compare every scoped installation after producer exit");
+    const source = createModule(b, "apps/scope.zig", b.graph.host, optimize);
+    source.addImport("praxis", mods.lib);
+    const control = createModule(b, "test/conventional/scope.zig", b.graph.host, optimize);
+    const compare = compareDetached(b, detached.verifier, "scope");
+    compare.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-scope-issue",
+        .root_module = source,
+    }));
+    compare.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-scope-control",
+        .root_module = control,
+    }));
+    compare.addArtifactArg(detached.runner);
+    scope.dependOn(&compare.step);
+    return scope;
 }
 
 fn addRoundTests(
@@ -359,10 +385,11 @@ fn addTestSuites(
         mods
     else
         createCoreModules(b, b.graph.host, optimize, .private);
-    const verifier = addDetachedTests(b, target, optimize, local, boundary, protocol);
+    const detached = addDetachedTests(b, target, optimize, local, boundary, protocol);
     kernel.dependOn(protocol);
     lineage.dependOn(protocol);
-    strategy.dependOn(addRoundTests(b, target, optimize, local, verifier));
+    lineage.dependOn(addScopeTests(b, optimize, local, detached));
+    strategy.dependOn(addRoundTests(b, target, optimize, local, detached.verifier));
     all.dependOn(strategy);
     all.dependOn(stream);
     registerCaseSuites(b, target, optimize, mods, audit, .{
