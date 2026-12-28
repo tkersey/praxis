@@ -189,3 +189,67 @@ test "fixed workspace handles late exhaustion and repeated emission" {
     for (live) |byte| try equal(0x5a, byte);
     alloc.free(live);
 }
+
+test "the pre-binding offer fixes the selected singleton support and exact source" {
+    var budget = p.data.DerivationLimits{};
+    const term = l.Term.xor();
+    const promise = l.Promise{ .profile = .activate, .visible = 0 };
+    const offer = try p.compiler.prepare(term, promise, &budget);
+    try equal(try term.binding(promise), offer.binding);
+    try equal(try p.law.derive(term), offer.port);
+    const issued = budget.max_work;
+
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    for (0..4) |x| for (0..4) |y| for (0..8) |bit| {
+        var wrong = offer;
+        wrong.port.demands[x][y] ^= @as(u8, 1) << @intCast(bit);
+        try reject(error.InvalidCertificate, wrong.compile(fail.allocator(), &budget));
+    };
+    var crossed = offer;
+    crossed.promise.visible = 3;
+    try reject(error.InvalidCertificate, crossed.compile(fail.allocator(), &budget));
+    try std.testing.expect(!fail.has_induced_failure);
+    var product = try offer.compile(a, &budget);
+    defer product.deinit();
+    try std.testing.expect(budget.max_work < issued);
+    try equal(offer.binding, (try product.identity()).binding);
+    try equal(try product.entry(0, 0), try product.entry(1, 0));
+    try std.testing.expect((try product.entry(0, 5)).class != (try product.entry(1, 5)).class);
+}
+
+test "the selected singleton covers are checked even when the runtime is unchanged" {
+    var product = try p.compiler.compile(a, l.Term.xor(), .{
+        .profile = .activate,
+        .visible = 0,
+    }, .{});
+    defer product.deinit();
+    const valid = try product.entry(0, 5);
+    for (&product.selected.demands) |*row| for (row) |*group| {
+        const saved = group.*;
+        for (0..8) |bit| {
+            group.* = saved ^ (@as(u8, 1) << @intCast(bit));
+            try reject(error.InvalidCertificate, product.encoder());
+        }
+        group.* = saved;
+    };
+    try equal(valid, try product.entry(0, 5));
+}
+
+test "staged and one-shot issuing consume the same work and produce the same artifact" {
+    const term = l.Term.xor();
+    for ([_]l.Profile{ .inspect, .activate, .remove, .amend }) |profile| {
+        const promise = l.Promise{ .profile = profile };
+        var left = p.data.DerivationLimits{};
+        const offer = try p.compiler.prepare(term, promise, &left);
+        var staged = try offer.compile(a, &left);
+        defer staged.deinit();
+        const work = (p.data.DerivationLimits{}).max_work - left.max_work;
+        try reject(
+            error.Exhausted,
+            p.compiler.compile(a, term, promise, .{ .max_work = work - 1 }),
+        );
+        var direct = try p.compiler.compile(a, term, promise, .{ .max_work = work });
+        defer direct.deinit();
+        try equal(try staged.encoder(), try direct.encoder());
+    }
+}

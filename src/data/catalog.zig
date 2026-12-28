@@ -66,3 +66,38 @@ pub const BooleanOp = enum(u16) {
     both = 8,
     either = 9,
 };
+
+pub const Action = union(enum) {
+    activate: u2,
+    reply: u1,
+    stale: u2,
+    remove: u2,
+    add: u2,
+
+    pub const Role = enum { caller, amendment };
+
+    pub fn role(self: Action) Role {
+        return switch (self) {
+            .activate, .reply, .stale => .caller,
+            .remove, .add => .amendment,
+        };
+    }
+
+    pub fn code(self: Action) u16 {
+        return switch (self) {
+            .activate => |y| y,
+            .reply => |r| 4 + @as(u16, r),
+            .stale => |y| 6 + @as(u16, y),
+            .remove => |atom| 10 + @as(u16, atom),
+            .add => |atom| 14 + @as(u16, atom),
+        };
+    }
+
+    pub fn key(self: Action) ?u1 {
+        return switch (self) {
+            .activate => 0,
+            .reply => 1,
+            else => null,
+        };
+    }
+};

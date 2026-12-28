@@ -1,7 +1,9 @@
 const std = @import("std");
 const p = @import("praxis");
+const oracle = @import("oracle");
 const Source = p.language.boolean.Source;
 const t = std.testing;
+const profiles = [_]p.language.Profile{ .inspect, .activate, .remove, .amend };
 
 fn seal(bytes: []u8) void {
     std.mem.writeInt(u64, bytes[8..16], bytes.len - 48, .little);
@@ -29,7 +31,7 @@ fn fixture(comptime tags: []const u8, profile: u8, visible: u2) [63 + 2 * tags.l
 const xor = &[_]u8{ 1, 4, 1, 5, 7 };
 
 fn compare(comptime tags: []const u8, term: p.language.Term) !void {
-    for ([_]p.language.Profile{ .inspect, .activate, .remove, .amend }, 1..) |profile, number| {
+    for (profiles, 1..) |profile, number| {
         for ([_]u2{ 0, 1, 2, 3 }) |visible| {
             const bytes = fixture(tags, @intCast(number), visible);
             const source = try Source.init(term, .{ .profile = profile, .visible = visible });
@@ -38,6 +40,27 @@ fn compare(comptime tags: []const u8, term: p.language.Term) !void {
             const restored = try Source.restore(&bytes);
             try t.expectEqual(source.promise, restored.promise);
             try t.expectEqual(term, restored.term);
+        }
+    }
+}
+
+test "§12 C each Boolean profile exposes exactly its ordered typed tests and fixed keys" {
+    for (profiles, [_]usize{ 0, 10, 14, 18 }) |profile, count| {
+        const actions: []const p.host.Action = profile.tests();
+        try t.expectEqual(count, actions.len);
+        for (actions, 0..) |action, i| {
+            const observed = switch (action) {
+                inline else => |payload, tag| @unionInit(oracle.Action, @tagName(tag), payload),
+            };
+            try t.expectEqual(oracle.action(@intCast(i)), observed);
+            try t.expectEqual(i, action.code());
+            const key: ?u1 = switch (i) {
+                0...3 => 0,
+                4...5 => 1,
+                else => null,
+            };
+            try t.expectEqual(key, action.key());
+            try t.expect(if (i < 10) action.role() == .caller else action.role() == .amendment);
         }
     }
 }
@@ -57,6 +80,21 @@ fn reject(bytes: []const u8) !void {
     return error.AcceptedInvalidSource;
 }
 
+test "a Boolean term cannot perform amendments or select visibility beyond the two replies" {
+    const good = fixture(xor, 4, 3);
+    try t.expectEqual(p.language.Term.xor(), (try Source.restore(&good)).term);
+    for (10..18) |amendment| {
+        var changed = good;
+        changed[63] = @intCast(amendment);
+        seal(&changed);
+        try t.expectError(error.Unsupported, Source.restore(&changed));
+    }
+    var hidden = good;
+    hidden[54] |= 1 << 2;
+    seal(&hidden);
+    try t.expectError(error.InvalidVisibility, Source.restore(&hidden));
+}
+
 test "source admission checks the whole envelope and the structure inside a fresh checksum" {
     const good = fixture(xor, 4, 3);
     for (0..good.len) |len| try reject(good[0..len]);
@@ -72,7 +110,7 @@ test "source admission checks the whole envelope and the structure inside a fres
         .{ 48, 2 }, .{ 50, 0 }, .{ 52, 0 },
         .{ 52, 5 }, .{ 54, 4 },
         .{ 55, 4 }, .{ 62, 128 }, // short and oversized counts
-        .{ 63, 0 }, .{ 63, 10 }, .{ 64, 1 }, // reserved, unknown and wide opcode
+        .{ 63, 0 }, .{ 64, 1 }, // reserved and wide opcode
         .{ 63, 4 }, .{ 71, 2 }, // stack underflow and leftover inputs
     };
     for (corruptions) |edit| {

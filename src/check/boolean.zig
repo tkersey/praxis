@@ -63,16 +63,39 @@ fn verifyTransitions(
     }
 }
 
-pub fn verify(
+const Truth = [4][4][2]u1;
+
+pub fn evaluate(
     term: law.Term,
     promise: law.Promise,
     binding: [32]u8,
+    port: law.Port,
+    budget: *d.DerivationLimits,
+) !Truth {
+    try budget.charge(1 + 2 * @as(u64, term.len));
+    if (!std.mem.eql(u8, &binding, &try term.binding(promise))) return invalid;
+    var truth: Truth = undefined;
+    for (&truth, 0..) |*row, x| {
+        for (row, 0..) |*pair, y| {
+            for (pair, 0..) |*bit, r| {
+                try budget.charge(2 * @as(u64, term.len));
+                bit.* = try term.evaluate(@intCast(x), @intCast(y), @intCast(r));
+            }
+            try budget.charge(1);
+            const demand = (@as(u8, 1) << pair[0]) | (@as(u8, 4) << pair[1]);
+            if (port.demands[x][y] != demand) return invalid;
+        }
+    }
+    return truth;
+}
+
+pub fn verify(
+    truth: Truth,
+    promise: law.Promise,
     m: d.Machine,
     map: []const u32,
     budget: *d.DerivationLimits,
 ) !void {
-    try budget.charge(1 + 2 * @as(u64, term.len));
-    if (!std.mem.eql(u8, &binding, &try term.binding(promise))) return invalid;
     if (m.action_count != promise.profile.actionCount() or map.len < 64 or map.len > 832 or
         m.states.len > map.len or m.edges.len != m.states.len * m.action_count) return invalid;
     try budget.charge(map.len);
@@ -84,15 +107,6 @@ pub fn verify(
     if (seen != m.states.len) return invalid;
 
     const sim = Simulation{ .m = m, .map = map, .budget = budget };
-    var truth: [4][4][2]u1 = undefined;
-    for (&truth, 0..) |*row, x| {
-        for (row, 0..) |*pair, y| {
-            for (pair, 0..) |*bit, r| {
-                try budget.charge(2 * @as(u64, term.len));
-                bit.* = try term.evaluate(@intCast(x), @intCast(y), @intCast(r));
-            }
-        }
-    }
     var admitted: usize = 0;
     var menus: [64]u8 = @splat(0);
     for (&menus, 0..) |*mask, i| {

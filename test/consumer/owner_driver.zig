@@ -23,6 +23,60 @@ fn unchanged(
     try equal(before, try session.checkpoint(handle));
 }
 
+const Observation = struct { start: u32, result: host.Result, revision: u64, target: u32 };
+const Row = struct { entry: usize, y: ?u2, r: ?u1, edges: []const Observation };
+
+fn action(column: usize) host.Action {
+    return switch (column) {
+        0...3 => .{ .activate = @intCast(column) },
+        4...5 => .{ .reply = @intCast(column - 4) },
+        6...9 => .{ .stale = @intCast(column - 6) },
+        10...13 => .{ .remove = @intCast(column - 10) },
+        14...17 => .{ .add = @intCast(column - 14) },
+        else => unreachable,
+    };
+}
+
+fn row(init: std.process.Init, program: anytype, index: usize, y: ?u2, r: ?u1) !Row {
+    const plan = program.plan;
+    const edges = try init.arena.allocator().alloc(Observation, plan.machine().action_count);
+    for (edges, 0..) |*edge, column| {
+        const entry = run.Entry{ .identity = plan.identity(), .class = program.entries[index] };
+        const live = try host.start(init.gpa, plan, entry);
+        const s = live.session;
+        defer s.deinit();
+        const h = live.handle;
+        if (y) |choice| {
+            const activation = try s.submit(h, .{ .action = .{ .activate = choice } });
+            try equal(host.Result{ .output = 1, .status = .committed }, activation);
+        }
+        const receipt = if (r) |bit| blk: {
+            const reply = try s.submit(h, .{ .action = .{ .reply = bit } });
+            try std.testing.expect(reply.status == .committed);
+            break :blk reply.output;
+        } else null;
+        const before = try s.checkpoint(h);
+        try equal(@as(u64, @intFromBool(y != null)) + @intFromBool(r != null), before.revision);
+        const event = action(column);
+        const result = try s.submit(h, .{ .action = event });
+        const after = try s.checkpoint(h);
+        try equal(before.generation, after.generation);
+        edge.* = .{
+            .start = (try run.restore(plan, &before.bytes)).class,
+            .result = result,
+            .revision = after.revision,
+            .target = (try run.restore(plan, &after.bytes)).class,
+        };
+        if (result.status != .committed) try equal(before, after);
+        if (edge.start == edge.target) try equal(before.bytes, after.bytes);
+        if (event == .stale and r != null) {
+            const expected = host.Result{ .output = receipt.?, .status = .replayed };
+            try unchanged(s, h, .{ .action = .{ .reply = r.? } }, expected);
+        }
+    }
+    return .{ .entry = index, .y = y, .r = r, .edges = edges };
+}
+
 fn transfer(session: *host.Session, handle: host.Handle, revision: u64) !host.Handle {
     const saved = try session.checkpoint(handle);
     try equal(revision, saved.revision);
@@ -134,16 +188,22 @@ pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const program = try load(init);
     defer program.plan.deinit();
-    if (program.plan.machine().action_count != 18) return error.ExpectedAmendments;
+    const actions = program.plan.machine().action_count;
+    if (actions != 10 and actions != 14 and actions != 18) return error.InvalidAlphabet;
     if (program.entries.len != 64) return error.InvalidDirectory;
-    var migrations: [16]Migration = undefined;
+    const migrations = try alloc.alloc(Migration, if (actions == 18) 16 else 0);
+    var rows: std.ArrayList(Row) = .empty;
     var trials: std.ArrayList(Race) = .empty;
     for (program.entries, 0..) |class, i| {
         const entry = run.Entry{ .identity = program.plan.identity(), .class = class };
         if (i < migrations.len) migrations[i] = try migrate(init.gpa, program.plan, entry);
         const offer = try run.view(program.plan, try run.enter(program.plan, entry));
+        try rows.append(alloc, try row(init, program, i, null, null));
         for ([_]u2{ 0, 1, 2, 3 }) |y| {
             if ((offer.view >> y) & 1 == 0) continue;
+            try rows.append(alloc, try row(init, program, i, y, null));
+            for ([_]u1{ 0, 1 }) |r| try rows.append(alloc, try row(init, program, i, y, r));
+            if (actions != 18) continue;
             for (0..8) |edit| {
                 var receipts: [2]?u32 = undefined;
                 for (&receipts, 0..) |*slot, r| {
@@ -163,6 +223,7 @@ pub fn main(init: std.process.Init) !void {
     const json = try std.json.Stringify.valueAlloc(alloc, .{
         .trials = trials.items,
         .migrations = migrations,
+        .rows = rows.items,
     }, .{});
     try std.Io.File.stdout().writeStreamingAll(init.io, json);
 }

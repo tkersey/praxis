@@ -11,11 +11,14 @@ Use the exact compiler in `.zigversion` and Git 2.36 or newer. The host tools ta
 ```sh
 zig build demo
 zig build check test --summary all
+zig build --build-file test/consumer/build.zig test --cache-dir .zig-cache
 zig build bench
 zig build wasm test-wasm
 ```
 
 The demo compiles four promises and saves an open checkpoint. A second executable links only the data module, loader and dispatcher. It activates the choice, accepts a late reply, restores the result and checks duplicate and conflicting requests. `test-wasm` runs the same recovery program under Wasmtime with only the generated fixture directory preopened. The native tests use Zig’s build system to compare the recorded inventory. Both `check` and `test` use Zig’s tokenizer to check import direction, including multiline imports, and compare case files with the registered suites.
+
+The separate consumer build resolves this checkout as a local Zig dependency. It gets `praxis` and `praxis_data` by their published names and runs the same consumer tests as `check`, including restoring a partial assignment before choosing the second converter and supplying a reply.
 
 ## One program, four contracts
 
@@ -38,7 +41,25 @@ For 00 with mask 5 and 11 with mask 10 the only legal choice is 00. Inspection c
 
 The [example record](test/fixtures/source-v1.json) encodes the XOR term with both edits enabled and both replies visible. The JSON wraps the hex bytes for inspection. The `PRAX` version-one source record uses kind 1. Its little-endian body starts with finite profile 1, Boolean form 1 and protocol 1–4, each a 16-bit tag. One byte selects visible replies by bit. A 64-bit instruction count precedes the [16-bit opcode tags](src/data/catalog.zig). There are at most 64 instructions. `source.freeze(&buffer)` writes into caller-owned storage of up to `Source.max_size` bytes.
 
-`zig build test-protocol` checks that the independently encoded record and the Zig builder produce identical runtime bytes and entries. The reader also validates the stack and rejects unsupported tags before compilation.
+`zig build test-protocol` checks that the independently encoded record and the Zig builder produce identical runtime bytes and entries. It also runs two other expressions, including `x(y(r))`, through the amendment protocol. Even with the same visible replies, the runner rejects one expression’s plan under the other’s identity. The reader validates the stack and rejects unsupported tags before compilation.
+
+Before the runner starts, the verifier checks all 16 demands of the prepared offer against direct evaluation. It derives the expected binding from the requested expression, profile and reply visibility. Under inspection, changing visibility leaves all 10 rows unchanged. The verifier still rejects the other promise’s complete output, even when the plan and its identity agree with each other.
+
+Run `zig build --build-file test/consumer/build.zig test -Dablate --cache-dir .zig-cache` to see why the independent check matters. In a private copy of the compiler the test disconnects each converter in `x(y(r))` in seeded order. The source and binding stay fixed. A demand changes from 5 to 9 and the checker refuses to issue the plan before allocating its rows. Adding `AND 0` makes the missing transfer unobservable. That version still compiles and answers a late reply.
+
+To inspect the requirements before either component arrives, split compilation at the port.
+
+```zig
+var budget = p.data.DerivationLimits{};
+const offer = try p.compiler.prepare(source.term, source.promise, &budget);
+const menu = offer.port.bindFirst(x, allowed);
+var product = try offer.compile(allocator, &budget);
+defer product.deinit();
+```
+
+The offer owns the source, its binding and the joint demands. Keep the binding if a later caller must recognize this source. Compilation checks all 32 possible results by scalar evaluation before allocating rows. Each row uses the support selected from the four singleton questions. The checker separately compares the emitted machine with those scalar results. Both calls spend the same budget as `compiler.compile`. The detached runtime needs only the admitted table.
+
+`Product.selected` records the 16 masks the compiler selected for those questions. Each bit names a single atom in order, so each demand has exactly one cover. The encoder checks the masks against the term before issuing an identity. For XOR with both components zero, deleting bit 0 changes the cover from 5 to 4. Permission 5 still covers both, but the verifier rejects the incomplete proof even with unchanged runtime bytes.
 
 ### Link independently supplied Boolean components
 

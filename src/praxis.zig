@@ -265,6 +265,7 @@ pub const compiler = struct {
         term: language.Term,
         promise: language.Promise,
         binding: [32]u8,
+        selected: law.Port,
         quotient: derive.quotient.Result,
         pub fn deinit(self: *Product) void {
             self.quotient.deinit();
@@ -280,16 +281,20 @@ pub const compiler = struct {
         }
         pub fn verify(self: *const Product) !void {
             var budget = data.DerivationLimits{};
-            try self.verifyWithin(&budget);
-        }
-        fn verifyWithin(self: *const Product, budget: *data.DerivationLimits) !void {
-            try @import("simulation").verify(
+            const sim = @import("simulation");
+            const truth = try sim.evaluate(
                 self.term,
                 self.promise,
                 self.binding,
+                self.selected,
+                &budget,
+            );
+            try sim.verify(
+                truth,
+                self.promise,
                 self.quotient.machine,
                 self.quotient.classes,
-                budget,
+                &budget,
             );
         }
         pub fn identity(self: *const Product) !check.Identity {
@@ -297,6 +302,62 @@ pub const compiler = struct {
             return check.identity(self.quotient.machine, self.binding);
         }
     };
+
+    pub const Offer = struct {
+        term: language.Term,
+        promise: language.Promise,
+        binding: [32]u8,
+        port: law.Port,
+
+        pub fn compile(
+            self: Offer,
+            alloc: @import("std").mem.Allocator,
+            budget: *data.DerivationLimits,
+        ) !Product {
+            const sim = @import("simulation");
+            const truth = try sim.evaluate(
+                self.term,
+                self.promise,
+                self.binding,
+                self.port,
+                budget,
+            );
+            const emitted = try derive.emit.lower(alloc, self.port, self.promise, budget);
+            var product = Product{
+                .term = self.term,
+                .promise = self.promise,
+                .binding = self.binding,
+                .selected = emitted.selected,
+                .quotient = emitted.quotient,
+            };
+            errdefer product.deinit();
+            try sim.verify(
+                truth,
+                product.promise,
+                product.quotient.machine,
+                product.quotient.classes,
+                budget,
+            );
+            return product;
+        }
+    };
+
+    pub fn prepare(
+        term: language.Term,
+        promise: language.Promise,
+        budget: *data.DerivationLimits,
+    ) !Offer {
+        try budget.charge(1 + 2 * @as(u64, term.len));
+        const binding = try term.binding(promise);
+        try budget.charge(2 * @as(u64, term.len) + 32 + 16);
+        return .{
+            .term = term,
+            .promise = promise,
+            .binding = binding,
+            .port = try law.derive(term),
+        };
+    }
+
     pub fn compile(
         alloc: @import("std").mem.Allocator,
         term: language.Term,
@@ -304,16 +365,7 @@ pub const compiler = struct {
         limits: derive.quotient.Limits,
     ) !Product {
         var budget = limits;
-        try budget.charge(1 + 2 * @as(u64, term.len));
-        const binding = try term.binding(promise);
-        var product = Product{
-            .term = term,
-            .promise = promise,
-            .binding = binding,
-            .quotient = try derive.emit.lower(alloc, term, promise, &budget),
-        };
-        errdefer product.deinit();
-        try product.verifyWithin(&budget);
-        return product;
+        const offer = try prepare(term, promise, &budget);
+        return offer.compile(alloc, &budget);
     }
 };

@@ -4,31 +4,7 @@ const run = @import("run");
 const d = @import("praxis_data");
 const Allocator = std.mem.Allocator;
 
-pub const Action = union(enum) {
-    activate: u2,
-    reply: u1,
-    stale: u2,
-    remove: u2,
-    add: u2,
-
-    fn code(self: Action) u16 {
-        return switch (self) {
-            .activate => |y| y,
-            .reply => |r| 4 + @as(u16, r),
-            .stale => |y| 6 + @as(u16, y),
-            .remove => |atom| 10 + @as(u16, atom),
-            .add => |atom| 14 + @as(u16, atom),
-        };
-    }
-
-    fn key(self: Action) ?u1 {
-        return switch (self) {
-            .activate => 0,
-            .reply => 1,
-            else => null,
-        };
-    }
-};
+pub const Action = d.catalog.Action;
 
 pub const Request = struct {
     action: Action,

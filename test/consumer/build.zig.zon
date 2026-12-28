@@ -1,0 +1,7 @@
+.{
+    .name = .praxis_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0xa5d8aabdf6c54554,
+    .dependencies = .{ .praxis = .{ .path = "../.." } },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig", "boolean_link.zig", "transfer_ablation.zig" },
+}
