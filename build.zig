@@ -478,6 +478,11 @@ fn registerCaseSuites(
         .{ context, "context_routes" },
         .{ context, "context_word" },
         .{ context, "context_natural" },
+        .{ context, "context_calls" },
+        .{ context, "context_admission" },
+        .{ context, "context_requests" },
+        .{ context, "context_replies" },
+        .{ context, "context_cycles" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {

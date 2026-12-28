@@ -249,3 +249,7 @@ pub fn admitLateJoin(
     errdefer plan.deinit();
     return .{ .plan = plan, .index = try plan.prepareJoin(alloc, budget) };
 }
+
+pub const Guest = @import("guest.zig").Guest;
+pub const Dialog = @import("guest.zig").Dialog;
+pub const Capacity = @import("guest.zig").Capacity;

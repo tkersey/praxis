@@ -266,3 +266,5 @@ pub const LocalChoice = struct {
         return self.actions[view] orelse error.InvalidObservation;
     }
 };
+
+pub const calls = @import("calls.zig");

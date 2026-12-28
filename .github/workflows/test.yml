@@ -36,6 +36,8 @@ jobs:
       - name: Run downstream consumer tests under Wasmtime
         run: zig build --build-file test/consumer/build.zig test -Dtarget=wasm32-wasi -fwasmtime --cache-dir .zig-cache --summary all
       - run: zig build --build-file test/consumer/build.zig test -Dablate --cache-dir .zig-cache --summary all
+      - name: Run context tests and guest programs under Wasmtime
+        run: zig build test-context -Dtarget=wasm32-wasi -fwasmtime --cache-dir .zig-cache --summary all
       - name: Run ReleaseSafe from the parent with a cache under tools
         working-directory: ..
         run: zig build --build-file "${GITHUB_WORKSPACE##*/}/build.zig" test -Doptimize=ReleaseSafe --cache-dir "$GITHUB_WORKSPACE/tools/build-cache" --summary all
