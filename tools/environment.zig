@@ -69,9 +69,11 @@ pub const directory_query = [_]Text{
     "--show-scope", "-z", "--get-regexp", "^(safe\\.directory|praxis\\.probe)$",
 };
 
-const Access = union(enum) { caller, auditor, mirror: *std.Io.Writer };
+pub const AuditorGit = struct { env: *const Map, scratch: Text };
 
-pub fn directoryPolicy(env: *Map, records: Text, destination: Access) !void {
+pub fn directoryPolicy(io: std.Io, env: *Map, records: Text, scratch: ?Text) !void {
+    var settings = std.Io.Writer.Allocating.init(env.allocator);
+    defer settings.deinit();
     var fields = std.mem.tokenizeScalar(u8, records, 0);
     const start = try std.fmt.parseInt(usize, env.get("GIT_CONFIG_COUNT") orelse "0", 10);
     var count = start;
@@ -83,21 +85,22 @@ pub fn directoryPolicy(env: *Map, records: Text, destination: Access) !void {
         else
             std.mem.cutPrefix(u8, record, "safe.directory\n") orelse continue;
         const file = std.mem.eql(u8, scope, "system") or std.mem.eql(u8, scope, "global");
-        if (file) switch (destination) {
-            .caller => continue, // Git already reads those files.
-            .auditor => {},
-            .mirror => |out| {
-                try directorySetting(out, path);
-                continue;
-            },
-        } else if (!std.mem.eql(u8, scope, "command")) continue;
+        if (file) {
+            if (scratch != null) try directorySetting(&settings.writer, path);
+            continue;
+        }
+        if (!std.mem.eql(u8, scope, "command")) continue;
         try configPair(env, count, "safe.directory", path);
         count += 1;
     }
     if (count != start) try configCount(env, count);
+    if (settings.written().len == 0) return;
+    const path = try std.fs.path.join(env.allocator, &.{ scratch.?, "directory-policy" });
+    defer env.allocator.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = settings.written() });
+    try env.put("GIT_CONFIG_GLOBAL", path);
 }
 
-// upload-pack inherits file settings even when Git strips command overrides.
 fn directorySetting(out: *std.Io.Writer, path: Text) !void {
     try out.writeAll("[safe]\n\tdirectory = \"");
     for (path) |c| switch (c) {

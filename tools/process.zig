@@ -5,7 +5,9 @@ const posix = std.posix;
 const SIG = posix.SIG;
 const Child = std.process.Child;
 
-var signal = std.atomic.Value(u32).init(0);
+const Signal = std.atomic.Value(u32);
+var local_signal = Signal.init(0);
+var signal = &local_signal;
 var parent: ?posix.pid_t = null;
 var audit: ?*Io.Writer = null;
 var cleanup_error: ?anyerror = null;
@@ -200,14 +202,14 @@ pub fn cleanupFailed(path: Text, err: anyerror) void {
 }
 
 pub fn beginAudit(stderr: *Io.Writer) !void {
-    const caller = posix.getppid();
     manageSignals();
     try reserveStreams();
-    try beginWorker(caller);
+    try beginWorker(null);
+    setHandler(.TTIN, SIG.IGN);
     audit = stderr;
 }
 
-fn beginWorker(caller: posix.pid_t) !void {
+fn beginWorker(caller: ?posix.pid_t) !void {
     parent = caller;
     setHandler(.XFSZ, fileLimit);
     // Only this single-command worker can inherit orphaned helpers.
@@ -416,22 +418,29 @@ fn dead(pid: posix.pid_t) !bool {
     };
 }
 
-fn observe(io: Io, pid: posix.pid_t, capture: *Capture, comptime supervised: bool) !void {
+fn observe(
+    io: Io,
+    pid: posix.pid_t,
+    capture: *Capture,
+    group: ?posix.pid_t,
+    terminal: ?Terminal,
+) !void {
     var ending: ?Io.Timestamp = null;
     var delay_ms: i32 = 1;
     while (true) { // tiger: event-loop -- drain through driver exit and EOF or grace expiry.
+        if (terminal) |tty| tty.forward();
         const exceeded = capture.stderr_limit != null and (capture.overflow or capture.truncated);
         if (exceeded and ending == null) ending = .now(io, .awake);
         // With no cancellation duty and both EOFs, a blocking wait is exact.
-        if (!supervised and !exceeded and !capture.pending()) return;
-        if (supervised and !capture.stopping and reason() != null) {
+        if (group == null and !exceeded and !capture.pending()) return;
+        if (group != null and !capture.stopping and reason() != null) {
             // No more commands will be launched. Protect the first reason
             // and its acknowledgment from subsequent foreground signals.
             var mask = posix.sigemptyset();
             for (managed_signals) |sig| posix.sigaddset(&mask, sig);
             posix.sigprocmask(SIG.BLOCK, &mask, null);
             capture.stopping = true;
-            try send(-pid, .TERM);
+            try send(-group.?, .TERM);
             ending = .now(io, .awake);
         }
         // The leader can exit while a helper is forwarding a warning.
@@ -443,7 +452,7 @@ fn observe(io: Io, pid: posix.pid_t, capture: *Capture, comptime supervised: boo
         }
         if (ending) |started| {
             if (started.durationTo(.now(io, .awake)).toMilliseconds() >= grace_ms) {
-                if (!supervised and !done) try send(pid, .KILL);
+                if (group == null and !done) try send(pid, .KILL);
                 capture.incomplete = capture.pending();
                 return;
             }
@@ -454,7 +463,95 @@ fn observe(io: Io, pid: posix.pid_t, capture: *Capture, comptime supervised: boo
 }
 
 extern "c" fn getpgrp() posix.pid_t;
+extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
+extern "c" fn tcsetpgrp(fd: posix.fd_t, group: posix.pid_t) c_int;
 extern "c" fn proc_listpgrppids(group: posix.pid_t, members: *[2]posix.pid_t, bytes: c_int) c_int;
+
+const Terminal = struct {
+    fd: posix.fd_t,
+    caller: posix.pid_t,
+    leader: posix.pid_t,
+    relay: *align(std.heap.page_size_min) Signal,
+
+    fn owner(fd: posix.fd_t) !posix.pid_t {
+        if (!builtin.link_libc) return posix.tcgetpgrp(fd);
+        const pgrp = tcgetpgrp(fd);
+        if (pgrp < 0) return error.TerminalUnavailable;
+        return pgrp;
+    }
+
+    fn transfer(fd: posix.fd_t, group: posix.pid_t) !void {
+        if (!builtin.link_libc) return posix.tcsetpgrp(fd, group);
+        if (tcsetpgrp(fd, group) != 0) return error.TerminalUnavailable;
+    }
+
+    fn hold(caller: posix.pid_t, shared: *Signal) noreturn {
+        signal = shared;
+        _ = shared.cmpxchgStrong(0, local_signal.load(.monotonic), .monotonic, .monotonic);
+        var fds: [0]posix.pollfd = .{};
+        while (posix.getppid() == caller) _ = posix.system.poll(&fds, 0, 250);
+        if (builtin.link_libc) std.c._exit(1);
+        std.os.linux.exit_group(1);
+    }
+
+    fn acquire() !?Terminal {
+        const fd = posix.openatZ(posix.AT.FDCWD, "/dev/tty", .{
+            .ACCMODE = .RDONLY,
+            .CLOEXEC = true,
+            .NOCTTY = true,
+        }, 0) catch |err| switch (err) {
+            error.NoDevice, error.FileNotFound, error.PermissionDenied, error.AccessDenied => null,
+            else => return err,
+        } orelse return null;
+        errdefer _ = posix.system.close(fd);
+        const caller: posix.pid_t = if (builtin.link_libc)
+            getpgrp()
+        else
+            @intCast(std.os.linux.getpgid(0));
+        if (try owner(fd) != caller) {
+            _ = posix.system.close(fd);
+            return null;
+        }
+        const page = try posix.mmap(null, @sizeOf(Signal), .{ .READ = true, .WRITE = true }, .{
+            .TYPE = .SHARED,
+            .ANONYMOUS = true,
+        }, -1, 0);
+        errdefer posix.munmap(page);
+        const relay: *align(std.heap.page_size_min) Signal = @ptrCast(page.ptr);
+        relay.* = .init(0);
+        const pid = posix.system.getpid();
+        const rc = posix.system.fork();
+        if (posix.errno(rc) != .SUCCESS) return error.SystemResources;
+        if (rc == 0) hold(pid, relay);
+        const leader: posix.pid_t = @intCast(rc);
+        errdefer stop(leader);
+        if (posix.system.setpgid(leader, leader) != 0) return error.GroupUnavailable;
+        try interrupted();
+        if (try owner(fd) != caller) return error.TerminalUnavailable;
+        try transfer(fd, leader);
+        return .{ .fd = fd, .caller = caller, .leader = leader, .relay = relay };
+    }
+
+    fn forward(self: Terminal) void {
+        const raw = self.relay.load(.monotonic);
+        if (raw != 0) cancel(@fromBackingInt(raw));
+    }
+
+    fn deinit(self: Terminal) void {
+        self.forward();
+        posix.munmap(std.mem.asBytes(self.relay));
+    }
+
+    fn restore(self: Terminal) !void {
+        defer _ = posix.system.close(self.fd);
+        if (try owner(self.fd) == self.leader) try transfer(self.fd, self.caller);
+    }
+
+    fn stop(leader: posix.pid_t) void {
+        _ = posix.system.kill(leader, .KILL);
+        reap(leader) catch |err| cleanupFailed("terminal group", err);
+    }
+};
 
 fn groupMembers(pid: posix.pid_t, members: *[2]posix.pid_t) c_int {
     return proc_listpgrppids(pid, members, @sizeOf([2]posix.pid_t));
@@ -474,25 +571,28 @@ fn waitDarwin(io: Io, pid: posix.pid_t) !void {
     }
 }
 
-fn wait(io: Io, child: *Child, capture: *Capture) !Child.Term {
-    const pid = child.id.?;
-    const observed = observe(io, pid, capture, true);
-    const killed = send(-pid, .KILL);
-    if (@import("builtin").os.tag == .macos) try waitDarwin(io, pid);
-    const status = try child.wait(io);
-    if (@import("builtin").os.tag == .linux) {
-        // Subreaping closes the gap between requesting death and the
-        // kernel actually releasing descendants' open files.
-        while (true) { // tiger: event-loop -- reap adopted children until ECHILD.
-            var info: i32 = undefined;
-            const rc = posix.system.waitpid(-pid, &info, 0);
-            switch (posix.errno(rc)) {
-                .SUCCESS, .INTR => continue,
-                .CHILD => break,
-                else => |err| return posix.unexpectedErrno(err),
-            }
+fn reap(pid: posix.pid_t) !void {
+    while (true) { // tiger: event-loop -- reap adopted children until ECHILD.
+        var info: i32 = undefined;
+        const rc = posix.system.waitpid(pid, &info, 0);
+        switch (posix.errno(rc)) {
+            .SUCCESS, .INTR => continue,
+            .CHILD => return,
+            else => |err| return posix.unexpectedErrno(err),
         }
     }
+}
+
+fn wait(io: Io, child: *Child, capture: *Capture, terminal: ?Terminal) !Child.Term {
+    const pid = child.id.?;
+    const group = if (terminal) |tty| tty.leader else pid;
+    const observed = observe(io, pid, capture, group, terminal);
+    if (terminal) |tty| tty.restore() catch |err| cleanupFailed("terminal", err);
+    const killed = send(-group, .KILL);
+    if (builtin.os.tag == .macos and terminal == null) try waitDarwin(io, group);
+    const status = try child.wait(io);
+    if (builtin.os.tag == .macos and terminal != null) try waitDarwin(io, group);
+    if (builtin.os.tag == .linux or terminal != null) try reap(-group);
     try killed;
     try observed;
     if (!capture.pending()) return status;
@@ -518,6 +618,7 @@ pub const Command = struct {
     cwd: Child.Cwd,
     env: *const std.process.Environ.Map,
     limit: usize,
+    terminal: bool = false,
 
     fn execute(
         self: Command,
@@ -533,20 +634,28 @@ pub const Command = struct {
         // An inherited SIG_IGN automatically reaps children on Linux.
         // Every command here needs its own waitable terminal status.
         setHandler(.CHLD, SIG.DFL);
-        var child = try std.process.spawn(io, .{
+        const tty = if (self.terminal and audit != null) try Terminal.acquire() else null;
+        defer if (tty) |t| t.deinit();
+        var child = std.process.spawn(io, .{
             .argv = self.argv,
             .environ_map = self.env,
             .cwd = self.cwd,
-            .pgid = if (supervised) 0 else null,
+            .pgid = if (tty) |t| t.leader else if (supervised) 0 else null,
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = if (diagnostic_pipe) .pipe else .inherit,
-        });
+        }) catch |err| {
+            if (tty) |t| {
+                t.restore() catch |e| cleanupFailed("terminal", e);
+                Terminal.stop(t.leader);
+            }
+            return err;
+        };
         defer child.kill(io);
         capture.takeStreams(&child);
         defer capture.close();
         const status = if (supervised)
-            try wait(io, &child, capture)
+            try wait(io, &child, capture, tty)
         else
             try collect(io, &child, capture);
         if (audit) |writer| {
@@ -575,11 +684,7 @@ pub const Command = struct {
         if (subcommand) |name| {
             try writer.print("{s} ", .{name});
         } else if (std.mem.eql(u8, exe, "git")) {
-            var args = self.argv[1..];
-            while (args.len >= 2 and
-                (std.mem.eql(u8, args[0], "-C") or std.mem.eql(u8, args[0], "-c")))
-                args = args[2..];
-            if (args.len > 0) try writer.print("{s} ", .{args[0]});
+            try writer.print("{s} ", .{gitSubcommand(self.argv[1..])});
         }
         try writer.print("{s}: ", .{describe(status, &buf)});
         if (capture.truncated and !stopping) try writer.writeAll("[diagnostic truncated] ");
@@ -589,9 +694,20 @@ pub const Command = struct {
     }
 };
 
+pub fn gitSubcommand(args: []const Text) Text {
+    var rest = args;
+    while (rest.len != 0) {
+        const arg = rest[0];
+        if (!std.mem.startsWith(u8, arg, "-")) return arg;
+        const pair = std.mem.eql(u8, arg, "-C") or std.mem.eql(u8, arg, "-c");
+        rest = if (pair) rest[2..] else rest[1..];
+    }
+    unreachable;
+}
+
 fn collect(io: Io, child: *Child, capture: *Capture) !Child.Term {
     const pid = child.id.?;
-    observe(io, pid, capture, false) catch |err| {
+    observe(io, pid, capture, null, null) catch |err| {
         // On local failure even a command ignoring TERM must be waitable.
         try send(pid, .KILL);
         _ = try child.wait(io);

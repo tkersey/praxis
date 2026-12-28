@@ -41,9 +41,10 @@ const Repo = struct {
             .cwd = .{ .dir = self.root },
             .limit = limit,
         };
+        const name = process.gitSubcommand(args);
         if (builtin.link_libc and self.measurement != null)
-            return process.git(self.arena, self.io, cmd, args[0], true);
-        return process.git(self.arena, self.io, cmd, args[0], false);
+            return process.git(self.arena, self.io, cmd, name, true);
+        return process.git(self.arena, self.io, cmd, name, false);
     }
 
     fn expectEmpty(self: *const Repo, args: []const Text, comptime mismatch: anyerror) !void {
@@ -79,8 +80,8 @@ const Repo = struct {
         if (commanded or kind == .auditor) {
             // Keep repository config out of protected directory decisions.
             const records = try scan.git(&tools.directory_query, 1 << 20);
-            const project = tools.directoryPolicy;
-            try project(&self.env, records, if (kind == .auditor) .auditor else .caller);
+            const scratch = if (kind == .auditor) kind.auditor else null;
+            try tools.directoryPolicy(self.io, &self.env, records, scratch);
         }
         if (kind == .auditor) return self.*;
         try scan.env.put("GIT_WORK_TREE", ".");
@@ -133,7 +134,7 @@ const Repo = struct {
 /// directory, hashing the copied bytes that will actually enter the build.
 pub const Measurement = struct { scratch: Text, snapshot: ?Text = null };
 
-const Checkout = enum { caller, auditor };
+const Checkout = union(enum) { caller, auditor: Text };
 
 pub fn verify(
     arena: mem.Allocator,
@@ -150,10 +151,10 @@ pub fn verify(
 pub fn verifyAuditor(
     arena: mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
+    git: tools.AuditorGit,
     directory: Text,
 ) !Source {
-    return verifyCheckout(arena, io, env, directory, &.{}, null, .auditor);
+    return verifyCheckout(arena, io, git.env, directory, &.{}, null, .{ .auditor = git.scratch });
 }
 
 fn checkoutGit(
@@ -181,7 +182,7 @@ fn verifyCheckout(
     directory: Text,
     required: []const Text,
     measurement: ?Measurement,
-    comptime kind: Checkout,
+    kind: Checkout,
 ) !Source {
     const root = try Dir.cwd().openDir(io, directory, .{});
     defer root.close(io);
@@ -232,7 +233,7 @@ fn verifyCheckout(
     return source;
 }
 
-fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, comptime kind: Checkout) !Blobs {
+fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, kind: Checkout) !Blobs {
     const arena = repo.arena;
     const root = repo.root;
     const io = repo.io;

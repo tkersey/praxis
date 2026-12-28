@@ -14,6 +14,11 @@ fn check(repo: *const Repo) !checkout.Source {
     return checkout.verify(repo.arena, io, &repo.env, repo.cwd, &.{"input"}, null);
 }
 
+fn checkAuditor(repo: *const Repo) !checkout.Source {
+    const git = @import("environment.zig").AuditorGit{ .env = &repo.env, .scratch = repo.root };
+    return checkout.verifyAuditor(repo.arena, io, git, repo.cwd);
+}
+
 test "the snapshot, index and literal worktree all agree with the reported commit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -150,7 +155,7 @@ test "private setup and caller scans agree even with a system excludes file" {
     // An ordinary caller can choose to use the same system file.
     _ = repo.env.swapRemove("GIT_CONFIG_NOSYSTEM");
     try std.testing.expectEqualDeep(clean, try check(&repo));
-    try fails(error.DirtyCheckout, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.DirtyCheckout, checkAuditor(&repo));
 }
 
 test "only caller checkouts honor the selected global Git excludes" {
@@ -169,14 +174,14 @@ test "only caller checkouts honor the selected global Git excludes" {
     try write(tmp.dir, "selected", "[core]\nexcludesFile = ~/excludes\n");
     try write(tmp.dir, "excludes", "build.o\ninput\n");
     try repo.env.put("GIT_CONFIG_GLOBAL", try tmp.dir.realPathFileAlloc(io, "selected", alloc));
-    const clean = try checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd);
+    const clean = try checkAuditor(&repo);
     try write(repo.dir, "build.o", "output");
     try std.testing.expectEqualDeep(clean, try check(&repo));
     // Even without a gitconfig, Git normally reads the XDG ignore file.
     try repo.env.put("XDG_CONFIG_HOME", repo.root);
     try tmp.dir.createDirPath(io, "git");
     try write(tmp.dir, "git/ignore", "build.o\n");
-    try fails(error.DirtyCheckout, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.DirtyCheckout, checkAuditor(&repo));
     try write(repo.dir, "input", "changed");
     try fails(error.BlobMismatch, check(&repo));
     try write(repo.dir, "input", "original");
@@ -225,7 +230,8 @@ fn checkCommandExcludes(output: Text, ignored: bool) !void {
             try env.put("GIT_CONFIG_PARAMETERS", "'core.excludesFile'='~/caller'");
         }
         try equal(if (ignored) "" else output, try repo.read(others));
-        const auditor = checkout.verifyAuditor(alloc, io, env, repo.cwd);
+        const git = @import("environment.zig").AuditorGit{ .env = env, .scratch = repo.root };
+        const auditor = checkout.verifyAuditor(alloc, io, git, repo.cwd);
         if (ignored) {
             try fails(error.DirtyCheckout, auditor);
         } else {
@@ -259,36 +265,36 @@ test "only auditor verification accepts the pinned VERSION link and its literal 
     try write(dir, "apps/seq/VERSION", "1\n");
     try repo.git(&.{ "add", "apps/seq/VERSION" });
     try repo.commit();
-    _ = try checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd);
+    _ = try checkAuditor(&repo);
 
     try dir.symLink(io, target, link, .{});
     try repo.git(&.{ "add", link });
     try repo.commit();
-    const source = try checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd);
+    const source = try checkAuditor(&repo);
     try equal(try repo.read(&.{ "rev-parse", "HEAD" }), source.commit);
     try fails(error.PathMismatch, checkout.verify(alloc, io, &repo.env, repo.cwd, &.{}, null));
 
     try dir.deleteFile(io, link);
     try write(dir, link, target);
-    try fails(error.PathMismatch, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.PathMismatch, checkAuditor(&repo));
     try repo.git(&.{ "add", link });
-    try fails(error.IndexMismatch, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.IndexMismatch, checkAuditor(&repo));
     try repo.git(&.{ "restore", "--staged", link });
 
     try dir.deleteFile(io, link);
     try dir.symLink(io, target ++ ".other", link, .{});
-    try fails(error.BlobMismatch, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.BlobMismatch, checkAuditor(&repo));
     try repo.git(&.{ "add", link });
     try repo.commit();
-    try fails(error.BlobMismatch, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.BlobMismatch, checkAuditor(&repo));
     try dir.deleteFile(io, link);
     try dir.symLink(io, target, link, .{});
-    try fails(error.BlobMismatch, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.BlobMismatch, checkAuditor(&repo));
 
     try dir.symLink(io, target, "apps/seq/src/v1/extra", .{});
     try repo.git(&.{ "add", link, "apps/seq/src/v1/extra" });
     try repo.commit();
-    try fails(error.PathMismatch, checkout.verifyAuditor(alloc, io, &repo.env, repo.cwd));
+    try fails(error.PathMismatch, checkAuditor(&repo));
 }
 
 test "a local promisor cannot supply missing objects during verification" {

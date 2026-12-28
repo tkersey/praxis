@@ -3,6 +3,7 @@ const tools = @import("environment.zig");
 const private_git = @import("auditor_git.zig");
 const process = @import("process.zig");
 const foreground = process.foreground;
+const AuditorGit = tools.AuditorGit;
 const Text = []const u8;
 const Writer = std.Io.Writer;
 
@@ -71,14 +72,13 @@ pub fn main(init: std.process.Init) !u8 {
     defer stdout.deinit();
     try process.beginAudit(&stderr.writer);
     const result = audit(init, argv, &stdout.writer, &stderr.writer);
-    process.finish() catch |err| {
-        if (err == error.Interrupted) return 1;
-        try std.Io.File.stderr().writeStreamingAll(init.io, stderr.written());
-        return err;
-    };
+    const cleanup = process.finish();
+    if (cleanup == error.Interrupted) return 1;
     try std.Io.File.stderr().writeStreamingAll(init.io, stderr.written());
     try std.Io.File.stdout().writeStreamingAll(init.io, stdout.written());
-    return result;
+    const status = try result;
+    if (status == 0) try cleanup;
+    return status;
 }
 
 fn audit(init: std.process.Init, argv: []const Text, stdout: *Writer, stderr: *Writer) !u8 {
@@ -105,7 +105,7 @@ fn audit(init: std.process.Init, argv: []const Text, stdout: *Writer, stderr: *W
     var auditor = try acquireAuditorRevision(
         allocator,
         init.io,
-        &git_env,
+        .{ .env = &git_env, .scratch = lease.root },
         repo_root,
         stderr,
         options.offline,
@@ -247,41 +247,63 @@ fn resolveRepoRoot(
     writer: anytype,
     source: []const u8,
 ) ![]u8 {
-    const out = try runCapture(
-        allocator,
-        io,
-        env,
-        writer,
-        &.{ "-C", source, "rev-parse", "--show-toplevel" },
-        4096,
-    );
+    const args = &.{ "-C", source, "rev-parse", "--show-toplevel" };
+    const out = try runCapture(allocator, io, env, writer, args, 4096);
     defer allocator.free(out);
+    return allocator.dupe(u8, try worktreeRoot(out));
+}
+
+fn worktreeRoot(out: Text) !Text {
     const root = std.mem.cutSuffix(u8, out, "\n") orelse return error.InvalidRoot;
     if (!std.fs.path.isAbsolute(root)) return error.InvalidRoot;
-    return allocator.dupe(u8, root);
+    return root;
+}
+
+fn transportRoot(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    writer: *Writer,
+    source: Text,
+) !Text {
+    const args = &.{ "-C", source, "rev-parse", "--show-toplevel" };
+    var query = try env.clone(arena);
+    try query.put("LC_ALL", "C");
+    const result = try gitResult(arena, io, &query, args, 4096, config_bytes_max);
+    if (result.term.success()) return worktreeRoot(result.stdout);
+    if (result.term == .exited and result.term.exited == 128 and result.stdout.len == 0) {
+        var lines = std.mem.tokenizeScalar(u8, result.stderr, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "fatal: not a git repository (or any ") or
+                std.mem.eql(u8, line, "fatal: this operation must be run in a work tree"))
+                return source;
+        }
+    }
+    try gitFailure(writer, "rev-parse", result);
+    return error.CommandFailed;
 }
 
 fn acquireAuditorRevision(
     allocator: std.mem.Allocator,
     io: std.Io,
-    git_env: *const std.process.Environ.Map,
+    git: AuditorGit,
     repo_root: []const u8,
     writer: anytype,
     offline: bool,
     expected_revision: []const u8,
 ) !AuditorCheckout {
-    const mirror = git_env.get("TIGER_STYLE_AUDITOR_DIR") orelse "";
+    const mirror = git.env.get("TIGER_STYLE_AUDITOR_DIR") orelse "";
     const local = mirror.len != 0;
     const cache_path = if (local)
         null
     else
-        try resolveCachePath(allocator, git_env, expected_revision);
+        try resolveCachePath(allocator, git.env, expected_revision);
     defer if (cache_path) |p| allocator.free(p);
 
     var publish = cache_path;
     if (cache_path) |cached| {
         const verify = isVerifiedCleanCheckout;
-        const valid = verify(allocator, io, git_env, cached, expected_revision) catch |err| miss: {
+        const valid = verify(allocator, io, git, cached, expected_revision) catch |err| miss: {
             if (err != error.CacheUnavailable) return err;
             publish = null;
             break :miss false;
@@ -308,7 +330,7 @@ fn acquireAuditorRevision(
     return exportVerifiedCheckout(
         allocator,
         io,
-        git_env,
+        git,
         repo_root,
         writer,
         resolved orelse auditor_url,
@@ -409,17 +431,25 @@ fn buildFetchEnv(
     return env;
 }
 
+fn unavailableCache(err: anyerror) bool {
+    return switch (err) {
+        error.NotDir, error.SymLinkLoop, error.NameTooLong, error.FileNotFound => true,
+        error.NoSpaceLeft, error.DiskQuota, error.NoExecutableBit => true,
+        else => tools.unavailable(err),
+    };
+}
+
 fn isVerifiedCleanCheckout(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
+    caller: AuditorGit,
     path: []const u8,
     expected_revision: []const u8,
 ) !bool {
     const cwd = std.Io.Dir.cwd();
     const stat = cwd.statFile(io, path, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return false;
-        return if (tools.unavailable(err)) error.CacheUnavailable else err;
+        return if (unavailableCache(err)) error.CacheUnavailable else err;
     };
     if (stat.kind != .directory) return false;
 
@@ -429,11 +459,11 @@ fn isVerifiedCleanCheckout(
     const git = try std.fs.path.join(arena.allocator(), &.{ path, ".git" });
     const metadata = cwd.statFile(io, git, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return false;
-        return if (tools.unavailable(err)) error.CacheUnavailable else err;
+        return if (unavailableCache(err)) error.CacheUnavailable else err;
     };
     if (metadata.kind != .directory and metadata.kind != .file) return false;
     const verify = @import("checkout.zig").verifyAuditor;
-    const source = verify(arena.allocator(), io, env, path) catch |err| switch (err) {
+    const source = verify(arena.allocator(), io, caller, path) catch |err| switch (err) {
         error.NotCheckoutRoot,
         error.DirtyCheckout,
         error.BlobMismatch,
@@ -485,25 +515,29 @@ fn checkVolume(io: std.Io, path: Text) !void {
 fn exportVerifiedCheckout(
     allocator: std.mem.Allocator,
     io: std.Io,
-    caller: *const std.process.Environ.Map,
+    caller: AuditorGit,
     project: []const u8,
     writer: anytype,
     source: []const u8,
     revision: []const u8,
     cache: ?[]const u8,
 ) !AuditorCheckout {
-    const tmp = caller.get("TMPDIR") orelse "";
+    const tmp = caller.env.get("TMPDIR") orelse "";
     const scratch = if (tmp.len == 0) "/tmp" else tmp;
     const parent = if (cache) |dest| std.fs.path.dirname(dest) orelse scratch else scratch;
     var publish = cache;
     var stage = createStage(allocator, io, parent, cache != null) catch |err| fallback: {
-        if (cache == null or (!tools.unavailable(err) and err != error.NoExecutableBit))
-            return err;
+        if (cache == null or !unavailableCache(err)) return err;
         publish = null;
         break :fallback try createStage(allocator, io, scratch, false);
     };
     errdefer stage.deinit(allocator, io);
-    try populateAuditorStage(allocator, io, caller, project, writer, stage.path, source, revision);
+    try populateAuditorStage(allocator, io, caller, writer, .{
+        .project = project,
+        .stage = stage.path,
+        .source = source,
+        .revision = revision,
+    });
 
     const dest = publish orelse return stage;
     if (!stage.publish(io, dest)) return stage;
@@ -539,71 +573,43 @@ fn restrictToMirror(
     try env.put("GIT_ALLOW_PROTOCOL", "file");
 }
 
-fn mirrorAccess(
+fn fetchAccess(
     allocator: std.mem.Allocator,
     io: std.Io,
-    caller: *const std.process.Environ.Map,
+    caller: AuditorGit,
     fetch: *std.process.Environ.Map,
     writer: *Writer,
-    stage: Text,
 ) !void {
-    var query = try caller.clone(allocator);
+    var query = try caller.env.clone(allocator);
     defer query.deinit();
     _ = query.swapRemove("GIT_CONFIG");
     const get = runCapture;
     const keys = try get(allocator, io, &query, writer, &tools.directory_query, config_bytes_max);
     defer allocator.free(keys);
-    var file = Writer.Allocating.init(allocator);
-    defer file.deinit();
-    try tools.directoryPolicy(fetch, keys, .{ .mirror = &file.writer });
-    if (file.written().len == 0) return;
-    const path = try std.fs.path.join(allocator, &.{ stage, ".git", "praxis-access" });
-    defer allocator.free(path);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = file.written() });
-    try fetch.put("GIT_CONFIG_GLOBAL", path);
+    try tools.directoryPolicy(io, fetch, keys, caller.scratch);
 }
+
+const Transfer = struct { project: Text, stage: Text, source: Text, revision: Text };
 
 fn populateAuditorStage(
     allocator: std.mem.Allocator,
     io: std.Io,
-    env: *const std.process.Environ.Map,
-    project: []const u8,
-    writer: anytype,
-    stage_dir: []const u8,
-    source_url: []const u8,
-    expected_revision: []const u8,
+    caller: AuditorGit,
+    writer: *Writer,
+    transfer: Transfer,
 ) !void {
-    var private = try privateEnvironment(allocator, env);
+    var private = try privateEnvironment(allocator, caller.env);
     defer private.deinit();
     const init_out = try runCapture(allocator, io, &private, writer, &.{
-        "init", "--quiet", "--object-format=sha1", "--template=", stage_dir,
+        "init", "--quiet", "--object-format=sha1", "--template=", transfer.stage,
     }, 4096);
     allocator.free(init_out);
 
-    const local = std.fs.path.isAbsolute(source_url);
-    var fetch = try buildFetchEnv(allocator, io, env, project, writer, local);
-    defer fetch.deinit();
-    if (local) {
-        try restrictToMirror(allocator, io, &fetch, writer, stage_dir);
-        try mirrorAccess(allocator, io, env, &fetch, writer, stage_dir);
-    }
-    const fetch_out = try runCapture(allocator, io, &fetch, writer, &.{
-        "-C",
-        stage_dir,
-        "-c",
-        "core.hooksPath=/dev/null",
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--depth=1",
-        source_url,
-        expected_revision,
-    }, 4096);
-    allocator.free(fetch_out);
+    try fetchRevision(allocator, io, caller, writer, transfer);
 
     const checkout_out = try runCapture(allocator, io, &private, writer, &.{
         "-C",
-        stage_dir,
+        transfer.stage,
         "-c",
         "core.hooksPath=/dev/null",
         "-c",
@@ -615,10 +621,78 @@ fn populateAuditorStage(
     }, 4096);
     allocator.free(checkout_out);
 
-    if (!try isVerifiedCleanCheckout(allocator, io, &private, stage_dir, expected_revision)) {
+    const staged = AuditorGit{ .env = &private, .scratch = caller.scratch };
+    if (!try isVerifiedCleanCheckout(allocator, io, staged, transfer.stage, transfer.revision)) {
         try writer.writeAll("TigerStyle auditor revision mismatch.\n");
         return error.AuditorRevisionMismatch;
     }
+}
+
+fn fetchRevision(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    caller: AuditorGit,
+    writer: *Writer,
+    transfer: Transfer,
+) !void {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const env = caller.env;
+    const local = std.fs.path.isAbsolute(transfer.source);
+    var fetch = try buildFetchEnv(arena, io, env, transfer.project, writer, local);
+    if (local) try restrictToMirror(arena, io, &fetch, writer, transfer.stage);
+    try fetchAccess(arena, io, caller, &fetch, writer);
+
+    const absolute = try std.Io.Dir.cwd().realPathFileAlloc(io, transfer.stage, arena);
+    const selected = if (local) null else env.get("PROTEAN_QUALIFICATION_GIT_SOURCE");
+    const root = if (selected) |dir|
+        try transportRoot(arena, io, env, writer, dir)
+    else
+        transfer.project;
+    _ = try runCapture(arena, io, &fetch, writer, &.{
+        "-C",
+        root,
+        try std.fmt.allocPrint(arena, "--git-dir={s}/.git", .{absolute}),
+        try std.fmt.allocPrint(arena, "--work-tree={s}", .{absolute}),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--depth=1",
+        transfer.source,
+        transfer.revision,
+    }, 4096);
+}
+
+fn gitResult(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    args: []const []const u8,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) !std.process.RunResult {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const git = try tools.resolve(arena, io, env, "git");
+    const name = process.gitSubcommand(args);
+    return foreground(allocator, io, .{
+        .argv = try std.mem.concat(arena, []const u8, &.{ &.{git}, args }),
+        .cwd = .inherit,
+        .env = env,
+        .limit = stdout_limit,
+        .terminal = std.mem.eql(u8, name, "fetch"),
+    }, stderr_limit);
+}
+
+fn gitFailure(writer: *Writer, name: Text, result: std.process.RunResult) !void {
+    var buf: [64]u8 = undefined;
+    const status = process.describe(result.term, &buf);
+    const message = std.mem.trim(u8, result.stderr, " \t\r\n");
+    try writer.print("command failed: git {s} {s} stderr={s}\n", .{ name, status, message });
 }
 
 fn captureGit(
@@ -630,23 +704,11 @@ fn captureGit(
     stdout_limit: usize,
     stderr_limit: usize,
 ) ![]u8 {
-    var scratch = std.heap.ArenaAllocator.init(allocator);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    const git = try tools.resolve(arena, io, env, "git");
-    const result = try foreground(allocator, io, .{
-        .argv = try std.mem.concat(arena, []const u8, &.{ &.{git}, args }),
-        .cwd = .inherit,
-        .env = env,
-        .limit = stdout_limit,
-    }, stderr_limit);
+    const result = try gitResult(allocator, io, env, args, stdout_limit, stderr_limit);
     defer allocator.free(result.stderr);
     if (result.term.success()) return result.stdout;
     defer allocator.free(result.stdout);
-    var buf: [64]u8 = undefined;
-    const status = process.describe(result.term, &buf);
-    const message = std.mem.trim(u8, result.stderr, " \t\r\n");
-    try writer.print("command failed: git {s} stderr={s}\n", .{ status, message });
+    try gitFailure(writer, process.gitSubcommand(args), result);
     return error.CommandFailed;
 }
 
@@ -831,7 +893,7 @@ test "offline acquisition fails closed when cache is missing and exports local m
         acquireAuditorRevision(
             std.testing.allocator,
             std.testing.io,
-            &git_env,
+            .{ .env = &git_env, .scratch = tmp_path },
             ".",
             &output.writer,
             true,
@@ -934,6 +996,46 @@ test "fetch configuration defaults to the selected checkout and honors an explic
     try std.testing.expect(std.mem.find(u8, out.written(), "/dev/null/not-a-directory") != null);
 }
 
+test "a rewritten relative fetch follows the selected project even with unusable storage" {
+    var tmp = try testScratch();
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var env = std.process.Environ.Map.init(a);
+    var out = Writer.Allocating.init(a);
+    const mirror = try testSetupMirror(&tmp, root, "mirror", &env, &out.writer);
+    defer std.testing.allocator.free(mirror.mirror);
+    defer std.testing.allocator.free(mirror.sha);
+    try env.put("GIT_ALLOW_PROTOCOL", "file");
+    try env.put("TMPDIR", root);
+    try tmp.dir.createDirPath(io, "project/nested");
+    const project = try tmp.dir.realPathFileAlloc(io, "project", a);
+    const nested = try tmp.dir.realPathFileAlloc(io, "project/nested", a);
+    try testRunGit(&env, &out.writer, &.{ "init", "--quiet", "--template=", project });
+    try testRunGit(&env, &out.writer, &.{
+        "-C", project, "config", "url.../mirror.insteadOf", auditor_url,
+    });
+    try env.put("PROTEAN_QUALIFICATION_GIT_SOURCE", nested);
+    try tmp.dir.writeFile(io, .{ .sub_path = "busy", .data = "untouched" });
+    try env.put("TIGER_STYLE_CACHE_DIR", try std.fs.path.join(a, &.{ root, "busy", "cache" }));
+    const git = AuditorGit{ .env = &env, .scratch = root };
+    const acquire = acquireAuditorRevision;
+    try std.testing.expectError(
+        error.OfflineAuditorCacheMissing,
+        acquire(a, io, git, root, &out.writer, true, mirror.sha),
+    );
+    var checkout = try acquire(a, io, git, root, &out.writer, false, mirror.sha);
+    defer checkout.deinit(a, io);
+    try std.testing.expect(checkout.temporary);
+    const marker = try tmp.dir.readFileAlloc(io, "busy", a, .limited(64));
+    try std.testing.expectEqualStrings("untouched", marker);
+    const fetch = tmp.dir.access(io, "project/.git/FETCH_HEAD", .{});
+    try std.testing.expectError(error.FileNotFound, fetch);
+}
+
 test "shared Git directories retain protected scopes, quoting and resets" {
     var tmp = try testScratch();
     defer tmp.cleanup();
@@ -948,24 +1050,16 @@ test "shared Git directories retain protected scopes, quoting and resets" {
         "\x00local\x00safe.directory\n*\x00command\x00safe.directory\n/c\x00";
     const equal = std.testing.expectEqualStrings;
     var env = std.process.Environ.Map.init(alloc);
-    try tools.directoryPolicy(&env, records, .caller);
+    try equal("config", process.gitSubcommand(&tools.directory_query));
+    try tools.directoryPolicy(io, &env, records, null);
     try equal("1", env.get("GIT_CONFIG_COUNT").?);
     try equal("/c", env.get("GIT_CONFIG_VALUE_0").?);
-    try tools.isolateConfig(&env);
-    try tools.directoryPolicy(&env, records, .auditor);
-    try equal("4", env.get("GIT_CONFIG_COUNT").?);
-    try equal("/a", env.get("GIT_CONFIG_VALUE_0").?);
-    try equal("", env.get("GIT_CONFIG_VALUE_1").?);
-    try equal(path, env.get("GIT_CONFIG_VALUE_2").?);
-    try equal("/c", env.get("GIT_CONFIG_VALUE_3").?);
     try tools.isolateConfig(&env);
     if (std.testing.environ.getPosix("PATH")) |p| try env.put("PATH", p);
-    var file = Writer.Allocating.init(alloc);
-    try tools.directoryPolicy(&env, records, .{ .mirror = &file.writer });
+    try tools.directoryPolicy(io, &env, records, root);
     try equal("1", env.get("GIT_CONFIG_COUNT").?);
     try equal("/c", env.get("GIT_CONFIG_VALUE_0").?);
-    const config = try std.fs.path.join(alloc, &.{ root, "access" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "access", .data = file.written() });
+    const config = env.get("GIT_CONFIG_GLOBAL").?;
     var diagnostics = Writer.Allocating.init(alloc);
     const read = try runCapture(alloc, io, &env, &diagnostics.writer, &.{
         "config", "--file", config, "-z", "--get-all", "safe.directory",
@@ -986,77 +1080,75 @@ test "missing metadata is a miss but an unavailable Git is an operational failur
     var out = std.Io.Writer.Allocating.init(alloc);
     defer out.deinit();
     const verify = isVerifiedCleanCheckout;
-    try std.testing.expect(!try verify(alloc, io, &env, root, auditor_revision));
+    const git = AuditorGit{ .env = &env, .scratch = root };
+    try std.testing.expect(!try verify(alloc, io, git, root, auditor_revision));
     try tmp.dir.createDir(io, ".git", .default_dir);
     const unavailable = error.ExecutableNotFound;
-    try std.testing.expectError(unavailable, verify(alloc, io, &env, root, auditor_revision));
+    try std.testing.expectError(unavailable, verify(alloc, io, git, root, auditor_revision));
     try std.testing.expectError(unavailable, resolveRepoRoot(alloc, io, &env, &out.writer, root));
     const fetch = buildFetchEnv(alloc, io, &env, root, &out.writer, false);
     try std.testing.expectError(unavailable, fetch);
 }
 
 test "exportVerifiedCheckout exports exact pinned commit and rejects corrupt cache" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
     var tmp = try testScratch();
     defer tmp.cleanup();
-    const tmp_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(tmp_path);
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
 
-    var env = std.process.Environ.Map.init(std.testing.allocator);
+    var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
     try env.put("TMPDIR", tmp_path);
-    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    var out = std.Io.Writer.Allocating.init(alloc);
     defer out.deinit();
     const fixture = try testSetupMirror(&tmp, tmp_path, "mirror", &env, &out.writer);
-    defer std.testing.allocator.free(fixture.mirror);
-    defer std.testing.allocator.free(fixture.sha);
+    defer alloc.free(fixture.mirror);
+    defer alloc.free(fixture.sha);
     // The fetch helper's XDG settings must not transform the staged source.
     try env.put("XDG_CONFIG_HOME", tmp_path);
-    try tmp.dir.createDir(std.testing.io, "git", .default_dir);
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "git/attributes",
-        .data = "*.zig text eol=crlf\n",
-    });
+    try tmp.dir.createDir(io, "git", .default_dir);
+    const attrs = "git/attributes";
+    try tmp.dir.writeFile(io, .{ .sub_path = attrs, .data = "*.zig text eol=crlf\n" });
 
-    const cache_dest = try std.fs.path.join(
-        std.testing.allocator,
-        &.{ tmp_path, "cached", fixture.sha },
-    );
-    defer std.testing.allocator.free(cache_dest);
+    const cache_dest = try std.fs.path.join(alloc, &.{ tmp_path, "cached", fixture.sha });
+    defer alloc.free(cache_dest);
+    const git = AuditorGit{ .env = &env, .scratch = tmp_path };
     var checkout = try exportVerifiedCheckout(
-        std.testing.allocator,
-        std.testing.io,
-        &env,
+        alloc,
+        io,
+        git,
         fixture.mirror,
         &out.writer,
         fixture.mirror,
         fixture.sha,
         cache_dest,
     );
-    defer checkout.deinit(std.testing.allocator, std.testing.io);
+    defer checkout.deinit(alloc, io);
     try std.testing.expect(!checkout.temporary);
     const verify = isVerifiedCleanCheckout;
-    const a = std.testing.allocator;
-    try std.testing.expect(try verify(a, std.testing.io, &env, checkout.path, fixture.sha));
+    try std.testing.expect(try verify(alloc, io, git, checkout.path, fixture.sha));
 
     try testRunGit(&env, &out.writer, &.{
         "-C", checkout.path, "update-index", "--assume-unchanged", "a.zig",
     });
-    const cached = try tmp.dir.openDir(std.testing.io, checkout.path, .{});
-    defer cached.close(std.testing.io);
-    try cached.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "changed\n" });
-    try std.testing.expect(!try verify(a, std.testing.io, &env, checkout.path, fixture.sha));
+    const cached = try tmp.dir.openDir(io, checkout.path, .{});
+    defer cached.close(io);
+    try cached.writeFile(io, .{ .sub_path = "a.zig", .data = "changed\n" });
+    try std.testing.expect(!try verify(alloc, io, git, checkout.path, fixture.sha));
 
     // Non-empty corrupt cache directory must fail cleanly without double-free.
-    const corrupt_dest = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "corrupt" });
-    defer std.testing.allocator.free(corrupt_dest);
-    try tmp.dir.createDir(std.testing.io, "corrupt", .default_dir);
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "corrupt/stray.txt", .data = "bad" });
+    const corrupt_dest = try std.fs.path.join(alloc, &.{ tmp_path, "corrupt" });
+    defer alloc.free(corrupt_dest);
+    try tmp.dir.createDir(io, "corrupt", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "corrupt/stray.txt", .data = "bad" });
     try std.testing.expectError(
         error.AuditorCacheCorrupted,
         exportVerifiedCheckout(
-            std.testing.allocator,
-            std.testing.io,
-            &env,
+            alloc,
+            io,
+            git,
             fixture.mirror,
             &out.writer,
             fixture.mirror,
@@ -1096,7 +1188,8 @@ test "a local mirror uses Git's file policy before narrowing an allowed fetch" {
         _ = env.swapRemove("GIT_ALLOW_PROTOCOL");
         if (case.list) |list| try env.put("GIT_ALLOW_PROTOCOL", list);
         const acquire = acquireAuditorRevision;
-        if (acquire(alloc, io, &env, ".", &out.writer, true, fixture.sha)) |ok| {
+        const git = AuditorGit{ .env = &env, .scratch = root };
+        if (acquire(alloc, io, git, ".", &out.writer, true, fixture.sha)) |ok| {
             var checkout = ok;
             defer checkout.deinit(alloc, io);
             try std.testing.expect(case.allowed);
@@ -1136,7 +1229,8 @@ test "mirror access follows the selected project even though fetch runs in a new
         try env.put("GIT_CONFIG", "/dev/null");
         try env.put("GIT_PROTOCOL_FROM_USER", if (allow) "0" else "1");
         const acquire = acquireAuditorRevision;
-        if (acquire(alloc, io, &env, project, &out.writer, true, fixture.sha)) |ok| {
+        const git = AuditorGit{ .env = &env, .scratch = root };
+        if (acquire(alloc, io, git, project, &out.writer, true, fixture.sha)) |ok| {
             var checkout = ok;
             defer checkout.deinit(alloc, io);
             try std.testing.expect(allow);
@@ -1177,6 +1271,7 @@ test "relative local auditor mirror resolves against caller working directory" {
     defer std.testing.allocator.free(relative);
     try std.testing.expect(!std.fs.path.isAbsolute(relative));
     try env.put("TIGER_STYLE_AUDITOR_DIR", relative);
+    const git = AuditorGit{ .env = &env, .scratch = tmp_path };
     for ([_][]const u8{ "", "https:filex" }) |denied| {
         try env.put("GIT_ALLOW_PROTOCOL", denied);
         try std.testing.expectError(
@@ -1184,7 +1279,7 @@ test "relative local auditor mirror resolves against caller working directory" {
             acquireAuditorRevision(
                 std.testing.allocator,
                 std.testing.io,
-                &env,
+                git,
                 ".",
                 &out.writer,
                 true,
@@ -1196,7 +1291,7 @@ test "relative local auditor mirror resolves against caller working directory" {
     var checkout = try acquireAuditorRevision(
         std.testing.allocator,
         std.testing.io,
-        &env,
+        git,
         ".",
         &out.writer,
         true,

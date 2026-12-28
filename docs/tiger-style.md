@@ -62,8 +62,11 @@ auditor. A partial clone with missing objects fails without fetching them.
 When using `--build-file` from another directory, specify compiler, cache and
 local mirror paths relative to the directory you invoke Zig from. For a local
 mirror or an online fetch, Git reads transport settings in the selected project
-unless you set `PROTEAN_QUALIFICATION_GIT_SOURCE`. A `GIT_CONFIG` override
-specific to `git config` cannot redirect the query.
+unless you set `PROTEAN_QUALIFICATION_GIT_SOURCE`. Online fetches resolve
+relative transports from that worktree's root, or from the selected directory
+for a bare repository or plain directory. Git writes fetched objects and
+refs into a separate staging repository. A `GIT_CONFIG` override specific
+to `git config` cannot redirect the query.
 
 An explicit mirror takes precedence over the cache. The runner honors
 `GIT_ALLOW_PROTOCOL` if set. Otherwise Git tests file access in an empty
@@ -73,10 +76,15 @@ children. Online acquisition can publish a verified checkout to the cache.
 If another process publishes first, the runner verifies that checkout before
 using it. Published directories follow the caller’s umask. If the cache cannot
 be used for staging, the runner can verify a temporary export instead. It
-still checks the physical paths, modes and bytes. Shared checkouts require
-Git’s normal approval. A repository cannot grant itself access through its
-own configuration. Local mirror helpers receive the system and global
-directory settings separately from command overrides.
+chooses storage before fetching and still checks physical paths, modes and
+bytes. A failed fetch or failed verification of the staged checkout ends
+acquisition.
+
+Shared checkouts require Git’s normal approval.
+A repository cannot grant itself access through its
+own configuration. During checkout verification and acquisition, the runner
+keeps file-based directory approvals separate from command overrides.
+This applies even when a URL rewrite selects a local repository.
 
 The compiler launcher runs in the project with the caller’s Git configuration
 for both compilation steps. The runner builds the auditor tests without
@@ -93,9 +101,16 @@ settings and the caller's helper path before executing the selected Git.
 The final audit runs Git directly with the caller’s configuration and
 repository overrides removed.
 
+For a foreground audit, the fetch group takes the controlling terminal
+before Git starts so even an immediate prompt can read it. The runner
+restores the original group if the fetch still owns the terminal. A direct
+audit started with `nohup` can outlive the shell that launched it.
+
 The runner waits for command groups to stop before releasing their files.
-It buffers output until cleanup. A command that exits with writers still
-active has two seconds to finish delivering output. Overflow also starts
+It buffers output until cleanup. A cleanup error makes the audit fail.
+If the audit already failed, the runner preserves its status and output.
+A command that exits with writers still active has two seconds to finish
+delivering output. Overflow also starts
 a two-second limit. Either excess output or missing EOF fails the run.
 Interrupts request shutdown of the active group and allow up to two seconds
 before escalation. Cleanup requires the runner to remain runnable and its
