@@ -38,7 +38,7 @@ fn run(repo: *Repo, mode: Text, signal: ?posix.SIG, evidence: Text) !void {
     const exe = try Dir.cwd().realPathFileAlloc(io, paths.measure, repo.arena);
     const repeat = std.mem.eql(u8, mode, "repeat");
     var cli = try std.process.spawn(io, .{
-        .argv = if (signal == .HUP)
+        .argv = if (signal != null or std.mem.eql(u8, mode, "ignored"))
             &.{ try Dir.cwd().realPathFileAlloc(io, paths.driver, repo.arena), "masked", exe }
         else
             &.{exe},
@@ -148,18 +148,18 @@ fn oversizedGit(repo: *Repo) !void {
     try run(repo, "oversize", null, "StreamTooLong");
     // The plain verifier runs in this process, outside the fixture's relative PATH.
     const git = try std.fs.path.join(repo.arena, &.{ repo.root, "bin", "git" });
-    const process = @import("process.zig");
-    try std.testing.expectError(error.StreamTooLong, process.git(repo.arena, io, .{
+    const gitCommand = @import("reference_process.zig").git;
+    try std.testing.expectError(error.StreamTooLong, gitCommand(repo.arena, io, .{
         .argv = &.{ git, "rev-parse" },
         .cwd = .{ .dir = repo.dir },
         .env = &repo.env,
         .limit = 0,
-    }, "rev-parse", false));
+    }, "rev-parse"));
     try run(repo, "oversize-diagnostic", null, "git rev-parse exited with code 79:");
 }
 
 test "Git requires waitable status and complete output without collecting sibling processes" {
-    const process = @import("process.zig");
+    const process = @import("reference_process.zig");
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
@@ -171,7 +171,7 @@ test "Git requires waitable status and complete output without collecting siblin
     const git = try std.fs.path.join(a, &.{ root, "git" });
     var env = std.process.Environ.Map.init(a);
     try env.put("PRAXIS_TEST", "forward");
-    const cmd = process.Command{
+    const cmd = @import("checkout.zig").Query{
         .argv = &.{ git, "rev-parse" },
         .env = &env,
         .cwd = .{ .dir = tmp.dir },
@@ -184,22 +184,24 @@ test "Git requires waitable status and complete output without collecting siblin
         .flags = 0,
     }, &previous);
     defer posix.sigaction(.CHLD, &previous, null);
-    try std.testing.expectError(error.GitFailed, process.git(a, io, cmd, "rev-parse", false));
+    try std.testing.expectError(error.GitFailed, process.git(a, io, cmd, "rev-parse"));
+    const measure_git = @import("measure_process.zig").git;
     var sibling = try std.process.spawn(io, .{
         .argv = &.{ driver, "forward" },
         .environ_map = &env,
         .stderr = .ignore,
     });
     defer sibling.kill(io);
-    try std.testing.expectError(error.GitFailed, process.git(a, io, cmd, "rev-parse", true));
+    try std.testing.expectError(error.GitFailed, measure_git(a, io, cmd, "rev-parse"));
     try expect((try sibling.wait(io)).success());
-    const warning = try process.foreground(a, io, cmd, 13);
+    const foreground = @import("audit_process.zig").foreground;
+    const warning = try foreground(a, io, cmd, 13);
     try expect(warning.term.success());
     try std.testing.expectEqualStrings("late warning\n", warning.stderr);
-    try std.testing.expectError(error.StreamTooLong, process.foreground(a, io, cmd, 12));
+    try std.testing.expectError(error.StreamTooLong, foreground(a, io, cmd, 12));
     try env.put("PRAXIS_TEST", "linger");
     const incomplete = error.IncompleteCommandOutput;
-    try std.testing.expectError(incomplete, process.git(a, io, cmd, "rev-parse", false));
+    try std.testing.expectError(incomplete, process.git(a, io, cmd, "rev-parse"));
 }
 
 test "audit drains failed commands through exit and keeps the diagnostic tail" {
@@ -212,6 +214,8 @@ test "audit drains failed commands through exit and keeps the diagnostic tail" {
     try tmp.dir.symLink(io, driver, "git", .{});
     var env = std.process.Environ.Map.init(a);
     const failed = "git rev-parse exited with code 78: failed scan";
+    const stopped = "TigerStyle stopped: SIGTERM";
+    const exit = "git rev-parse exited with code 73: ";
     const cases = [_]struct { mode: Text, code: u8, reason: Text, detail: Text }{
         .{ .mode = "oversize-failure", .code = 2, .reason = "StreamTooLong", .detail = failed },
         .{
@@ -238,12 +242,9 @@ test "audit drains failed commands through exit and keeps the diagnostic tail" {
             .reason = "TigerStyle stopped: SIGQUIT",
             .detail = "git rev-parse exited with code 1: driver received TERM",
         },
-        .{
-            .mode = "late-audit",
-            .code = 1,
-            .reason = "TigerStyle stopped: SIGTERM",
-            .detail = "git rev-parse exited with code 73: ",
-        },
+        .{ .mode = "ignored-audit", .code = 0, .reason = "", .detail = "" },
+        .{ .mode = "early-audit", .code = 1, .reason = stopped, .detail = exit },
+        .{ .mode = "late-audit", .code = 1, .reason = stopped, .detail = exit },
     };
     for (cases) |case| {
         try env.put("PRAXIS_TEST", case.mode);
@@ -262,7 +263,8 @@ test "audit drains failed commands through exit and keeps the diagnostic tail" {
         try expect(contains(result.stderr, case.detail));
         if (std.mem.eql(u8, case.mode, "oversize-diagnostic"))
             try expect(contains(result.stderr, "end of oversized diagnostic"));
-        if (std.mem.eql(u8, case.mode, "late-audit")) {
+        if (case.code == 0) try expect(result.stderr.len == 0);
+        if (std.mem.eql(u8, case.mode, "late-audit") or std.mem.eql(u8, case.mode, "early-audit")) {
             const tail: [317]u8 = @splat('x');
             const end = tail ++ "end\ncleanup error: AccessDenied\n";
             try expect(std.mem.endsWith(u8, result.stderr, end));
@@ -330,13 +332,22 @@ test "private measurement releases its build, workers and scratch on every failu
     try run(&repo, "diagnostic", null, "driver ready");
     try run(&repo, "diagnostic", .TERM, "driver ready");
     try tmp.dir.deleteFile(io, "bin/git");
+    try checkRunnerInputs(&repo);
+}
+
+fn checkRunnerInputs(repo: *Repo) !void {
+    try repo.dir.writeFile(io, .{ .sub_path = "tools/audit_process.zig", .data = "changed" });
+    try repo.dir.writeFile(io, .{ .sub_path = "tools/reference_process.zig", .data = "changed" });
+    try repo.git(&.{ "add", "tools/audit_process.zig", "tools/reference_process.zig" });
+    try repo.commit();
+    try run(repo, "ignored", null, "Benchmark stopped: 73");
     try repo.dir.writeFile(io, .{
-        .sub_path = "tools/process.zig",
+        .sub_path = "tools/measure_process.zig",
         .data = "// different process runner\n",
     });
-    try repo.git(&.{ "add", "tools/process.zig" });
+    try repo.git(&.{ "add", "tools/measure_process.zig" });
     try repo.commit();
-    try run(&repo, "exit", null, "RebuildMeasurementTool");
+    try run(repo, "exit", null, "RebuildMeasurementTool");
 }
 
 comptime {

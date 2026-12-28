@@ -56,19 +56,25 @@ fn forward(io: std.Io, mode: []const u8) !u8 {
 
 fn audit(init: std.process.Init, git: []const u8) !u8 {
     if (posix.system.setpgid(0, 0) != 0) return error.TestGroupUnavailable;
-    const process = @import("process.zig");
+    const process = @import("audit_process.zig");
     const arena = init.arena.allocator();
     var log = std.Io.Writer.Allocating.init(arena);
-    try process.beginAudit(&log.writer);
+    const mode = init.environ_map.get("PRAXIS_TEST").?;
+    const ignore = eql(u8, mode, "ignored-audit");
+    for ([_]posix.SIG{ .INT, .QUIT }) |sig|
+        setHandler(sig, if (ignore) posix.SIG.IGN else posix.SIG.DFL);
+    try process.begin(&log.writer);
+    const long_path: [500]u8 = @splat('p');
+    const early = eql(u8, mode, "early-audit");
+    if (early) process.cleanupFailed(&long_path, error.AccessDenied);
     const result = process.foreground(arena, init.io, .{
         .argv = &.{ git, "-C", ".", "rev-parse" },
         .env = init.environ_map,
         .cwd = .inherit,
         .limit = 4096,
     }, 4096);
-    if (eql(u8, init.environ_map.get("PRAXIS_TEST").?, "late-audit")) {
-        const long_path: [500]u8 = @splat('p');
-        process.cleanupFailed(&long_path, error.AccessDenied);
+    if (early or eql(u8, mode, "late-audit")) {
+        if (!early) process.cleanupFailed(&long_path, error.AccessDenied);
         try posix.kill(posix.system.getpid(), .TERM);
     }
     process.finish() catch return 1;
@@ -78,6 +84,12 @@ fn audit(init: std.process.Init, git: []const u8) !u8 {
         return 2;
     };
     return 0;
+}
+
+fn ignored(parent: posix.pid_t, code: u8) !u8 {
+    try posix.kill(parent, .INT);
+    try posix.kill(parent, .QUIT);
+    return code;
 }
 
 fn auditFailure(io: std.Io, mode: []const u8, exe: []const u8) !u8 {
@@ -96,12 +108,15 @@ fn auditFailure(io: std.Io, mode: []const u8, exe: []const u8) !u8 {
 }
 
 // Establish a blocked, catchable HUP even when tests run under nohup.
-fn masked(io: std.Io, exe: []const u8) !u8 {
+fn masked(io: std.Io, exe: []const u8, mode: []const u8) !u8 {
     var mask = posix.sigemptyset();
     posix.sigaddset(&mask, .HUP);
     posix.sigaddset(&mask, .TERM);
     posix.sigprocmask(posix.SIG.BLOCK, &mask, null);
     setHandler(.HUP, posix.SIG.DFL);
+    const ignore = eql(u8, mode, "ignored");
+    for ([_]posix.SIG{ .INT, .QUIT }) |sig|
+        setHandler(sig, if (ignore) posix.SIG.IGN else posix.SIG.DFL);
     return std.process.replace(io, .{ .argv = &.{exe} });
 }
 
@@ -111,7 +126,7 @@ pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(alloc);
     const env = init.environ_map;
     const mode = env.get("PRAXIS_TEST") orelse return error.NoFixture;
-    if (eql(u8, args[1], "masked")) return masked(io, args[2]);
+    if (eql(u8, args[1], "masked")) return masked(io, args[2], mode);
     if (eql(u8, args[1], "forward")) return forward(io, mode);
     if (eql(u8, args[1], "audit")) return audit(init, args[2]);
     const parent = posix.getppid();
@@ -143,7 +158,8 @@ pub fn main(init: std.process.Init) !u8 {
             return 0;
         }
         if (eql(u8, mode, "oversize")) return oversizedGit(io, .stdout);
-        if (eql(u8, mode, "late-audit")) {
+        if (eql(u8, mode, "ignored-audit")) return ignored(parent, 0);
+        if (eql(u8, mode, "late-audit") or eql(u8, mode, "early-audit")) {
             const log: [520]u8 = @splat('x');
             try std.Io.File.stderr().writeStreamingAll(io, &log ++ "end");
             return 73;
@@ -200,6 +216,7 @@ fn runZig(init: std.process.Init, command: []const u8, mode: []const u8) !u8 {
     if (!eql(u8, command, "build")) return error.BadCommand;
     if (eql(u8, mode, "wait")) return wait(io, null, false);
     std.debug.print("driver ready\n", .{});
+    if (eql(u8, mode, "ignored")) return ignored(posix.getppid(), 73);
     if (eql(u8, mode, "exit")) return 73;
     if (eql(u8, mode, "oversize") or eql(u8, mode, "oversize-failure")) {
         try largeOutput(io, .stdout());

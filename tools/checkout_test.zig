@@ -1,4 +1,8 @@
 const std = @import("std");
+const audit = @import("audit_process.zig").verifier;
+const measure = @import("measure_process.zig").verifier;
+const reference = @import("reference_process.zig").verifier;
+const verify = checkout.verify;
 const checkout = @import("checkout.zig");
 const Repo = @import("fixture.zig");
 const io = std.testing.io;
@@ -11,12 +15,11 @@ fn write(dir: std.Io.Dir, name: Text, bytes: Text) !void {
 }
 
 fn check(repo: *const Repo) !checkout.Source {
-    return checkout.verify(repo.arena, io, &repo.env, repo.cwd, &.{"input"}, null);
+    return verify(repo.arena, io, &repo.env, repo.cwd, &.{"input"}, reference, .caller);
 }
 
 fn checkAuditor(repo: *const Repo) !checkout.Source {
-    const git = @import("environment.zig").AuditorGit{ .env = &repo.env, .scratch = repo.root };
-    return checkout.verifyAuditor(repo.arena, io, git, repo.cwd);
+    return verify(repo.arena, io, &repo.env, repo.cwd, &.{}, audit, .{ .isolated = repo.root });
 }
 
 test "the snapshot, index and literal worktree all agree with the reported commit" {
@@ -47,27 +50,28 @@ test "the snapshot, index and literal worktree all agree with the reported commi
         .tree = try repo.read(&.{ "rev-parse", "HEAD^{tree}" }),
     };
     const required = &.{ "input", raw };
-    try fails(error.FileNotFound, checkout.verify(alloc, io, &repo.env, "", required, null));
+    try fails(error.FileNotFound, verify(alloc, io, &repo.env, "", required, reference, .caller));
     const bad = try std.fmt.allocPrint(alloc, "{s}/input/..", .{repo.cwd});
-    try fails(error.NotDir, checkout.verify(alloc, io, &repo.env, bad, required, null));
+    try fails(error.NotDir, verify(alloc, io, &repo.env, bad, required, reference, .caller));
     try tmp.dir.symLink(io, "work:sample/src", "via", .{ .is_directory = true });
     const via = try std.fmt.allocPrint(alloc, "{s}/via/..", .{repo.root});
-    const via_source = try checkout.verify(alloc, io, &repo.env, via, required, null);
+    const via_source = try verify(alloc, io, &repo.env, via, required, reference, .caller);
     try std.testing.expectEqualDeep(expected, via_source);
 
     try dir.createDirPath(io, "src/empty-dir");
     try dir.createDirPath(io, "out/snapshot");
     const nested = try dir.realPathFileAlloc(io, "out", alloc);
     const snapshot = try dir.realPathFileAlloc(io, "out/snapshot", alloc);
-    try fails(error.NotCheckoutRoot, checkout.verify(alloc, io, &repo.env, nested, required, null));
+    const child = verify(alloc, io, &repo.env, nested, required, reference, .caller);
+    try fails(error.NotCheckoutRoot, child);
     try fails(
         error.UntrackedInput,
-        checkout.verify(alloc, io, &repo.env, repo.cwd, &.{"src/local.zig"}, null),
+        verify(alloc, io, &repo.env, repo.cwd, &.{"src/local.zig"}, reference, .caller),
     );
-    const source = try checkout.verify(alloc, io, &repo.env, repo.cwd, required, .{
+    const source = try verify(alloc, io, &repo.env, repo.cwd, required, measure, .{ .measure = .{
         .scratch = repo.root,
         .snapshot = snapshot,
-    });
+    } });
     try std.testing.expectEqualDeep(expected, source);
     try equal("literal", try dir.readFileAlloc(io, "out/snapshot/" ++ raw, alloc, .unlimited));
     try equal(
@@ -94,12 +98,12 @@ fn checkReferences(repo: *Repo, expected: checkout.Source, required: []const Tex
     // Supplying a peer and inheriting a peer from the caller must stay distinct.
     try repo.git(&.{ "worktree", "add", "-q", "--detach", "out/peer" });
     const peer = try dir.realPathFileAlloc(io, "out/peer", alloc);
-    const peer_source = try checkout.verify(alloc, io, &repo.env, peer, required, null);
+    const peer_source = try verify(alloc, io, &repo.env, peer, required, reference, .caller);
     try std.testing.expectEqualDeep(expected, peer_source);
     try write(dir, "out/peer/input", "changed");
     try repo.env.put("GIT_WORK_TREE", peer);
     try std.testing.expectEqualDeep(expected, try check(repo));
-    try fails(error.BlobMismatch, checkout.verify(alloc, io, &repo.env, peer, required, null));
+    try fails(error.BlobMismatch, verify(alloc, io, &repo.env, peer, required, reference, .caller));
     _ = repo.env.swapRemove("GIT_WORK_TREE");
 
     // Restoring command configuration for ignores must not let a clean peer
@@ -125,9 +129,8 @@ fn checkReferences(repo: *Repo, expected: checkout.Source, required: []const Tex
     try repo.git(&.{ "-c", "tag.gpgSign=false", "tag", "raw-tree", "HEAD^{tree}" });
     try repo.git(&.{ "symbolic-ref", "HEAD", "refs/tags/raw-tree" });
     try fails(error.GitFailed, check(repo));
-    try fails(error.GitFailed, checkout.verify(alloc, io, &repo.env, repo.cwd, required, .{
-        .scratch = repo.root,
-    }));
+    const kind = checkout.Checkout{ .measure = .{ .scratch = repo.root } };
+    try fails(error.GitFailed, verify(alloc, io, &repo.env, repo.cwd, required, measure, kind));
 }
 
 test "private setup and caller scans agree even with a system excludes file" {
@@ -230,16 +233,15 @@ fn checkCommandExcludes(output: Text, ignored: bool) !void {
             try env.put("GIT_CONFIG_PARAMETERS", "'core.excludesFile'='~/caller'");
         }
         try equal(if (ignored) "" else output, try repo.read(others));
-        const git = @import("environment.zig").AuditorGit{ .env = env, .scratch = repo.root };
-        const auditor = checkout.verifyAuditor(alloc, io, git, repo.cwd);
+        const auditor = verify(alloc, io, env, repo.cwd, &.{}, audit, .{ .isolated = repo.root });
         if (ignored) {
             try fails(error.DirtyCheckout, auditor);
         } else {
             try std.testing.expectEqualDeep(clean, try auditor);
         }
-        const modes = [_]?checkout.Measurement{ null, .{ .scratch = repo.root } };
-        for (modes) |mode| {
-            const caller = checkout.verify(alloc, io, env, repo.cwd, &.{"input"}, mode);
+        const modes = [_]checkout.Checkout{ .caller, .{ .measure = .{ .scratch = repo.root } } };
+        for (modes, [_]checkout.Runner{ reference, measure }) |mode, runner| {
+            const caller = verify(alloc, io, env, repo.cwd, &.{"input"}, runner, mode);
             if (ignored) {
                 try std.testing.expectEqualDeep(clean, try caller);
             } else {
@@ -272,7 +274,7 @@ test "only auditor verification accepts the pinned VERSION link and its literal 
     try repo.commit();
     const source = try checkAuditor(&repo);
     try equal(try repo.read(&.{ "rev-parse", "HEAD" }), source.commit);
-    try fails(error.PathMismatch, checkout.verify(alloc, io, &repo.env, repo.cwd, &.{}, null));
+    try fails(error.PathMismatch, verify(alloc, io, &repo.env, repo.cwd, &.{}, reference, .caller));
 
     try dir.deleteFile(io, link);
     try write(dir, link, target);

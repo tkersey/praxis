@@ -7,12 +7,34 @@ const Dir = std.Io.Dir;
 const Text = []const u8;
 const Names = std.StringHashMapUnmanaged(void);
 const Blobs = std.StringArrayHashMapUnmanaged(Text);
-const process = @import("process.zig");
 const tools = @import("environment.zig");
 const listing_bytes_max = 16 << 20;
 const oid_line = 64 + 1; // At most one SHA-256 object name and LF.
 
 pub const Source = struct { commit: Text, tree: Text };
+
+pub const Query = struct {
+    argv: []const Text,
+    cwd: std.process.Child.Cwd,
+    env: *const std.process.Environ.Map,
+    limit: usize,
+};
+
+pub const Runner = struct {
+    run: *const fn (mem.Allocator, std.Io, Query, Text) anyerror!Text,
+    check: ?*const fn () error{Interrupted}!void = null,
+};
+
+pub fn gitSubcommand(args: []const Text) Text {
+    var rest = args;
+    while (rest.len != 0) {
+        const arg = rest[0];
+        if (!std.mem.startsWith(u8, arg, "-")) return arg;
+        const pair = std.mem.eql(u8, arg, "-C") or std.mem.eql(u8, arg, "-c");
+        rest = if (pair) rest[2..] else rest[1..];
+    }
+    unreachable;
+}
 
 const Repo = struct {
     arena: mem.Allocator,
@@ -20,7 +42,7 @@ const Repo = struct {
     env: std.process.Environ.Map,
     git_exe: Text,
     root: Dir,
-    measurement: ?Measurement,
+    runner: Runner,
     directories: std.StringHashMapUnmanaged(Names) = .empty,
     entries_left: usize = 1 << 19,
     name_bytes_left: usize = 16 << 20,
@@ -35,16 +57,14 @@ const Repo = struct {
             "-c", "core.fsmonitor=false",
             "-c", "core.ignoreCase=false",
         };
-        const cmd = process.Command{
+        const cmd = Query{
             .argv = try mem.concat(self.arena, Text, &.{ &prefix, args }),
             .env = &self.env,
             .cwd = .{ .dir = self.root },
             .limit = limit,
         };
-        const name = process.gitSubcommand(args);
-        if (builtin.link_libc and self.measurement != null)
-            return process.git(self.arena, self.io, cmd, name, true);
-        return process.git(self.arena, self.io, cmd, name, false);
+        const name = gitSubcommand(args);
+        return self.runner.run(self.arena, self.io, cmd, name);
     }
 
     fn expectEmpty(self: *const Repo, args: []const Text, comptime mismatch: anyerror) !void {
@@ -76,14 +96,14 @@ const Repo = struct {
                     try scan.env.put(key, entry.value_ptr.*);
             }
         }
-        if (kind == .auditor) try tools.isolateConfig(&self.env);
-        if (commanded or kind == .auditor) {
+        if (kind == .isolated) try tools.isolateConfig(&self.env);
+        if (commanded or kind == .isolated) {
             // Keep repository config out of protected directory decisions.
             const records = try scan.git(&tools.directory_query, 1 << 20);
-            const scratch = if (kind == .auditor) kind.auditor else null;
+            const scratch = if (kind == .isolated) kind.isolated else null;
             try tools.directoryPolicy(self.io, &self.env, records, scratch);
         }
-        if (kind == .auditor) return self.*;
+        if (kind == .isolated) return self.*;
         try scan.env.put("GIT_WORK_TREE", ".");
         return scan;
     }
@@ -100,7 +120,7 @@ const Repo = struct {
     // Opening a name is insufficient on a case-insensitive volume. Even
     // .gitignore may resolve to a differently named file that ignores itself.
     fn entries(self: *Repo, path: Text) !Names {
-        if (builtin.link_libc and self.measurement != null) try process.interrupted();
+        if (self.runner.check) |check| try check();
         const parent = std.fs.path.dirname(path) orelse ".";
         const result = try self.directories.getOrPut(self.arena, parent);
         if (result.found_existing) return result.value_ptr.*;
@@ -110,7 +130,7 @@ const Repo = struct {
         names.* = .empty;
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
-            if (builtin.link_libc and self.measurement != null) try process.interrupted();
+            if (self.runner.check) |check| try check();
             if (self.entries_left == 0 or entry.name.len > self.name_bytes_left)
                 return error.CheckoutTooLarge;
             self.entries_left -= 1;
@@ -134,28 +154,7 @@ const Repo = struct {
 /// directory, hashing the copied bytes that will actually enter the build.
 pub const Measurement = struct { scratch: Text, snapshot: ?Text = null };
 
-const Checkout = union(enum) { caller, auditor: Text };
-
-pub fn verify(
-    arena: mem.Allocator,
-    io: std.Io,
-    env: *const std.process.Environ.Map,
-    directory: Text,
-    required: []const Text,
-    measurement: ?Measurement,
-) !Source {
-    if (!builtin.link_libc and measurement != null) return error.MeasurementRequiresLibc;
-    return verifyCheckout(arena, io, env, directory, required, measurement, .caller);
-}
-
-pub fn verifyAuditor(
-    arena: mem.Allocator,
-    io: std.Io,
-    git: tools.AuditorGit,
-    directory: Text,
-) !Source {
-    return verifyCheckout(arena, io, git.env, directory, &.{}, null, .{ .auditor = git.scratch });
-}
+pub const Checkout = union(enum) { caller, isolated: Text, measure: Measurement };
 
 fn checkoutGit(
     arena: mem.Allocator,
@@ -175,26 +174,29 @@ fn checkoutGit(
     return git;
 }
 
-fn verifyCheckout(
+pub fn verify(
     arena: mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
     directory: Text,
     required: []const Text,
-    measurement: ?Measurement,
+    runner: Runner,
     kind: Checkout,
 ) !Source {
     const root = try Dir.cwd().openDir(io, directory, .{});
     defer root.close(io);
     var git = try checkoutGit(arena, io, env);
-    if (measurement) |m| try git.env.put("TMPDIR", m.scratch);
+    if (kind == .measure) {
+        if (!builtin.link_libc) return error.MeasurementRequiresLibc;
+        try git.env.put("TMPDIR", kind.measure.scratch);
+    }
     var repo = Repo{
         .arena = arena,
         .io = io,
         .env = git.env,
         .git_exe = git.exe,
         .root = root,
-        .measurement = measurement,
+        .runner = runner,
     };
     const scan = try repo.configure(env, kind);
     const root_query = &.{ "rev-parse", "--is-inside-work-tree", "--show-prefix" };
@@ -205,7 +207,7 @@ fn verifyCheckout(
 
     try repo.checkUntracked(&scan);
 
-    const snapshot = if (measurement) |m| m.snapshot else null;
+    const snapshot = if (kind == .measure) kind.measure.snapshot else null;
     const copy = if (snapshot) |dest| try Dir.cwd().openDir(io, dest, .{}) else null;
     defer if (copy) |dir| dir.close(io);
     const destination = if (copy) |dir| try dir.realPathFileAlloc(io, ".", arena) else null;
@@ -262,7 +264,7 @@ fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, kind: Checkout) !Blobs 
         }
         const mode: Text = switch (stat.kind) {
             .file => if (stat.permissions.toMode() & 0o100 == 0) "100644" else "100755",
-            .sym_link => if (kind == .auditor and
+            .sym_link => if (kind == .isolated and
                 mem.eql(u8, path, "apps/seq/src/v1/VERSION"))
                 "120000"
             else
@@ -295,6 +297,10 @@ fn collectBlobs(repo: *Repo, source: Source, copy: ?Dir, kind: Checkout) !Blobs 
     return blobs;
 }
 
+fn unexpectedGit(_: mem.Allocator, _: std.Io, _: Query, _: Text) !Text {
+    return error.UnexpectedGit;
+}
+
 test "physical name limits span directories and charge empty children only once" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -314,7 +320,7 @@ test "physical name limits span directories and charge empty children only once"
             .env = .init(arena.allocator()),
             .git_exe = "",
             .root = tmp.dir,
-            .measurement = null,
+            .runner = .{ .run = unexpectedGit },
             .entries_left = entries_left,
             .name_bytes_left = name_bytes_left,
         };

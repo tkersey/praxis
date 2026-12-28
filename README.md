@@ -342,6 +342,8 @@ For each Protean checkout use its documented native setup with the matching arch
 
 ### Capture a benchmark sample
 
+The reference checker, measurement tool and TigerStyle auditor each own their process handling. They share the Git checkout checks. A change confined to the auditor or reference runner leaves the installed measurement tool usable. A change to the measurement runner or its checkout checks requires rebuilding it.
+
 The tools select Git and Zig from the caller’s `PATH` before changing directories. A relative entry can select a tool even when its absolute directory contains a colon. Such a directory cannot be passed on through `PATH` to other programs. On Linux, `logical_cpus` counts online CPUs reported by the kernel. Record any narrower process affinity in `PRAXIS_RESOURCE_LIMITS`.
 
 From a clean Git checkout run `zig build tools`, then `zig-out/bin/praxis-measure`. The verifier compares its compiled sources with the verified snapshot before launching Zig. Rebuild the tools after switching revisions. Set `PRAXIS_RESOURCE_LIMITS` to describe any imposed limits. The tool copies only verified tracked files to a temporary directory and builds there with a fresh Zig local cache. An ignored file cannot supply a missing import. The JSON report includes the host, build filesystem, source commit and tree, Zig version, actual runtime digests and separate phase durations. The deterministic generator has no random seed. Redirect the result outside the checkout. If the host cannot report CPU details, those fields are null and the sample cannot establish CPU comparability.

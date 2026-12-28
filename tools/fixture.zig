@@ -67,12 +67,13 @@ pub fn init(arena: std.mem.Allocator, tmp: std.Io.Dir) !Repo {
 }
 
 pub fn read(repo: *const Repo, args: []const Text) !Text {
-    const result = try @import("process.zig").foreground(repo.arena, io, .{
+    const result = try std.process.run(repo.arena, io, .{
         .argv = try std.mem.concat(repo.arena, Text, &.{ &.{repo.git_tool.exe}, args }),
         .cwd = .{ .dir = repo.dir },
-        .env = &repo.git_tool.env,
-        .limit = 1 << 20,
-    }, 1 << 20);
+        .environ_map = &repo.git_tool.env,
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 20),
+    });
     if (!result.term.success()) {
         std.debug.print("git {s} {f}: {s}", .{ args[0], result.term, result.stderr });
         return error.FixtureFailed;

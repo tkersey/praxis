@@ -75,8 +75,11 @@ An explicit mirror takes precedence over the cache. The runner honors
 staging repository using the selected project's protocol settings without
 URL rewrites. Only local files are available to the mirror fetch and its
 children. Online acquisition can publish a verified checkout to the cache.
-If the runner rejects an existing checkout, it reports the path and reason
-before attempting a new fetch. A missing cache needs no such warning.
+If verification rejects an existing checkout, the runner reports its path
+and the reason. Offline mode stops there. Online mode leaves a dirty or
+outdated checkout untouched and uses a fresh, verified temporary copy.
+If Git itself fails during verification, acquisition stops in either mode.
+A missing cache needs no such warning.
 If another process publishes first, the runner verifies that checkout before
 using it. Published directories follow the caller’s umask. If the cache cannot
 be used for staging, the runner can verify a temporary export instead. It
@@ -109,9 +112,9 @@ repository overrides removed.
 
 A cold cache triggers an unattended fetch of the public auditor pin.
 The runner disables Git and SSH prompts for that fetch and detaches the
-fetch process from the controlling terminal. The shell keeps control of
-the pipeline. Configured transports and credential helpers must work
-without user interaction. If your setup requires a prompt, use Git in
+fetch process from the controlling terminal when it can open one.
+The shell keeps control of the pipeline. Configured transports and
+credential helpers must work without user interaction. If your setup requires a prompt, use Git in
 your own shell to obtain a local checkout containing the pinned revision,
 then set `TIGER_STYLE_AUDITOR_DIR` to that checkout. The same verification
 applies to downloads, mirrors and cached copies.
@@ -119,7 +122,8 @@ applies to downloads, mirrors and cached copies.
 The foreground runner handles Ctrl-C by stopping its active command group
 and cleaning up before terminating with the interrupt signal. A signal
 sent to the runner alone does not get broadcast to other pipeline members.
-A direct audit started with `nohup` can outlive the launching shell.
+The runner respects inherited settings that ignore HUP, INT or QUIT, so
+a direct audit started with `nohup` can outlive the launching shell.
 
 The runner waits for command groups to stop before releasing their files.
 It buffers output until cleanup. A cleanup error makes the audit fail.
@@ -132,5 +136,6 @@ The runner sends TERM followed by CONT so a stopped command can acknowledge
 shutdown. It allows up to two seconds before escalation.
 A short interruption report keeps the command, status and
 last 320 bytes of diagnostics. Long cleanup paths may be omitted.
-Cleanup requires the runner to remain runnable and its
-children to stay in their command group.
+Cleanup requires the runner to remain runnable and able to signal every
+member of the command group. Helpers must stay in that group. Escalation
+starts after the grace period. Cleanup waits for actual exit.

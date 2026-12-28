@@ -1,5 +1,5 @@
 const std = @import("std");
-const cleanupFailed = @import("process.zig").cleanupFailed;
+const cleanupFailed = @import("audit_process.zig").cleanupFailed;
 const tools = @import("environment.zig");
 const Dir = std.Io.Dir;
 const Map = std.process.Environ.Map;
@@ -14,7 +14,7 @@ extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
 fn detachTerminal() !void {
     const flags = posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true };
     const fd = posix.openatZ(posix.AT.FDCWD, "/dev/tty", flags, 0) catch |err| switch (err) {
-        error.NoDevice, error.FileNotFound => return,
+        error.NoDevice, error.FileNotFound, error.PermissionDenied, error.AccessDenied => return,
         else => return err,
     };
     defer _ = posix.system.close(fd);

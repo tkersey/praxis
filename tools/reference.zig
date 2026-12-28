@@ -137,7 +137,8 @@ pub fn main(init: std.process.Init) !void {
                 init.environ_map,
                 dir,
                 source.fixtures,
-                null,
+                @import("reference_process.zig").verifier,
+                .caller,
             );
             if (!mem.eql(u8, actual.commit, source.pin)) return error.WrongRevision;
             try out.interface.print("{s} {s} {d} fixture references verified\n", .{

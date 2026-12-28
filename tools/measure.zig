@@ -1,14 +1,14 @@
 const std = @import("std");
 const checkout = @import("checkout.zig");
 const environment = @import("environment.zig");
-const process = @import("process.zig");
 const machine = @import("machine.zig");
 const workload = @import("workload.zig");
 const Dir = std.Io.Dir;
+const process = @import("measure_process.zig");
 const Text = []const u8;
 const sources = [_]Text{
-    "tools/measure.zig", "tools/checkout.zig", "tools/environment.zig", "tools/process.zig",
-    "tools/machine.zig", "tools/workload.zig",
+    "tools/measure.zig", "tools/checkout.zig", "tools/environment.zig",
+    "tools/machine.zig", "tools/workload.zig", "tools/measure_process.zig",
 };
 pub const inputs = [_]Text{
     ".zigversion", "build.zig", "build.zig.zon", workload.manifest,
@@ -32,15 +32,24 @@ fn temporary(arena: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
     return path;
 }
 
+fn verifySource(init: std.process.Init, scratch: Text, snapshot: ?Text) !checkout.Source {
+    return checkout.verify(
+        init.arena.allocator(),
+        init.io,
+        init.environ_map,
+        ".",
+        &inputs,
+        process.verifier,
+        .{ .measure = .{ .scratch = scratch, .snapshot = snapshot } },
+    );
+}
+
 fn sample(init: std.process.Init, scratch: Text) !Text {
     const io = init.io;
     const arena = init.arena.allocator();
     const snapshot = try std.fs.path.join(arena, &.{ scratch, "source" });
     try Dir.createDirAbsolute(io, snapshot, .default_dir);
-    const before = try checkout.verify(arena, io, init.environ_map, ".", &inputs, .{
-        .scratch = scratch,
-        .snapshot = snapshot,
-    });
+    const before = try verifySource(init, scratch, snapshot);
     const files = try Dir.openDirAbsolute(io, snapshot, .{});
     defer files.close(io);
     // A previously installed binary must not attribute its checks to a
@@ -71,9 +80,7 @@ fn sample(init: std.process.Init, scratch: Text) !Text {
     const host = try machine.describe(arena, io, &env, snapshot, version);
     const start = try machine.timestamp(arena, io);
     const output = try process.zig(arena, io, &env, snapshot, &argv);
-    const after = try checkout.verify(arena, io, init.environ_map, ".", &inputs, .{
-        .scratch = scratch,
-    });
+    const after = try verifySource(init, scratch, null);
     if (!std.mem.eql(u8, before.commit, after.commit) or !std.mem.eql(u8, before.tree, after.tree))
         return error.CheckoutChanged;
     return std.json.Stringify.valueAlloc(arena, .{

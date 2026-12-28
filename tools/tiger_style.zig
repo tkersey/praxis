@@ -1,9 +1,14 @@
 const std = @import("std");
 const tools = @import("environment.zig");
 const private_git = @import("auditor_git.zig");
-const process = @import("process.zig");
-const foreground = process.foreground;
-const AuditorGit = tools.AuditorGit;
+const checkout_verifier = @import("checkout.zig");
+const runner = @import("audit_process.zig");
+const foreground = runner.foreground;
+const AuditorGit = struct {
+    env: *const std.process.Environ.Map,
+    scratch: Text,
+    fetch_bin: ?Text = null,
+};
 const Text = []const u8;
 const Writer = std.Io.Writer;
 
@@ -55,7 +60,7 @@ const AuditorCheckout = struct {
     fn deinit(self: *AuditorCheckout, allocator: std.mem.Allocator, io: std.Io) void {
         if (self.temporary) {
             std.Io.Dir.cwd().deleteTree(io, self.path) catch |err|
-                process.cleanupFailed(self.path, err);
+                runner.cleanupFailed(self.path, err);
         }
         allocator.free(self.path);
         self.* = undefined;
@@ -70,9 +75,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer stderr.deinit();
     var stdout = Writer.Allocating.init(init.gpa);
     defer stdout.deinit();
-    try process.beginAudit(&stderr.writer);
+    try runner.begin(&stderr.writer);
     const result = audit(init, argv, &stdout.writer, &stderr.writer);
-    const cleanup = process.finish();
+    const cleanup = runner.finish();
     if (cleanup == error.Interrupted) return 1;
     try std.Io.File.stderr().writeStreamingAll(init.io, stderr.written());
     try std.Io.File.stdout().writeStreamingAll(init.io, stdout.written());
@@ -303,26 +308,23 @@ fn acquireAuditorRevision(
     if (cache_path) |cached| {
         if (verifyPinned(allocator, io, git, cached, expected_revision)) {
             return .{ .path = try allocator.dupe(u8, cached), .temporary = false };
-        } else |err| switch (err) {
-            error.AuditorCacheMissing => {},
-            error.CacheUnavailable => {
-                if (offline) return err;
-                publish = null;
-            },
-            error.AuditorCacheCorrupted,
-            error.AuditorRevisionMismatch,
-            error.NotCheckoutRoot,
-            error.DirtyCheckout,
-            error.BlobMismatch,
-            error.IndexMismatch,
-            error.PathMismatch,
-            => {
-                if (offline) return err;
-                try writer.print("TigerStyle rejected cache {s}: {s}\n", .{
-                    cached, @errorName(err),
-                });
-            },
-            else => return err,
+        } else |err| if (err != error.AuditorCacheMissing) {
+            try writer.print("TigerStyle rejected cache {s}: {s}\n", .{
+                cached, @errorName(err),
+            });
+            if (offline) return err;
+            switch (err) {
+                error.CacheUnavailable,
+                error.AuditorCacheCorrupted,
+                error.AuditorRevisionMismatch,
+                error.NotCheckoutRoot,
+                error.DirtyCheckout,
+                error.BlobMismatch,
+                error.IndexMismatch,
+                error.PathMismatch,
+                => publish = null,
+                else => return err,
+            }
         }
     }
 
@@ -478,8 +480,15 @@ fn verifyPinned(
         return cacheError(err, error.AuditorCacheCorrupted);
     if (metadata.kind != .directory and metadata.kind != .file)
         return error.AuditorCacheCorrupted;
-    const verify = @import("checkout.zig").verifyAuditor;
-    const source = try verify(arena.allocator(), io, caller, path);
+    const source = try checkout_verifier.verify(
+        arena.allocator(),
+        io,
+        caller.env,
+        path,
+        &.{},
+        runner.verifier,
+        .{ .isolated = caller.scratch },
+    );
     if (!std.mem.eql(u8, source.commit, expected_revision)) return error.AuditorRevisionMismatch;
 }
 
@@ -497,7 +506,7 @@ fn createStage(
     if (cache) try private_git.ensureCacheDir(io, parent);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDir(io, path, if (cache) .default_dir else .fromMode(0o700));
-    errdefer cwd.deleteTree(io, path) catch |err| process.cleanupFailed(path, err);
+    errdefer cwd.deleteTree(io, path) catch |err| runner.cleanupFailed(path, err);
     if (cache) try checkVolume(io, path);
     return .{ .path = path, .temporary = true };
 }
@@ -703,7 +712,7 @@ fn gitResult(
 
 fn gitFailure(writer: *Writer, name: Text, result: std.process.RunResult) !void {
     var buf: [64]u8 = undefined;
-    const status = process.describe(result.term, &buf);
+    const status = runner.describe(result.term, &buf);
     const message = std.mem.trim(u8, result.stderr, " \t\r\n");
     try writer.print("command failed: git {s} {s} stderr={s}\n", .{ name, status, message });
 }
@@ -721,7 +730,7 @@ fn captureGit(
     defer allocator.free(result.stderr);
     if (result.term.success()) return result.stdout;
     defer allocator.free(result.stdout);
-    try gitFailure(writer, process.gitSubcommand(args), result);
+    try gitFailure(writer, checkout_verifier.gitSubcommand(args), result);
     return error.CommandFailed;
 }
 
@@ -763,7 +772,7 @@ fn runChild(
     try stderr.writeAll(result.stderr);
     if (result.term.success()) return true;
     var buf: [64]u8 = undefined;
-    const status = process.describe(result.term, &buf);
+    const status = runner.describe(result.term, &buf);
     try stderr.print("command failed: {s} {s}\n", .{ argv[0], status });
     return false;
 }
@@ -1105,6 +1114,29 @@ test "a rewritten relative fetch follows the selected project even with unusable
     try std.testing.expectEqualStrings("untouched", marker);
     const fetch = tmp.dir.access(io, "project/.git/FETCH_HEAD", .{});
     try std.testing.expectError(error.FileNotFound, fetch);
+
+    try env.put("TIGER_STYLE_CACHE_DIR", root);
+    var cached = try acquire(a, io, git, root, &out.writer, false, mirror.sha);
+    defer cached.deinit(a, io);
+    try std.testing.expect(!cached.temporary);
+    const extra = try std.fs.path.join(a, &.{ cached.path, "preserve" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = extra, .data = "local" });
+    for ([_]bool{ true, false }) |offline| {
+        var log = Writer.Allocating.init(a);
+        const result = acquire(a, io, git, root, &log.writer, offline, mirror.sha);
+        if (offline) {
+            try std.testing.expectError(error.DirtyCheckout, result);
+        } else {
+            var fresh = try result;
+            defer fresh.deinit(a, io);
+            try std.testing.expect(fresh.temporary);
+            try verifyPinned(a, io, git, fresh.path, mirror.sha);
+        }
+        try std.testing.expect(std.mem.find(u8, log.written(), cached.path) != null);
+        try std.testing.expect(std.mem.find(u8, log.written(), "DirtyCheckout") != null);
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, extra, a, .limited(32));
+        try std.testing.expectEqualStrings("local", data);
+    }
 }
 
 test "a failed refetch reports an existing cache defect separately from a cache miss" {
@@ -1149,7 +1181,7 @@ test "shared Git directories retain protected scopes, quoting and resets" {
         "\x00local\x00safe.directory\n*\x00command\x00safe.directory\n/c\x00";
     const equal = std.testing.expectEqualStrings;
     var env = std.process.Environ.Map.init(alloc);
-    try equal("config", process.gitSubcommand(&tools.directory_query));
+    try equal("config", checkout_verifier.gitSubcommand(&tools.directory_query));
     try tools.directoryPolicy(io, &env, records, null);
     try equal("1", env.get("GIT_CONFIG_COUNT").?);
     try equal("/c", env.get("GIT_CONFIG_VALUE_0").?);
@@ -1186,6 +1218,19 @@ test "distinguish missing cache metadata from an unavailable Git" {
     );
     try tmp.dir.createDir(io, ".git", .default_dir);
     const unavailable = error.ExecutableNotFound;
+    try env.put("TIGER_STYLE_CACHE_DIR", root);
+    const meta = try std.fs.path.join(alloc, &.{ auditor_revision, ".git" });
+    defer alloc.free(meta);
+    try tmp.dir.createDirPath(io, meta);
+    const acquire = acquireAuditorRevision;
+    for ([_]bool{ true, false }) |offline| {
+        var log = Writer.Allocating.init(alloc);
+        defer log.deinit();
+        const result = acquire(alloc, io, git, root, &log.writer, offline, auditor_revision);
+        try std.testing.expectError(unavailable, result);
+        try std.testing.expect(std.mem.find(u8, log.written(), root) != null);
+        try std.testing.expect(std.mem.find(u8, log.written(), "ExecutableNotFound") != null);
+    }
     try std.testing.expectError(unavailable, verify(alloc, io, git, root, auditor_revision));
     try std.testing.expectError(unavailable, resolveRepoRoot(alloc, io, &env, &out.writer, root));
     const fetch = buildFetchEnv(alloc, io, &env, &env, root, &out.writer, false);

@@ -101,8 +101,6 @@ pub const directory_query = [_]Text{
     "--show-scope", "-z", "--get-regexp", "^(safe\\.directory|praxis\\.probe)$",
 };
 
-pub const AuditorGit = struct { env: *const Map, scratch: Text, fetch_bin: ?Text = null };
-
 pub fn configSize(env: *const Map) !usize {
     return std.fmt.parseInt(usize, env.get("GIT_CONFIG_COUNT") orelse "0", 10);
 }
