@@ -82,14 +82,65 @@ fn attempt(live: host.Started, y: u2, edit: usize, r: u1) !?u32 {
     return receipt.output;
 }
 
+const Receipt = struct { generation: u64, revision: u64, constants: u32 };
+
+fn lookup(plan: anytype, session: *host.Session, permit: ?host.Handle, old: Receipt) !u32 {
+    const checkpoint = try session.checkpoint(permit orelse return error.MissingSupport);
+    if (old.generation != checkpoint.generation or old.revision != checkpoint.revision)
+        return error.StaleInput;
+    const cut = try run.restore(plan, &checkpoint.bytes);
+    const state = try run.view(plan, cut);
+    if (state.sort != 0 or state.view & 9 != old.constants) return error.StaleInput;
+    return old.constants | (state.view & 6);
+}
+
+const Migration = struct { constants: u32, menu: u32 };
+
+fn migrate(alloc: std.mem.Allocator, plan: anytype, entry: run.Entry) !Migration {
+    const live = try host.start(alloc, plan, entry);
+    const session = live.session;
+    defer session.deinit();
+    const saved = try session.checkpoint(live.handle);
+    const old = Receipt{
+        .generation = saved.generation,
+        .revision = saved.revision,
+        .constants = (try session.view(live.handle)).view & 9,
+    };
+    const other = try host.start(alloc, plan, entry);
+    defer other.session.deinit();
+    const fails = std.testing.expectError;
+    try fails(error.MissingSupport, lookup(plan, session, null, old));
+    try fails(error.NotOwner, lookup(plan, session, other.handle, old));
+    try fails(error.StaleInput, lookup(plan, other.session, other.handle, old));
+    const menu = try lookup(plan, session, live.handle, old);
+    const moved = try session.transfer(live.handle, saved);
+    try fails(error.NotOwner, lookup(plan, session, live.handle, old));
+    try fails(error.StaleInput, lookup(plan, session, moved, old));
+    var current = old;
+    current.generation = (try session.checkpoint(moved)).generation;
+    try equal(menu, try lookup(plan, session, moved, current));
+
+    const edit = try session.submit(moved, .{ .action = .{ .add = 1 } });
+    try equal(host.Result{ .status = .committed, .output = 5 }, edit);
+    try fails(error.StaleInput, lookup(plan, session, moved, current));
+    const next = try session.view(moved);
+    current.revision += 1;
+    current.constants = next.view & 9;
+    try equal(next.view, try lookup(plan, session, moved, current));
+    return .{ .constants = old.constants, .menu = menu };
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const program = try load(init);
     defer program.plan.deinit();
     if (program.plan.machine().action_count != 18) return error.ExpectedAmendments;
+    if (program.entries.len != 64) return error.InvalidDirectory;
+    var migrations: [16]Migration = undefined;
     var trials: std.ArrayList(Race) = .empty;
     for (program.entries, 0..) |class, i| {
         const entry = run.Entry{ .identity = program.plan.identity(), .class = class };
+        if (i < migrations.len) migrations[i] = try migrate(init.gpa, program.plan, entry);
         const offer = try run.view(program.plan, try run.enter(program.plan, entry));
         for ([_]u2{ 0, 1, 2, 3 }) |y| {
             if ((offer.view >> y) & 1 == 0) continue;
@@ -109,6 +160,9 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     }
-    const json = try std.json.Stringify.valueAlloc(alloc, trials.items, .{});
+    const json = try std.json.Stringify.valueAlloc(alloc, .{
+        .trials = trials.items,
+        .migrations = migrations,
+    }, .{});
     try std.Io.File.stdout().writeStreamingAll(init.io, json);
 }

@@ -294,6 +294,37 @@ fn addDetachedTests(
     return .{ .verifier = verifier, .runner = runner };
 }
 
+fn addQuestionTests(
+    b: *Build,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    verifier: *Build.Step.Compile,
+) *Build.Step {
+    const step = b.step("test-questions", "Compare exact decoders and support after issuer exit");
+    const host = b.graph.host;
+    const source = createModule(b, "apps/questions.zig", host, optimize);
+    source.addImport("praxis", mods.lib);
+    const conventional = createModule(b, "test/conventional/questions.zig", host, optimize);
+    const recover = createModule(b, "test/consumer/questions_recover.zig", host, optimize);
+    recover.addImport("check", mods.check);
+    recover.addImport("run", mods.run);
+    const verify = compareDetached(b, verifier, "questions");
+    verify.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-question-issue",
+        .root_module = source,
+    }));
+    verify.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-question-control",
+        .root_module = conventional,
+    }));
+    verify.addArtifactArg(b.addExecutable(.{
+        .name = "praxis-question-run",
+        .root_module = recover,
+    }));
+    step.dependOn(&verify.step);
+    return step;
+}
+
 fn addScopeTests(
     b: *Build,
     optimize: std.lang.Optimize,
@@ -388,6 +419,7 @@ fn addTestSuites(
     const detached = addDetachedTests(b, target, optimize, local, boundary, protocol);
     kernel.dependOn(protocol);
     lineage.dependOn(protocol);
+    boundary.dependOn(addQuestionTests(b, optimize, local, detached.verifier));
     lineage.dependOn(addScopeTests(b, optimize, local, detached));
     strategy.dependOn(addRoundTests(b, target, optimize, local, detached.verifier));
     all.dependOn(strategy);
