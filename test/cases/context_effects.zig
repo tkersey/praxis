@@ -160,6 +160,103 @@ test "§6.3 overlapping offers share distant checks and pay for every occurrence
     }
 }
 
+test "an installed reply type survives calls, transfers and successor selection" {
+    var program = source;
+    const sigs = source.signatures[0..3].* ++ [_]d.Signature{
+        .{ .input = .bit, .output = .bit, .performs = true, .perform_result = .byte },
+        .{ .input = .bit, .output = .byte },
+    };
+    program.signatures = &sigs;
+    var changed = blocks ++ [_]d.Block{.{
+        .signature = 4,
+        .body = &.{.{ .byte = 1 }},
+        .result = 1,
+    }};
+    program.blocks = &changed;
+    changed[3].result = 0;
+    for (1..4) |index| {
+        for (changed[index..4]) |*block| block.signature = 3;
+        try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+        changed[index].signature = 1;
+    }
+    var code = [_]d.Op{ entry[0], entry[1], .{ .close = .{ .block = 5 } }, entry[2] };
+    changed[0].body = &code;
+    changed[0].result = 4;
+    (try Checked.admit(alloc, program, .{})).deinit();
+    code[3].handle.successors = .{ .first = 3, .count = 1 };
+    try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+}
+
+test "a byte cell keeps its write type through an alias" {
+    var code = [_]d.Op{
+        .{ .byte = 0 },
+        .{ .fresh = 1 },
+        .{ .copy = 2 },
+        .{ .byte = 128 },
+        .{ .write = .{ 3, 4 } },
+        .{ .read = 2 },
+        .{ .bit_at = .{ .value = 6, .index = 7 } },
+    };
+    const program = d.Program{
+        .signatures = source.signatures[0..1],
+        .blocks = &.{.{ .signature = 0, .body = &code, .result = 7 }},
+    };
+    const checked = try Checked.admit(alloc, program, .{});
+    defer checked.deinit();
+    code[4].write[1] = 0;
+    try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+    const guest = try Guest.start(alloc, checked, false, .{ .cells = 1 });
+    defer guest.deinit();
+    var fuel: usize = 8;
+    try equal(true, (try guest.pump(&fuel)).?);
+    try equal(0, fuel);
+}
+
+test "overlap shares a reply kind but adjacent offers can differ" {
+    const code = try alloc.alloc(d.Op, 478);
+    defer alloc.free(code);
+    const bit = d.Op{ .close = .{ .block = 1 } };
+    const byte = d.Op{ .close = .{ .block = 2 } };
+    @memset(code[0..140], bit);
+    @memset(code[140..268], byte);
+    @memset(code[268..462], .{ .literal = false });
+    const install = d.Op{ .handle = .{ .body = 1, .argument = 0, .clause = 1 } };
+    @memset(code[462..], install);
+    // Repeated byte lists force the sweep across two overlapping bit lists.
+    for (code[462..475]) |*op| {
+        op.handle.clause = 141;
+        op.handle.successors = .{ .first = 141, .count = 128 };
+    }
+    const b = &code[475].handle;
+    const c = &code[476].handle;
+    b.successors = .{ .first = 1, .count = 80 };
+    c.successors = .{ .first = 17, .count = 21 };
+    code[477].handle.successors = .{ .first = 61, .count = 80 };
+    const program = d.Program{
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit },
+            .{ .input = .bit, .output = .byte },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = code, .result = code.len },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 1, .body = &.{.{ .byte = 0 }}, .result = 1 },
+        },
+    };
+    (try Checked.admit(alloc, program, .{})).deinit();
+    c.clause = 141;
+    try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+    c.clause = 1;
+    b.successors.?.count = 141;
+    try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+    b.successors.?.count = 80;
+    @memset(code[80..140], byte);
+    try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+    @memset(code[80..140], bit);
+    code[21] = byte;
+    try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+}
+
 test "§6.3 direct pairs stay checked after a shared distant list" {
     const n = 512;
     const body = try alloc.alloc(d.Op, 1 + 4 * n);

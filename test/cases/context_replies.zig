@@ -383,25 +383,32 @@ test "§10.3 checking a program uses only its final reservation" {
     image.deinit();
     try expect(!once.has_induced_failure);
 
-    for ([_]bool{ false, true }) |thread_safe| {
-        var buf: [5000]u8 align(16) = undefined;
-        var space = std.heap.FixedBufferAllocator.init(&buf);
-        const child = if (thread_safe) space.threadSafeAllocator() else space.allocator();
-        var arena = std.heap.ArenaAllocator.init(child);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const prefix = try a.alloc(u8, 1);
-        prefix[0] = 37;
-        for (0..4) |_| {
-            block.result = copies.len + 1;
-            try fails(error.InvalidSlot, Checked.admit(a, large, .{}));
-            try equal(1, arena.state.used_list.?.end_index);
-            block.result = copies.len;
-            const valid = try Checked.admit(a, large, .{});
-            valid.deinit();
-            try equal(1, arena.state.used_list.?.end_index);
-            try runIdentity(a, program);
-            try equal(37, prefix[0]);
+    for ([_]usize{ 5000, once.allocated_bytes + 64 }) |limit| {
+        for ([_]bool{ false, true }) |thread_safe| {
+            var buf: [64 * @sizeOf(d.Op) + 5000]u8 align(16) = undefined;
+            var space = std.heap.FixedBufferAllocator.init(buf[0..limit]);
+            const child = if (thread_safe) space.threadSafeAllocator() else space.allocator();
+            var arena = std.heap.ArenaAllocator.init(child);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const prefix = try a.alloc(u8, 1);
+            prefix[0] = 37;
+            const header = @sizeOf(@TypeOf(arena.state.used_list.?.*));
+            const need = std.mem.alignForward(usize, header + 1 + once.allocated_bytes, 2);
+            for (0..4) |_| {
+                block.result = copies.len + 1;
+                try fails(error.InvalidSlot, Checked.admit(a, large, .{}));
+                try equal(1, arena.state.used_list.?.end_index);
+                block.result = copies.len;
+                if (limit < need) {
+                    try fails(error.OutOfMemory, Checked.admit(a, large, .{}));
+                } else {
+                    (try Checked.admit(a, large, .{})).deinit();
+                }
+                try equal(1, arena.state.used_list.?.end_index);
+                try runIdentity(a, program);
+                try equal(37, prefix[0]);
+            }
         }
     }
 }

@@ -493,6 +493,12 @@ fn registerCaseSuites(
         .{ context, "context_forks" },
         .{ context, "context_successors" },
         .{ context, "context_computed" },
+        .{ context, "context_trial_routes" },
+        .{ context, "context_return" },
+        .{ context, "context_shallow" },
+        .{ context, "context_byte" },
+        .{ context, "context_linear" },
+        .{ context, "context_nested" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {

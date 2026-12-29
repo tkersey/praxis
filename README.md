@@ -300,19 +300,23 @@ Other allocators, including wrappers and arena backing allocators, must handle t
 
 ### Let the guest choose an operation
 
-A program can declare an ordered set of bit-to-bit imports and mark the signatures that can request them. Admission checks the request site, payload and permission on calls and transfers. `run.context.Dialog.start` copies one 16-byte name per import. Two sites can name the same operation. The [guest example](test/cases/context_requests.zig) changes its second request according to a captured bit and the first reply.
+Declare imports with `Program.replies`, one `.bit` or `.byte` per site. For all-bit programs, `operations` supplies the count instead. Admission checks the request site, bit payload, reply type and permission on calls and transfers. `run.context.Dialog.start` copies one 16-byte name per import. Two sites can use the same name. The [guest example](test/cases/context_requests.zig) changes its second request according to a captured bit and the first reply.
 
 Use one caller per dialog. `pump(&fuel)` pauses, presents a request or returns the final bit. The guest chooses the site and evaluates the payload once. While waiting, another pump returns the same request for free. `reply(request, bit, &fuel)` spends one unit to accept a matching reply. With zero fuel it returns false and the reply remains open. A stale or changed request leaves the current choice intact. Keep the admitted program and allocator alive through `deinit`.
 
-Starting a dialog with imports or forking a trial reserves one generation. Discarding it before its first request releases that reservation, including after `NoSpace`. The first request spends the generation permanently so that old replies stay stale. Each loaded runner has `maxInt(usize) - 1` generations. A start that needs a generation returns `CounterExhausted` when all are reserved or spent.
+Starting a dialog or forking a trial reserves one generation, even with no imports. The first exposed request or handler attachment spends the generation permanently so that old replies and attachments stay distinct. Discarding the run before either event releases the reservation, including after `NoSpace`. Each loaded runner has `maxInt(usize) - 1` generations. A start that needs a generation returns `CounterExhausted` when all are reserved or spent.
 
 These are inert exchanges. The occurrence is local to the loaded runner and grants no permission to send. There is no external dispatch, provider refusal protocol, rebinding or durable recovery on this path. Discarding a private run is always allowed.
 
 ### Handle an operation inside the guest
 
-The [nested handler example](test/cases/context_handlers.zig) installs the same clause twice with different captures. A signature with `performs = true` requires its caller to supply a local bit-to-bit operation. Calls and branch transfers carry that binding. Use `handle` to supply a fresh one to a body. The clause runs with the enclosing binding, so its own `perform` can reach a different recipient. A local handler gives neither the body nor the clause permission to make external requests.
+The [nested handler example](test/cases/context_handlers.zig) installs the same clause twice with different captures. A signature with `performs = true` requires its caller to supply a local operation on a bit. The reply defaults to a bit. Set `perform_result = .byte` for a byte reply. Calls and branch transfers carry that binding. Use `handle` to supply a fresh one to a body. The clause runs with the enclosing binding, so its own `perform` can reach a different recipient. A local handler gives neither the body nor the clause permission to make external requests.
 
-This form has an identity return clause and one deep resumption. The clause can suspend, and its eventual return fills the original `perform` slot once. The body then continues under the same installation. The saved frames stay in place until return or private disposal. The guest cannot store or duplicate this resumption.
+The [linear example](test/cases/context_linear.zig) stores a byte in a cell and another in the outer operation. The caller later chooses whether to use each value or a literal. Nine of the 16 combinations give the pair (42, 37). Four maximal independent sets of prefix and suffix choices cover those nine cases, and every set is necessary. Requiring the guest to perform the outer operation leaves three matches.
+
+The operation clause can suspend. Its eventual return fills the original `perform` slot once. The body then continues under the same installation. The saved frames stay in place until return or private disposal. The guest cannot store or duplicate this resumption.
+
+By default `handle` returns the body result unchanged. To transform it, set `on_return` to an earlier closure slot. The closure receives the body result and supplies the answer of the whole handler. It runs under the enclosing binding, so its operations reach that recipient. Like any other guest call it can suspend. The [return example](test/cases/context_return.zig) checks which handler receives the operation.
 
 ### Try two answers after a single prefix
 
@@ -324,13 +328,39 @@ This copies the private in-memory state, including all allocated cells and closu
 
 ### Change the receiver inside a trial
 
-A `handle` instruction may offer a range of earlier closure slots as `successors`. Each offer costs one unit of the admission operation limit. Like the original clause, each must accept and return a bit and be callable outside this handler. When a repeatable request pauses the body, `trial.forkUnder(allocator, answer, index, capacity)` selects a zero-based offer from the installation visible at that request. An absent or out-of-range choice returns `NoSuccessor`. Ordinary `fork` preserves the current clause.
+Use `dialog.pumpObserved(&fuel)` to see which handler received a local operation. A `performed` event reports the selected clause block, payload and installation identity after entry and before the clause runs. Continue pumping without a reply. Two uses of one installation share its identity. Reinstalling the same closure or forking the trial gives a fresh identity local to this runner. Direct calls emit no such event. Ordinary `pump` passes through these dispatches with the same fuel cost.
 
-The [receiver test](test/cases/context_successors.zig) yields after the same reply, then performs in a nested call and again in its caller. Both reach the selected clause. Its own operations go to the outer handler. A direct call through the old closure still reaches the original code. All final answers agree, so the test checks each request as it happens. This example uses in-memory trials with a fixed identity return clause. Cold restore and general shallow resumptions remain open.
+A `handle` instruction may offer a range of earlier closure slots as `successors`. Each offer costs one unit of the admission operation limit. Each offer must take a bit, return the same type as the original clause and be callable outside this handler. When a repeatable request pauses the body, `trial.forkUnder(allocator, answer, index, capacity)` selects a zero-based offer from the installation visible at that request. An absent or out-of-range choice returns `NoSuccessor`. Ordinary `fork` preserves the current clause.
+
+The [receiver test](test/cases/context_successors.zig) yields after the same reply, then performs in a nested call and again in its caller. Both reach the selected clause. Its own operations go to the outer handler. A direct call through the old closure still reaches the original code. All final answers agree, so the test checks each request as it happens. This example uses in-memory trials with a fixed identity return clause. Cold restore and shallow resumptions with a change of result type remain open.
+
+The [route test](test/cases/context_trial_routes.zig) resumes one captured start under HX and HY. In each of three worlds, one route is unavailable. Each receiver asks about its own route and chooses among X, Y and Z using the state supplied at the yield. The test checks eight in-memory schedules per world, covering both invocation orders and all pairs of state bits. It checks the question itself even when both receivers choose the same route.
+
+The same test compiles a finite suffix for each world. With X or Y unavailable, state zero gives both receivers the same route. State one separates them, so even the final-answer plan needs two distinct ready states. Observing the receiver makes state zero sufficient to tell them apart. Each plan runs all eight schedules twice, once continuously and once with the plan released, readmitted and restored from the saved start between calls. This restoration covers the finite table only. The guest graph still runs in memory.
+
+### Run a trial inside a one-shot caller
+
+`Dialog.startLinear` keeps the whole caller single-use, even at requests marked repeatable. A request can name a `nested` block that takes the bit payload and returns a bit. The block must be closed and cannot require an outside handler. The request cannot also offer a computation or allow capture.
+
+When `request.nested` is set, use `parent.beginNested(request, allocator, capacity)`. This synchronously copies the names into a separate dialog with its own slots, cells, closures and frames. A failed start leaves the parent ready to retry. A successful start parks it until `parent.join(request, child, &fuel)` accepts a finished child or a branch of that child. A single unit of fuel selects its result. Neither restarting the child nor supplying a raw reply can complete the same request.
+
+The [nested trial](test/cases/context_nested.zig) lets a losing branch finish copying after the parent returns. Keep the captured child alive until its last branch is gone. If no branch can finish, discard the parked parent and its children. These dialogs have only private storage and inert requests. External cleanup duties and suspension during cleanup remain open.
+
+### Resume without the current handler
+
+Set `allow_shallow = true` on a handler to let a pending request resume outside it. The body must already fit the enclosing effect permissions. Its raw result must have the same type as the handler answer. These conditions let the caller use either result.
+
+Use `dialog.replyShallow(request, response, &fuel)` for a single reply or `trial.forkShallow(allocator, response, capacity)` for a private branch. Supply a bit with `.{ .value = bit }` or run the offered computation with `.{ .compute = input }`. Both paths skip the visible handler’s return clause and forward remaining operations through the enclosing binding. This also applies inside the offered computation.
+
+The [nested example](test/cases/context_shallow.zig) preserves intervening handlers. A direct reply spends one unit to accept the response. Each later pump step inspects one saved frame until the change is complete. Copies make that change while copying each frame. A refused reply leaves its request open.
+
+Guest blocks can pass unsigned bytes through calls and handlers. Use `byte` for a literal and `bit_at` to read one of its eight bits, starting at the least significant bit. The [resume test](test/cases/context_byte.zig) observes the intermediate result in the caller. Shallow resumption gives the body's 42. Deep resumption gives the return clause's 99.
+
+Check `request.reply_kind` before responding. For a byte site, use `dialog.respond(request, .{ .byte = n }, &fuel)` or `trial.forkReply(allocator, .{ .byte = n }, successor, capacity)`. A null successor keeps the current installation. The same response works with the shallow methods. A type mismatch preserves the request and spends no fuel. In the example, one captured prefix of 101 and two different replies give 111 and 121. The guest instruction `add_bytes` reports `Overflow` if the sum exceeds 255. Discard that branch. The trial remains usable.
 
 ### Compute a reply inside the guest
 
-A request may name an earlier bit-to-bit closure in its `computation` slot. The caller can still supply a bit directly. With `dialog.replyWith(request, input, &fuel)`, one unit of fuel enters the offered closure. Zero fuel or insufficient frame or slot space leaves the request open. After entry the caller cannot reply a second time. The guest can pause inside the computation, and its return value fills the original reply slot.
+A request may name an earlier closure in its `computation` slot. The closure takes a bit and returns the site's declared reply type. The caller can still supply the reply directly. With `dialog.replyWith(request, input, &fuel)`, one unit of fuel enters the offered closure. Zero fuel or insufficient frame or slot space leaves the request open. After entry the caller cannot reply a second time. The guest can pause inside the computation, and its return value fills the original reply slot.
 
 For a captured request, `trial.forkWith(allocator, input, successor, capacity)` first copies the branch, then starts the computation under the chosen handler. Pass `null` to keep the saved handler. If entry runs out of space during a pump, discard that branch and try another. The [computed reply example](test/cases/context_computed.zig) checks the receiving clause and captures again inside it. This supports guest-provided closures and inert requests. Guest exceptions and cleanup during unwinding remain open.
 

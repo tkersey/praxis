@@ -107,7 +107,7 @@ const Storage = struct {
     alloc: Allocator,
     memory: []u8,
     entry: usize,
-    operations: usize,
+    replies: []d.ReplyKind,
     blocks: []d.Block,
 };
 
@@ -133,7 +133,12 @@ pub const CheckedProgram = opaque {
     }
 
     pub fn imports(self: *const CheckedProgram) usize {
-        return self.storage().operations;
+        return self.storage().replies.len;
+    }
+
+    pub fn replyKind(self: *const CheckedProgram, site: usize) ?d.ReplyKind {
+        const replies = self.storage().replies;
+        return if (site < replies.len) replies[site] else null;
     }
 
     pub fn block(self: *const CheckedProgram, index: usize) ?d.Block {
@@ -145,7 +150,9 @@ pub const CheckedProgram = opaque {
         if (source.signatures.len > limits.signatures or source.blocks.len > limits.blocks) {
             return error.TooLarge;
         }
-        if (source.operations > limits.imports) return error.TooLarge;
+        if (source.operations != 0 and source.replies.len != 0) return error.InvalidImports;
+        const import_count = @max(source.operations, source.replies.len);
+        if (import_count > limits.imports) return error.TooLarge;
         if (source.entry >= source.blocks.len) return error.InvalidEntry;
         for (source.signatures) |sig| {
             try valid(source, sig.input);
@@ -178,9 +185,14 @@ pub const CheckedProgram = opaque {
         var owner: []Storage = undefined;
         var blocks: []d.Block = undefined;
         var ops: []d.Op = undefined;
+        var replies: []d.ReplyKind = undefined;
         const memory = try reserve(alloc, .{
-            .{ &owner, 1 }, .{ &blocks, source.blocks.len }, .{ &ops, count },
+            .{ &owner, 1 },
+            .{ &blocks, source.blocks.len },
+            .{ &ops, count },
+            .{ &replies, import_count },
         });
+        if (source.replies.len != 0) @memcpy(replies, source.replies) else @memset(replies, .bit);
         var pos: usize = 0;
         for (blocks, source.blocks) |*dest, b| {
             const body = ops[pos..][0..b.body.len];
@@ -193,7 +205,7 @@ pub const CheckedProgram = opaque {
             .alloc = alloc,
             .memory = memory,
             .entry = source.entry,
-            .operations = source.operations,
+            .replies = replies,
             .blocks = blocks,
         };
         return @ptrCast(&owner[0]);
@@ -228,13 +240,14 @@ pub const CheckedProgram = opaque {
 fn valid(source: d.Program, sort: Sort) !void {
     switch (sort) {
         .function, .binding => |i| if (i >= source.signatures.len) return error.InvalidSignature,
-        .unit, .bit, .cell => {},
+        .unit, .bit, .byte, .cell, .byte_cell => {},
     }
 }
 
 fn contents(location: Sort) !Sort {
     return switch (location) {
         .cell => .bit,
+        .byte_cell => .byte,
         .binding => |i| .{ .function = i },
         else => error.WrongSort,
     };
@@ -264,7 +277,7 @@ const Slots = struct {
         return if (hit.slot == i) hit.sort else null;
     }
 
-    fn earlier(self: *Slots, slot: usize) Sort {
+    fn earlier(self: *Slots, slot: usize) !Sort {
         var i = slot;
         var calls: usize = 0;
         var location: ?bool = null;
@@ -274,7 +287,16 @@ const Slots = struct {
             if (i == 1 and self.block.capture != null) break self.block.capture.?;
             const op = self.block.body[i - self.block.first()];
             switch (op) {
-                .literal, .negate, .both, .xor_bits, .perform, .request => break .bit,
+                .literal, .negate, .both, .xor_bits, .bit_at => break .bit,
+                .byte, .add_bytes => break .byte,
+                .perform => {
+                    const sig = self.program.signatures[self.block.signature];
+                    break replySort(sig.perform_result);
+                },
+                .request => |r| {
+                    const kind = try declaredReply(self.program, r.site);
+                    break replySort(kind);
+                },
                 .write => break .unit,
                 .close => |c| break .{ .function = self.program.blocks[c.block].signature },
                 .copy => |src| i = src,
@@ -286,7 +308,7 @@ const Slots = struct {
                 },
                 .handle => |h| {
                     calls += 1;
-                    i = h.body;
+                    i = h.on_return orelse h.body;
                 },
                 .call => |pair| {
                     calls += 1;
@@ -304,6 +326,7 @@ const Slots = struct {
         const cell = location orelse return sort;
         return switch (sort) {
             .bit, .cell => if (cell) .cell else .bit,
+            .byte, .byte_cell => if (cell) .byte_cell else .byte,
             .function, .binding => |sig| if (cell) .{ .binding = sig } else .{ .function = sig },
             .unit => unreachable,
         };
@@ -313,7 +336,7 @@ const Slots = struct {
 fn at(slots: *Slots, i: usize) !Sort {
     if (i >= slots.len) return error.InvalidSlot;
     if (slots.cached(i)) |known| return known;
-    const sort = slots.earlier(i);
+    const sort = try slots.earlier(i);
     slots.older[i % slots.older.len] = .{ .slot = i, .sort = sort };
     return sort;
 }
@@ -325,6 +348,7 @@ fn require(slots: *Slots, i: usize, sort: Sort) !void {
 fn effects(caller: d.Signature, callee: d.Signature) !void {
     if (callee.requests and !caller.requests) return error.UndeclaredEffect;
     if (callee.performs and !caller.performs) return error.UndeclaredEffect;
+    if (callee.performs and caller.perform_result != callee.perform_result) return error.WrongSort;
 }
 
 fn callable(
@@ -340,19 +364,46 @@ fn callable(
     return signature;
 }
 
-fn checkBitFunction(
+fn replySort(kind: d.ReplyKind) Sort {
+    return switch (kind) {
+        .bit => .bit,
+        .byte => .byte,
+    };
+}
+
+fn replyKindOf(
     source: d.Program,
     slots: *Slots,
     index: usize,
     caller: d.Signature,
-) !void {
+) !d.ReplyKind {
     const clause = try callable(source, slots, index, caller);
-    if (clause.input != .bit or clause.output != .bit) return error.WrongSort;
+    if (clause.input != .bit) return error.WrongSort;
+    return switch (clause.output) {
+        .bit => .bit,
+        .byte => .byte,
+        else => error.WrongSort,
+    };
+}
+
+fn declaredReply(source: d.Program, site: usize) !d.ReplyKind {
+    if (site < source.operations) return .bit;
+    if (site >= source.replies.len) return error.InvalidSite;
+    return source.replies[site];
 }
 
 fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort {
     switch (op) {
         .literal => return .bit,
+        .byte => return .byte,
+        .add_bytes => |pair| {
+            for ([_]usize{ pair[0], pair[1] }) |i| try require(slots, i, .byte);
+            return .byte;
+        },
+        .bit_at => |bit| {
+            try require(slots, bit.value, .byte);
+            return .bit;
+        },
         .copy => |i| return at(slots, i),
         .negate => |i| {
             try require(slots, i, .bit);
@@ -364,6 +415,7 @@ fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort 
         },
         .fresh => |i| return switch (try at(slots, i)) {
             .bit => .cell,
+            .byte => .byte_cell,
             .function => |sig| .{ .binding = sig },
             else => error.WrongSort,
         },
@@ -390,15 +442,9 @@ fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort 
         .perform => |i| {
             if (!caller.performs) return error.UndeclaredEffect;
             try require(slots, i, .bit);
-            return .bit;
+            return replySort(caller.perform_result);
         },
-        .request => |r| {
-            if (!caller.requests) return error.UndeclaredEffect;
-            if (r.site >= source.operations) return error.InvalidSite;
-            try require(slots, r.payload, .bit);
-            if (r.computation) |slot| try checkBitFunction(source, slots, slot, caller);
-            return .bit;
-        },
+        .request => |r| return requestResult(source, slots, r, caller),
     }
 }
 
@@ -408,22 +454,62 @@ fn handle(
     h: @FieldType(d.Op, "handle"),
     caller: d.Signature,
 ) !Sort {
-    try checkBitFunction(source, slots, h.clause, caller);
+    const kind = try replyKindOf(source, slots, h.clause, caller);
     if (h.successors) |range| {
         if (range.first > slots.len or range.count > slots.len - range.first) {
             return error.InvalidSlot;
         }
-        if (slots.distant(slots.len, range.first, range.count)) {
-            slots.distant_offers = true;
-        } else {
-            for (0..range.count) |i| try checkBitFunction(source, slots, range.first + i, caller);
+        // Each list must match its own clause, even inside a longer list.
+        // The sweep below proves the rest of a distant list is homogeneous.
+        const distant = slots.distant(slots.len, range.first, range.count);
+        if (distant) slots.distant_offers = true;
+        for (0..if (distant) 1 else range.count) |i| {
+            if (try replyKindOf(source, slots, range.first + i, caller) != kind) {
+                return error.WrongSort;
+            }
         }
     }
     var inside = caller;
     inside.performs = true;
+    inside.perform_result = kind;
     const body = try callable(source, slots, h.body, inside);
     try require(slots, h.argument, body.input);
+    if (h.allow_shallow) try effects(caller, body);
+    if (h.on_return) |slot| {
+        const finish = try callable(source, slots, slot, caller);
+        if (!std.meta.eql(finish.input, body.output)) return error.WrongSort;
+        if (h.allow_shallow and !std.meta.eql(finish.output, body.output)) {
+            return error.WrongSort;
+        }
+        return finish.output;
+    }
     return body.output;
+}
+
+fn requestResult(
+    source: d.Program,
+    slots: *Slots,
+    r: @FieldType(d.Op, "request"),
+    caller: d.Signature,
+) !Sort {
+    if (!caller.requests) return error.UndeclaredEffect;
+    const reply = try declaredReply(source, r.site);
+    try require(slots, r.payload, .bit);
+    if (r.nested) |index| {
+        if (r.repeatable or r.computation != null) return error.InvalidNested;
+        if (index >= source.blocks.len) return error.InvalidTarget;
+        const child = source.blocks[index];
+        if (child.capture != null) return error.InvalidCapture;
+        const sig = source.signatures[child.signature];
+        if (sig.performs) return error.UndeclaredEffect;
+        if (sig.input != .bit or sig.output != .bit or reply != .bit) {
+            return error.WrongSort;
+        }
+    }
+    if (r.computation) |slot| {
+        if (try replyKindOf(source, slots, slot, caller) != reply) return error.WrongSort;
+    }
+    return replySort(reply);
 }
 
 // Check lists directly until following references costs a block scan.
@@ -437,15 +523,18 @@ fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
         if (op != .handle) continue;
         const range = op.handle.successors orelse continue;
         if (!slots.distant(position, range.first, range.count)) continue;
+        const end = range.first + range.count;
+        if (cursor >= end) continue;
+        const kind = try replyKindOf(source, slots, range.first, caller);
         var i = @max(cursor, range.first);
-        while (i < range.first + range.count) {
+        while (i < end) {
             if (slots.walk_left == 0) {
                 cursor = try checkNext(source, slots, caller, cursor);
                 slots.walk_left = slots.len;
                 i = @max(i, cursor);
                 continue;
             }
-            try checkBitFunction(source, slots, i, caller);
+            if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
             i += 1;
         }
     }
@@ -467,6 +556,10 @@ fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usiz
         end = limit;
     }
     std.debug.assert(end > cursor and end <= slots.len);
-    for (@max(first, cursor)..end) |i| try checkBitFunction(source, slots, i, caller);
+    // If this list overlaps the prefix, its first member binds the new tail.
+    const kind = try replyKindOf(source, slots, first, caller);
+    for (@max(first, cursor)..end) |i| {
+        if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
+    }
     return end;
 }
