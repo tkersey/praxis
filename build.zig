@@ -400,6 +400,10 @@ fn addTestSuites(
     for ([_]*Build.Step{ kernel, boundary, lineage }) |s| s.dependOn(reference);
     const context = b.step("test-context", "Check finite witnesses for retained context");
     context.dependOn(reference);
+    const guest = createModule(b, "src/run/guest.zig", target, optimize);
+    guest.addImport("praxis_data", mods.data);
+    guest.addImport("check", mods.check);
+    runTests(b, context, guest);
     const fixture_test = b.addTest(.{
         .root_module = createModule(b, "apps/fixture.zig", target, optimize),
     });
@@ -478,6 +482,11 @@ fn registerCaseSuites(
         .{ context, "context_routes" },
         .{ context, "context_word" },
         .{ context, "context_natural" },
+        .{ context, "context_calls" },
+        .{ context, "context_admission" },
+        .{ context, "context_requests" },
+        .{ context, "context_replies" },
+        .{ context, "context_cycles" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {

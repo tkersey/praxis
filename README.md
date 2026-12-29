@@ -278,6 +278,36 @@ Run `zig build test-round` to compare a literal oracle, an independent full-hist
 
 Call `cursor.pump(&fuel)` until it returns a slice. Each unit processes one input limb or appends one carry limb. Either operation on zero costs one unit. A null result means the same cursor has more work. Keep the input stable and the scratch buffer private until completion. The result borrows scratch. On `ShortOutput`, the original value is intact and a new cursor can retry with more storage. These pauses are internal to the arithmetic operation.
 
+### Call a closure after its creator returns
+
+The [two-call example](test/cases/context_calls.zig) builds ordinary blocks with `data.context.calls`. A factory returns a closure over a private cell. Calling the closure through an alias sees the first call’s write. Calling the factory again gives a separate cell.
+
+A [callback cell](test/cases/context_cycles.zig) holds a closure of a particular signature. Use `fresh` with a closure, then `read` once to save that callback or just before each call to select the current one. Writing a replacement through any alias leaves saved callbacks and suspended calls intact. A callback can capture its own cell. The run retains each cell and closure once, including cycles, and reserves one value per cell.
+
+Pass a closed `Program` to `check.context.CheckedProgram.admit`. It checks every block, including unused and recursive targets, and owns a copy of the admitted instructions. Signature indices belong to this program. Each block receives one argument, an optional capture and one new slot per instruction. A true branch passes the result and capture to another block in the same frame. A false or absent branch returns to the caller.
+
+Use `run.context.Guest.start` with the admitted program, a Boolean input and capacities for frames, value slots, closures and cells. Keep the program alive until all its guests are gone. Admission, allocation and disposal are synchronous. Each `pump(&fuel)` charges one unit per attempted instruction, transfer or return. It returns `null` while paused and the final bit once. A call reserves the callee’s slots alongside its caller’s. Returning releases those slots. Cells and closures live until `deinit`. On `NoSpace`, discard the private run and restart with larger capacities.
+
+This path executes the literal blocks in memory. It has no external effects, portable encoding, host callbacks or specialization. Discarding a suspended run needs no outside cleanup.
+
+The checked program and each guest need one contiguous allocation apiece. Admission checks slot types before reserving storage. It keeps a bounded cache per block and follows earlier instructions on a miss. Repeated distant references can take quadratic time in the block length. Keep the source and bindings stable until the call returns, including during allocator callbacks. Each reservation, including padding, is limited to `maxInt(usize) / 4` bytes to leave room for allocator growth. Larger requests return `OutOfMemory`. Zig 0.17.1 checks ownership on release and resize using the end address of the entire single-threaded fixed buffer. If that address does not fit in `usize`, Praxis returns `OutOfMemory` before reserving through it, directly or as the child of an arena. For a thread-safe fixed buffer, the reservation plus the buffer length must also fit in `usize` because another allocation can advance the cursor.
+
+When sharing a fixed buffer, serialize allocations and release guests in reverse order before releasing the program. Each release restores the previous buffer position, including any padding. A failed admission or start leaves the buffer at its original position.
+
+Give Praxis exclusive access to a direct Zig 0.17.1 `ArenaAllocator` during admission and startup, including through any allocator callbacks. A malformed program or insufficient entry capacity fails before touching the arena. Praxis first checks for room in the current node and tries to grow it in place. If needed, it reuses a spare node or asks the backing allocator for a new one. Only then does it advance the cursor. A failed reservation leaves the space available for a smaller request. Successful allocations follow the arena’s usual release rules. Keep the arena alive until all programs and runs using it are released.
+
+Other allocators, including wrappers and arena backing allocators, must handle the sizes passed to them and remain usable after `OutOfMemory`. A wrapper that hides an arena must provide its own recovery guarantee.
+
+### Let the guest choose an operation
+
+A program can declare an ordered set of bit-to-bit imports and mark the signatures that can request them. Admission checks the request site, payload and permission on calls and transfers. `run.context.Dialog.start` copies one 16-byte name per import. Two sites can name the same operation. The [guest example](test/cases/context_requests.zig) changes its second request according to a captured bit and the first reply.
+
+Use one caller per dialog. `pump(&fuel)` pauses, presents a request or returns the final bit. The guest chooses the site and evaluates the payload once. While waiting, another pump returns the same request for free. `reply(request, bit, &fuel)` spends one unit to accept a matching reply. With zero fuel it returns false and the reply remains open. A stale or changed request leaves the current choice intact. Keep the admitted program and allocator alive through `deinit`.
+
+Starting a dialog with imports reserves one generation. Discarding it before its first request releases that reservation, including after `NoSpace`. The first request spends the generation permanently so that old replies stay stale. Each loaded runner has `maxInt(usize) - 1` generations. A start that needs a generation returns `CounterExhausted` when all are reserved or spent.
+
+These are inert exchanges. The occurrence is local to the loaded runner and grants no permission to send. There is no external dispatch, provider refusal protocol, rebinding or durable recovery on this path. Discarding a private run is always allowed.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

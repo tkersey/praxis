@@ -1,0 +1,349 @@
+const std = @import("std");
+const d = @import("praxis_data").context.calls;
+const Allocator = std.mem.Allocator;
+const Sort = d.Sort;
+const Fixed = std.heap.FixedBufferAllocator;
+const Arena = std.heap.ArenaAllocator;
+
+fn fixedCursor(alloc: Allocator) Allocator.Error!usize {
+    var empty = Fixed.init(&.{});
+    const request = alloc.vtable.alloc;
+    if (request != Fixed.alloc and request != empty.threadSafeAllocator().vtable.alloc) return 0;
+    const space: *Fixed = @ptrCast(@alignCast(alloc.ptr));
+    if (request != Fixed.alloc) return space.buffer.len;
+    // Fixed.free and Fixed.resize check ownership using the end of the entire buffer.
+    if (space.buffer.len > std.math.maxInt(usize) - @intFromPtr(space.buffer.ptr)) {
+        return error.OutOfMemory;
+    }
+    return space.end_index;
+}
+
+const Node = std.meta.Child(std.meta.Child(@FieldType(Arena.State, "used_list")));
+
+fn extend(child: Allocator, cursor: usize, node: *Node, mark: usize, bytes: usize) bool {
+    const old: usize = @bitCast(node.size);
+    const end = @sizeOf(Node) + @as(u128, mark) + bytes;
+    if (end <= old) return true;
+    const size = std.math.cast(usize, std.mem.alignForward(u128, end, 2)) orelse return false;
+    if (child.vtable.alloc == Fixed.alloc) {
+        if (size - old > std.math.maxInt(usize) - cursor) return false;
+    }
+    const memory: [*]u8 = @ptrCast(node);
+    if (!child.rawResize(memory[0..old], .of(Node), size, @returnAddress())) return false;
+    node.size = @bitCast(size);
+    return true;
+}
+
+fn acquire(arena: *Arena, cursor: usize, bytes: usize) Allocator.Error!*Node {
+    const child = arena.child_allocator;
+    var link = &arena.state.free_list;
+    while (link.*) |node| : (link = &node.next) {
+        if (extend(child, cursor, node, 0, bytes)) {
+            link.* = node.next;
+            return node;
+        }
+    }
+    const size = std.mem.alignForward(usize, @sizeOf(Node) + bytes, 2);
+    const padding = if (child.vtable.alloc == Fixed.alloc) blk: {
+        const fixed: *Fixed = @ptrCast(@alignCast(child.ptr));
+        if (size > fixed.buffer.len - cursor) return error.OutOfMemory;
+        break :blk std.mem.alignPointerOffset(fixed.buffer.ptr + cursor, @alignOf(Node)) orelse
+            return error.OutOfMemory;
+    } else @alignOf(Node) - 1;
+    if (size + padding > std.math.maxInt(usize) - cursor) return error.OutOfMemory;
+    const ptr = child.rawAlloc(size, .of(Node), @returnAddress()) orelse return error.OutOfMemory;
+    const node: *Node = @ptrCast(@alignCast(ptr));
+    node.size = @bitCast(size);
+    return node;
+}
+
+fn arenaBytes(arena: *Arena, bytes: usize) Allocator.Error![]u8 {
+    const child = arena.child_allocator;
+    const cursor = try fixedCursor(child);
+    const head = arena.state.used_list;
+    if (head == null or !extend(child, cursor, head.?, head.?.end_index, bytes)) {
+        const node = try acquire(arena, cursor, bytes);
+        node.end_index = 0;
+        node.next = head;
+        arena.state.used_list = node;
+    }
+    return arena.allocator().alloc(u8, bytes);
+}
+
+fn allocate(alloc: Allocator, bytes: usize) Allocator.Error![]u8 {
+    const max = std.math.maxInt(usize);
+    if (bytes == 0) return alloc.alloc(u8, 0);
+    if (bytes > max / 4) return error.OutOfMemory;
+    var empty = Arena.init(alloc);
+    if (alloc.vtable.alloc == empty.allocator().vtable.alloc) {
+        return arenaBytes(@ptrCast(@alignCast(alloc.ptr)), bytes);
+    }
+    if (bytes > max - try fixedCursor(alloc)) return error.OutOfMemory;
+    return alloc.alloc(u8, bytes);
+}
+
+pub fn reserve(alloc: Allocator, slices: anytype) ![]u8 {
+    comptime var alignment = @alignOf(std.meta.Child(@TypeOf(slices[0][0].*)));
+    var bytes: usize = alignment - 1;
+    inline for (slices) |part| {
+        const T = std.meta.Child(@TypeOf(part[0].*));
+        if (@alignOf(T) > alignment) @compileError("reserve in descending alignment order");
+        alignment = @alignOf(T);
+        const size = std.math.mul(usize, @sizeOf(T), part[1]) catch return error.OutOfMemory;
+        bytes = std.math.add(usize, bytes, size) catch return error.OutOfMemory;
+    }
+    const memory = try allocate(alloc, bytes);
+    errdefer alloc.free(memory);
+    var space = Fixed.init(memory);
+    inline for (slices) |part| {
+        const T = std.meta.Child(@TypeOf(part[0].*));
+        part[0].* = try space.allocator().alloc(T, part[1]);
+    }
+    return memory;
+}
+
+const Storage = struct {
+    alloc: Allocator,
+    memory: []u8,
+    entry: usize,
+    operations: usize,
+    blocks: []d.Block,
+};
+
+pub const Limits = struct {
+    signatures: usize = 1 << 20,
+    blocks: usize = 1 << 20,
+    operations: usize = 1 << 22,
+    imports: usize = 1 << 20,
+};
+
+pub const CheckedProgram = opaque {
+    fn storage(self: *const CheckedProgram) *const Storage {
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub fn deinit(self: *const CheckedProgram) void {
+        const s = self.storage();
+        s.alloc.free(s.memory);
+    }
+
+    pub fn entry(self: *const CheckedProgram) usize {
+        return self.storage().entry;
+    }
+
+    pub fn imports(self: *const CheckedProgram) usize {
+        return self.storage().operations;
+    }
+
+    pub fn block(self: *const CheckedProgram, index: usize) ?d.Block {
+        const blocks = self.storage().blocks;
+        return if (index < blocks.len) blocks[index] else null;
+    }
+
+    pub fn admit(alloc: Allocator, source: d.Program, limits: Limits) !*const CheckedProgram {
+        if (source.signatures.len > limits.signatures or source.blocks.len > limits.blocks) {
+            return error.TooLarge;
+        }
+        if (source.operations > limits.imports) return error.TooLarge;
+        if (source.entry >= source.blocks.len) return error.InvalidEntry;
+        for (source.signatures) |sig| {
+            try valid(source, sig.input);
+            try valid(source, sig.output);
+        }
+        var count: usize = 0;
+        for (source.blocks) |b| {
+            if (b.signature >= source.signatures.len) return error.InvalidSignature;
+            if (b.capture) |sort| try valid(source, sort);
+            if (b.body.len > limits.operations - count) return error.TooLarge;
+            count += b.body.len;
+            _ = std.math.add(usize, b.first(), b.body.len) catch return error.TooLarge;
+        }
+        const root = source.blocks[source.entry];
+        const sig = source.signatures[root.signature];
+        if (root.capture != null or sig.input != .bit or sig.output != .bit) {
+            return error.InvalidEntry;
+        }
+
+        try checkBlocks(source);
+        var owner: []Storage = undefined;
+        var blocks: []d.Block = undefined;
+        var ops: []d.Op = undefined;
+        const memory = try reserve(alloc, .{
+            .{ &owner, 1 }, .{ &blocks, source.blocks.len }, .{ &ops, count },
+        });
+        var pos: usize = 0;
+        for (blocks, source.blocks) |*dest, b| {
+            const body = ops[pos..][0..b.body.len];
+            @memcpy(body, b.body);
+            dest.* = b;
+            dest.body = body;
+            pos += body.len;
+        }
+        owner[0] = .{
+            .alloc = alloc,
+            .memory = memory,
+            .entry = source.entry,
+            .operations = source.operations,
+            .blocks = blocks,
+        };
+        return @ptrCast(&owner[0]);
+    }
+
+    fn checkBlocks(source: d.Program) !void {
+        for (source.blocks) |b| {
+            const signature = source.signatures[b.signature];
+            var slots: Slots = .{ .program = source, .block = b };
+            slots.append(signature.input);
+            if (b.capture) |sort| slots.append(sort);
+            for (b.body) |op| slots.append(try infer(source, &slots, op, signature.requests));
+            try require(&slots, b.result, signature.output);
+            if (b.branch) |edge| {
+                try require(&slots, edge.when, .bit);
+                if (edge.target >= source.blocks.len) return error.InvalidTarget;
+                const target = source.blocks[edge.target];
+                if (!std.meta.eql(target.capture, b.capture)) return error.InvalidCapture;
+                const next = source.signatures[target.signature];
+                if (next.requests and !signature.requests) return error.UndeclaredEffect;
+                if (!std.meta.eql(next.input, signature.output) or
+                    !std.meta.eql(next.output, signature.output))
+                {
+                    return error.WrongSort;
+                }
+            }
+        }
+    }
+};
+
+fn valid(source: d.Program, sort: Sort) !void {
+    switch (sort) {
+        .function, .binding => |i| if (i >= source.signatures.len) return error.InvalidSignature,
+        .unit, .bit, .cell => {},
+    }
+}
+
+fn contents(location: Sort) !Sort {
+    return switch (location) {
+        .cell => .bit,
+        .binding => |i| .{ .function = i },
+        else => error.WrongSort,
+    };
+}
+
+const Slots = struct {
+    program: d.Program,
+    block: d.Block,
+    len: usize = 0,
+    recent: [192]Sort = undefined,
+    older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
+
+    fn append(self: *Slots, sort: Sort) void {
+        self.recent[self.len % self.recent.len] = sort;
+        self.len += 1;
+    }
+
+    fn cached(self: *const Slots, i: usize) ?Sort {
+        if (self.len - i <= self.recent.len) return self.recent[i % self.recent.len];
+        const hit = self.older[i % self.older.len] orelse return null;
+        return if (hit.slot == i) hit.sort else null;
+    }
+
+    fn earlier(self: *const Slots, slot: usize) Sort {
+        var i = slot;
+        var calls: usize = 0;
+        var location: ?bool = null;
+        var sort: Sort = while (i != 0) {
+            if (self.cached(i)) |known| break known;
+            if (i == 1 and self.block.capture != null) break self.block.capture.?;
+            const op = self.block.body[i - self.block.first()];
+            switch (op) {
+                .literal, .negate, .both, .xor_bits, .request => break .bit,
+                .write => break .unit,
+                .close => |c| break .{ .function = self.program.blocks[c.block].signature },
+                .copy => |src| i = src,
+                .fresh, .read => |src| {
+                    if (calls == 0 and location == null) {
+                        location = op == .fresh;
+                    }
+                    i = src;
+                },
+                .call => |pair| {
+                    calls += 1;
+                    i = pair[0];
+                },
+            }
+        } else self.program.signatures[self.block.signature].input;
+        while (calls != 0) : (calls -= 1) {
+            const sig = switch (sort) {
+                .binding, .function => |sig| sig,
+                else => unreachable,
+            };
+            sort = self.program.signatures[sig].output;
+        }
+        const cell = location orelse return sort;
+        return switch (sort) {
+            .bit, .cell => if (cell) .cell else .bit,
+            .function, .binding => |sig| if (cell) .{ .binding = sig } else .{ .function = sig },
+            .unit => unreachable,
+        };
+    }
+};
+
+fn at(slots: *Slots, i: usize) !Sort {
+    if (i >= slots.len) return error.InvalidSlot;
+    if (slots.cached(i)) |known| return known;
+    const sort = slots.earlier(i);
+    slots.older[i % slots.older.len] = .{ .slot = i, .sort = sort };
+    return sort;
+}
+
+fn require(slots: *Slots, i: usize, sort: Sort) !void {
+    if (!std.meta.eql(try at(slots, i), sort)) return error.WrongSort;
+}
+
+fn infer(source: d.Program, slots: *Slots, op: d.Op, requests: bool) !Sort {
+    switch (op) {
+        .literal => return .bit,
+        .copy => |i| return at(slots, i),
+        .negate => |i| {
+            try require(slots, i, .bit);
+            return .bit;
+        },
+        .both, .xor_bits => |pair| {
+            for ([_]usize{ pair[0], pair[1] }) |i| try require(slots, i, .bit);
+            return .bit;
+        },
+        .fresh => |i| return switch (try at(slots, i)) {
+            .bit => .cell,
+            .function => |sig| .{ .binding = sig },
+            else => error.WrongSort,
+        },
+        .read => |i| return contents(try at(slots, i)),
+        .write => |pair| {
+            const location = try at(slots, pair[0]);
+            try require(slots, pair[1], try contents(location));
+            return .unit;
+        },
+        .close => |closure| {
+            if (closure.block >= source.blocks.len) return error.InvalidTarget;
+            const target = source.blocks[closure.block];
+            if (target.capture) |sort| {
+                try require(slots, closure.capture orelse return error.InvalidCapture, sort);
+            } else if (closure.capture != null) return error.InvalidCapture;
+            return .{ .function = target.signature };
+        },
+        .call => |pair| {
+            const callee = try at(slots, pair[0]);
+            if (callee != .function) return error.WrongSort;
+            const signature = source.signatures[callee.function];
+            if (signature.requests and !requests) return error.UndeclaredEffect;
+            try require(slots, pair[1], signature.input);
+            return signature.output;
+        },
+        .request => |r| {
+            if (!requests) return error.UndeclaredEffect;
+            if (r.site >= source.operations) return error.InvalidSite;
+            try require(slots, r.payload, .bit);
+            return .bit;
+        },
+    }
+}
