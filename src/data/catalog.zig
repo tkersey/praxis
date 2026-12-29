@@ -27,6 +27,138 @@ pub const Kind = enum(u16) {
 };
 
 pub const finite_profile: u16 = 1;
+pub const open_profile: u16 = 2;
+
+// The source-facing API uses host indices. The literal record carries local
+// IDs. The declaration order of these operands is their wire order.
+pub const SignatureId = enum(u32) { _ };
+pub const BlockId = enum(u32) { _ };
+pub const ImportId = enum(u32) { _ };
+pub const SlotId = enum(u32) { _ };
+
+pub const CallClose = struct { block: BlockId, capture: ?SlotId };
+pub const CallBranch = struct { when: SlotId, target: BlockId };
+pub const CallSpan = struct { first: SlotId, count: u32 };
+pub const CallHandle = struct {
+    body: SlotId,
+    argument: SlotId,
+    clause: SlotId,
+    on_return: ?SlotId,
+    allow_shallow: bool,
+    successors: ?CallSpan,
+};
+pub const CallRequest = struct {
+    site: ImportId,
+    payload: SlotId,
+    repeatable: bool,
+    computation: ?SlotId,
+    nested: ?BlockId,
+};
+
+pub const literal_source = .{
+    "profile:u16",
+    "signatures:vec(Signature)",
+    "replies:vec(CallReply)",
+    "blocks:vec(Block)",
+    "entry:u32",
+};
+pub const CallReply = enum(u16) { bit = 1, byte = 2 };
+pub const CallBody = enum(u16) { literal = 1 };
+
+pub const literal_rules = .{ "profile:u16", "rules:remaining_bytes" };
+pub const literal_runtime = .{
+    "profile:u16",
+    "binding:[32]u8",
+    "rules:(kind:u16,version:u16,profile:u16,digest:[32]u8)",
+    "nominal_types:empty_vec",
+    "interfaces:vec(Signature)",
+    "imports:vec(CallReply)",
+    "constants:empty_vec",
+    "blocks:vec(Block)",
+    "handlers:empty_vec",
+    "variants:vec(CallBody)",
+    "entries:vec(block:u32)",
+    "exits:empty_vec",
+    "support:vec(u8)",
+    "roots:vec(block:u32)",
+};
+
+/// The final slot must fit even when the exclusive end would overflow.
+pub fn checkLocalSlots(first: usize, count: usize) error{IndexTooLarge}!void {
+    const last = @import("std").math.maxInt(u32);
+    if (first > last or (count != 0 and count - 1 > last - first))
+        return error.IndexTooLarge;
+}
+
+// The source and runtime share these fields. Vectors begin with a u64 length.
+// An option has a 0 or 1 byte before its possible payload. A successor span
+// refers to local slots and carries no inline elements. Both fields are u32.
+pub const literal_signature = .{
+    "input:CallSort",
+    "output:CallSort",
+    "requests:bool",
+    "performs:bool",
+    "perform_result:CallReply",
+};
+pub const literal_block = .{
+    "signature:u32",
+    "capture:?CallSort",
+    "body:vec(CallOp)",
+    "result:u32",
+    "branch:?(when:u32,target:u32)",
+};
+// Each u16 tag precedes its payload. Function values and their cells name a signature.
+pub const literal_calls = .{
+    "function:(signature:u32)",
+    "binding:(signature:u32)",
+    "literal:(bit:bool)",
+    "byte:(value:u8)",
+    "add_bytes:(left:u32,right:u32)",
+    "bit_at:(value:u32,index:u8)",
+    "copy:(value:u32)",
+    "negate:(value:u32)",
+    "both:(left:u32,right:u32)",
+    "xor_bits:(left:u32,right:u32)",
+    "fresh:(value:u32)",
+    "read:(cell:u32)",
+    "write:(cell:u32,value:u32)",
+    "close:(block:u32,capture:?u32)",
+    "call:(function:u32,argument:u32)",
+    "handle:(body:u32,argument:u32,clause:u32,on_return:?u32,allow_shallow:bool," ++
+        "successors:?(first:u32,count:u32))",
+    "perform:(payload:u32)",
+    "request:(site:u32,payload:u32,repeatable:bool,computation:?u32,nested:?u32)",
+    "request_performer:(site:u32,payload:u32,repeatable:true,computation:?u32,nested:?u32)",
+};
+pub const CallSort = enum(u16) {
+    unit = 1,
+    bit = 2,
+    byte = 3,
+    cell = 4,
+    byte_cell = 5,
+    function = 6,
+    binding = 7,
+};
+pub const CallOp = enum(u16) {
+    literal = 1,
+    byte = 2,
+    add_bytes = 3,
+    bit_at = 4,
+    copy = 5,
+    negate = 6,
+    both = 7,
+    xor_bits = 8,
+    fresh = 9,
+    read = 10,
+    write = 11,
+    close = 12,
+    call = 13,
+    handle = 14,
+    perform = 15,
+    request = 16,
+    request_performer = 17,
+};
+
 pub const header = .{ "PRAX", "version:u16", "kind:u16", "body_bytes:u64", "digest:[32]u8" };
 pub const runtime_v1 = .{
     "profile:u16",

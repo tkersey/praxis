@@ -1,7 +1,10 @@
 const std = @import("std");
+const catalog = @import("praxis_data").catalog;
 const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 const Sort = d.Sort;
+const literal = @import("guest_source.zig");
+const Identity = @import("root.zig").Identity;
 
 const Fixed = std.heap.FixedBufferAllocator;
 const Arena = std.heap.ArenaAllocator;
@@ -71,10 +74,12 @@ fn arenaBytes(arena: *Arena, bytes: usize) Allocator.Error![]u8 {
     return arena.allocator().alloc(u8, bytes);
 }
 
+const max_reservation = std.math.maxInt(usize) / 4;
+
 fn allocate(alloc: Allocator, bytes: usize) Allocator.Error![]u8 {
     const max = std.math.maxInt(usize);
     if (bytes == 0) return alloc.alloc(u8, 0);
-    if (bytes > max / 4) return error.OutOfMemory;
+    if (bytes > max_reservation) return error.OutOfMemory;
     var empty = Arena.init(alloc);
     if (alloc.vtable.alloc == empty.allocator().vtable.alloc) {
         return arenaBytes(@ptrCast(@alignCast(alloc.ptr)), bytes);
@@ -110,6 +115,7 @@ const Storage = struct {
     import_count: usize,
     replies: ?[*]const d.ReplyKind,
     blocks: []d.Block,
+    evidence: union(enum) { none, bound: [32]u8, issued: []const u8 },
 };
 
 pub const Limits = struct {
@@ -120,6 +126,9 @@ pub const Limits = struct {
 };
 
 pub const CheckedProgram = opaque {
+    pub const Contract = literal.Contract;
+    pub const Runtime = struct { bytes: []const u8, identity: Identity };
+
     fn storage(self: *const CheckedProgram) *const Storage {
         return @ptrCast(@alignCast(self));
     }
@@ -149,6 +158,55 @@ pub const CheckedProgram = opaque {
     }
 
     pub fn admit(alloc: Allocator, source: d.Program, limits: Limits) !*const CheckedProgram {
+        return init(alloc, source, limits, .plain, {});
+    }
+
+    pub fn admitBound(
+        alloc: Allocator,
+        source: d.Program,
+        limits: Limits,
+        contract: Contract,
+    ) !*const CheckedProgram {
+        return init(alloc, source, limits, .bound, contract);
+    }
+
+    pub fn binding(self: *const CheckedProgram) ?[32]u8 {
+        return switch (self.storage().evidence) {
+            .none => null,
+            .bound => |id| id,
+            .issued => |bytes| literal.identity(bytes).binding,
+        };
+    }
+
+    pub fn issueRuntime(
+        alloc: Allocator,
+        source: d.Program,
+        limits: Limits,
+        contract: Contract,
+        max_bytes: usize,
+    ) !*const CheckedProgram {
+        return init(alloc, source, limits, .issued, .{
+            .contract = contract,
+            .max_bytes = max_bytes,
+        });
+    }
+
+    pub fn runtime(self: *const CheckedProgram) ?Runtime {
+        const evidence = self.storage().evidence;
+        if (evidence != .issued) return null;
+        const bytes = evidence.issued;
+        return .{ .bytes = bytes, .identity = literal.identity(bytes) };
+    }
+
+    pub fn verifyRuntime(self: *const CheckedProgram, bytes: []const u8, expected: Identity) !void {
+        const image = self.runtime() orelse return error.NoRuntime;
+        if (!expected.eql(image.identity) or !std.mem.eql(u8, bytes, image.bytes))
+            return error.IdentityMismatch;
+    }
+
+    const Layout = struct { ops: usize, replies: usize };
+
+    fn validate(source: d.Program, limits: Limits, comptime literal_profile: bool) !Layout {
         if (source.signatures.len > limits.signatures or source.blocks.len > limits.blocks) {
             return error.TooLarge;
         }
@@ -166,14 +224,18 @@ pub const CheckedProgram = opaque {
             if (b.signature >= source.signatures.len) return error.InvalidSignature;
             if (b.capture) |sort| try valid(source, sort);
             if (b.body.len > remaining) return error.TooLarge;
+            if (literal_profile) try catalog.checkLocalSlots(b.first(), b.body.len);
             remaining -= b.body.len;
+            count += b.body.len;
+            if (literal_profile and count > max_reservation / @sizeOf(d.Op)) {
+                return error.OutOfMemory;
+            }
             for (b.body) |op| {
                 if (op != .handle) continue;
                 const range = op.handle.successors orelse continue;
                 if (range.count > remaining) return error.TooLarge;
                 remaining -= range.count;
             }
-            count += b.body.len;
             _ = std.math.add(usize, b.first(), b.body.len) catch return error.TooLarge;
         }
         const root = source.blocks[source.entry];
@@ -182,8 +244,40 @@ pub const CheckedProgram = opaque {
             return error.InvalidEntry;
         }
         if (sig.performs) return error.UndeclaredEffect;
-
         try checkBlocks(source);
+        return .{ .ops = count, .replies = import_count };
+    }
+
+    fn init(
+        alloc: Allocator,
+        source: d.Program,
+        limits: Limits,
+        comptime mode: enum { plain, bound, issued },
+        options: switch (mode) {
+            .plain => void,
+            .bound => Contract,
+            .issued => struct { contract: Contract, max_bytes: usize },
+        },
+    ) !*const CheckedProgram {
+        const layout = try validate(source, limits, mode != .plain);
+        const overhead = if (mode == .bound) @sizeOf(Storage) else 0;
+        if (mode != .plain and layout.replies > max_reservation - overhead) {
+            return error.OutOfMemory;
+        }
+        // Binding alone reserves the expanded count before hashing. When issuing,
+        // the image already reserves space for every import.
+        const stored = if (mode == .bound) layout.replies else source.replies.len;
+        const image_len = if (mode == .issued)
+            try literal.runtimeSize(source, options.contract, options.max_bytes)
+        else
+            0;
+        const contract = switch (mode) {
+            .plain => {},
+            .bound => options,
+            .issued => options.contract,
+        };
+        if (mode != .plain) _ = try literal.sourceSize(source, contract);
+        var image: []u8 = undefined;
         var owner: []Storage = undefined;
         var blocks: []d.Block = undefined;
         var ops: []d.Op = undefined;
@@ -191,10 +285,12 @@ pub const CheckedProgram = opaque {
         const memory = try reserve(alloc, .{
             .{ &owner, 1 },
             .{ &blocks, source.blocks.len },
-            .{ &ops, count },
-            .{ &replies, source.replies.len },
+            .{ &ops, layout.ops },
+            .{ &replies, stored },
+            .{ &image, image_len },
         });
-        @memcpy(replies, source.replies);
+        errdefer alloc.free(memory);
+        if (source.replies.len != 0) @memcpy(replies, source.replies) else @memset(replies, .bit);
         var pos: usize = 0;
         for (blocks, source.blocks) |*dest, b| {
             const body = ops[pos..][0..b.body.len];
@@ -207,10 +303,18 @@ pub const CheckedProgram = opaque {
             .alloc = alloc,
             .memory = memory,
             .entry = source.entry,
-            .import_count = import_count,
+            .import_count = layout.replies,
             .replies = if (replies.len == 0) null else replies.ptr,
             .blocks = blocks,
+            .evidence = .none,
         };
+        if (mode != .plain) {
+            const id = try literal.bind(source, contract);
+            owner[0].evidence = if (mode == .bound)
+                .{ .bound = id }
+            else
+                .{ .issued = try literal.emit(image, source, id, contract) };
+        }
         return @ptrCast(&owner[0]);
     }
 
