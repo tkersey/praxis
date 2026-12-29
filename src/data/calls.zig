@@ -37,6 +37,7 @@ pub const Op = union(enum) {
         site: usize,
         payload: Slot,
         repeatable: bool = false,
+        successor_target: enum { ambient, performer } = .ambient,
         computation: ?Slot = null,
         nested: ?usize = null,
     },

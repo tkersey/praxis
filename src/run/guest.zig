@@ -644,8 +644,18 @@ pub const Dialog = opaque {
 
         fn select(self: *const Trial, successor: usize) !Run.Copy.Replacement {
             const source: *const Run = @ptrCast(@alignCast(self));
-            const index = source.frames[source.depth - 1].installation orelse
-                return error.NoSuccessor;
+            const waiting = &source.frames[source.depth - 1];
+            const request = waiting.block.body[waiting.pc].request;
+            const target = switch (request.successor_target) {
+                .ambient => waiting,
+                .performer => blk: {
+                    if (source.depth < 2) return error.NoSuccessor;
+                    const caller = &source.frames[source.depth - 2];
+                    if (caller.block.body[caller.pc] != .perform) return error.NoSuccessor;
+                    break :blk caller;
+                },
+            };
+            const index = target.installation orelse return error.NoSuccessor;
             const owner = source.frames[index];
             const range = owner.block.body[owner.pc].handle.successors orelse
                 return error.NoSuccessor;

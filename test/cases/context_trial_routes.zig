@@ -21,12 +21,12 @@ const choices = [3][2][2]Route{
 };
 
 const Trace = struct {
-    seen: [2 + choices.len * 8 * 2 * 3 + 1]@FieldType(Dialog.Request, "occurrence") = undefined,
+    seen: [2 + choices.len * 8 * 2 * 3 + 2]@FieldType(Dialog.Request, "occurrence") = undefined,
     count: usize = 0,
-    receivers: [choices.len * 8 * 2 + 1]Dialog.Attachment = undefined,
+    receivers: [choices.len * 8 * 2 + 3]Dialog.Attachment = undefined,
     performed: usize = 0,
 
-    fn propose(self: *Trace, guest: *Dialog, block: usize, state: bool) !void {
+    fn dispatch(self: *Trace, guest: *Dialog, block: usize, state: bool) !void {
         var fuel: usize = 128;
         const next = try guest.pumpObserved(&fuel);
         try expect(next == .performed);
@@ -75,31 +75,38 @@ fn example() !*const p.check.context.CheckedProgram {
                 .signature = 0,
                 .body = &.{
                     .{ .request = .{ .site = 0, .payload = 0 } }, // prefix
+                    .{ .fresh = 0 },
                     .{ .close = .{ .block = 1 } },
-                    .{ .close = .{ .block = 2 } },
+                    .{ .close = .{ .block = 2, .capture = 2 } },
                     .{ .close = .{ .block = 3 } },
                     .{ .close = .{ .block = 4 } },
                     .{
                         .handle = .{
-                            .body = 2,
+                            .body = 3,
                             .argument = 1,
-                            .clause = 3,
-                            .successors = .{ .first = 4, .count = 2 },
+                            .clause = 4,
+                            .successors = .{ .first = 5, .count = 2 },
                         },
                     },
                 },
-                .result = 6,
+                .result = 7,
             },
             .{
                 .signature = 1,
                 .body = &.{
-                    .{ .request = .{ .site = 1, .payload = 0, .repeatable = true } }, // start
+                    .{ .perform = 0 }, // start
                     .{ .request = .{ .site = 2, .payload = 1 } }, // yield(go) supplies state
                     .{ .perform = 2 }, // propose(state)
                 },
                 .result = 3,
             },
-            .{ .signature = 0, .body = &.{}, .result = 0 }, // original identity
+            .{
+                .signature = 0,
+                .capture = .cell,
+                .body = &.{.{ .read = 1 }},
+                .result = 0,
+                .branch = .{ .when = 2, .target = 5 },
+            },
             .{
                 .signature = 0,
                 .body = &.{
@@ -121,6 +128,21 @@ fn example() !*const p.check.context.CheckedProgram {
                 },
                 .result = 4,
             },
+            .{
+                .signature = 0,
+                .capture = .cell,
+                .body = &.{
+                    .{ .literal = false },
+                    .{ .write = .{ 1, 2 } },
+                    .{ .request = .{
+                        .site = 1,
+                        .payload = 0,
+                        .repeatable = true,
+                        .successor_target = .performer,
+                    } },
+                },
+                .result = 4,
+            },
         },
     }, .{});
 }
@@ -132,7 +154,9 @@ test "E1 in memory: HX and HY choose routes after the same captured start" {
     defer original.deinit();
     var trace: Trace = .{};
     try trace.answer(original, 0, true, false);
+    try trace.dispatch(original, 2, false);
     const trial = try original.capture(try trace.take(original, 1, false));
+    try std.testing.expectError(error.NoSuccessor, trial.forkUnder(alloc, true, 2, .{}));
 
     for (choices, 0..) |world, unavailable| {
         for (0..8) |bits| {
@@ -144,7 +168,7 @@ test "E1 in memory: HX and HY choose routes after the same captured start" {
                 defer guest.deinit();
                 const route = world[receiver][@intFromBool(state)];
                 try trace.answer(guest, 2, true, state);
-                try trace.propose(guest, 3 + receiver, state);
+                try trace.dispatch(guest, 3 + receiver, state);
                 try trace.answer(guest, 3 + receiver, state, receiver == unavailable);
                 try trace.answer(guest, 5, route == .z, false);
                 try finish(guest, route == .y);
@@ -152,11 +176,13 @@ test "E1 in memory: HX and HY choose routes after the same captured start" {
         }
     }
 
-    const plain = try trial.fork(alloc, true, .{});
-    defer plain.deinit();
-    try trace.answer(plain, 2, true, true);
-    try trace.propose(plain, 2, true);
-    try finish(plain, true);
+    for ([_]bool{ false, true }) |state| {
+        const plain = try trial.fork(alloc, true, .{});
+        defer plain.deinit();
+        try trace.answer(plain, 2, true, state);
+        try trace.dispatch(plain, 2, state);
+        try finish(plain, state);
+    }
     try equal(trace.seen.len, trace.count);
     try equal(trace.receivers.len, trace.performed);
 }

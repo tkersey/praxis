@@ -505,6 +505,7 @@ fn requestResult(
     if (!caller.requests) return error.UndeclaredEffect;
     const reply = try declaredReply(source, r.site);
     try require(slots, r.payload, .bit);
+    if (!r.repeatable and r.successor_target == .performer) return error.OneShot;
     if (r.nested) |index| {
         if (r.repeatable or r.computation != null) return error.InvalidNested;
         if (index >= source.blocks.len) return error.InvalidTarget;
