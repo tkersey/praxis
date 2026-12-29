@@ -547,3 +547,20 @@ test "§10.3 an issued shorthand needs only the image and fixed program storage"
     try equal(1, fixed.end_index);
     try equal(37, prior[0]);
 }
+
+test "literal slots include the last u32 destination with or without a capture" {
+    const slots = p.data.catalog.checkLocalSlots;
+    const last = std.math.maxInt(u32);
+    try slots(1, last);
+    try slots(2, last - 1);
+    try fails(error.IndexTooLarge, slots(2, last));
+    try slots(last, 0);
+    try slots(last, 1);
+    try slots(last - 1, 2);
+    try fails(error.IndexTooLarge, slots(last, 2));
+    try fails(error.IndexTooLarge, slots(last - 1, 3));
+    if (@bitSizeOf(usize) > 32) {
+        try fails(error.IndexTooLarge, slots(1, last + 1));
+        try fails(error.IndexTooLarge, slots(last + 1, 0));
+    }
+}

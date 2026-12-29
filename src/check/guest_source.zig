@@ -84,6 +84,7 @@ fn operation(out: *Writer, op: d.Op) !void {
             try out.writeByte(@intFromBool(h.allow_shallow));
             try out.writeByte(@intFromBool(h.successors != null));
             if (h.successors) |range| {
+                try catalog.checkLocalSlots(range.first, range.count);
                 try index(out, range.first);
                 try index(out, range.count);
             }

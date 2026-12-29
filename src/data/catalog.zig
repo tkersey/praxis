@@ -57,6 +57,13 @@ pub const literal_runtime = .{
     "roots:vec(block:u32)",
 };
 
+/// The final slot must fit even when the exclusive end would overflow.
+pub fn checkLocalSlots(first: usize, count: usize) error{IndexTooLarge}!void {
+    const last = @import("std").math.maxInt(u32);
+    if (first > last or (count != 0 and count - 1 > last - first))
+        return error.IndexTooLarge;
+}
+
 // The source and runtime share these fields. Vectors begin with a u64 length.
 // An option has a 0 or 1 byte before its possible payload. A successor span
 // refers to local slots and carries no inline elements. Both fields are u32.

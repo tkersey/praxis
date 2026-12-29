@@ -1,4 +1,5 @@
 const std = @import("std");
+const catalog = @import("praxis_data").catalog;
 const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 const Sort = d.Sort;
@@ -203,7 +204,7 @@ pub const CheckedProgram = opaque {
 
     const Layout = struct { ops: usize, replies: usize };
 
-    fn validate(source: d.Program, limits: Limits) !Layout {
+    fn validate(source: d.Program, limits: Limits, comptime literal_profile: bool) !Layout {
         if (source.signatures.len > limits.signatures or source.blocks.len > limits.blocks) {
             return error.TooLarge;
         }
@@ -221,6 +222,7 @@ pub const CheckedProgram = opaque {
             if (b.signature >= source.signatures.len) return error.InvalidSignature;
             if (b.capture) |sort| try valid(source, sort);
             if (b.body.len > remaining) return error.TooLarge;
+            if (literal_profile) try catalog.checkLocalSlots(b.first(), b.body.len);
             remaining -= b.body.len;
             for (b.body) |op| {
                 if (op != .handle) continue;
@@ -252,7 +254,7 @@ pub const CheckedProgram = opaque {
             .issued => struct { contract: Contract, max_bytes: usize },
         },
     ) !*const CheckedProgram {
-        const layout = try validate(source, limits);
+        const layout = try validate(source, limits, mode != .plain);
         if (mode != .plain and layout.replies > std.math.maxInt(usize) / 4) {
             return error.OutOfMemory;
         }
