@@ -118,6 +118,257 @@ test "§7.1 a saved prefix supports either late selector in the declared order" 
     try fails(error.BadDigest, context.Late.restore(plan, saved));
 }
 
+const nested_guest = d.context.calls.Program{
+    .replies = &.{ .bit, .byte },
+    .signatures = &.{
+        .{ .input = .bit, .output = .bit, .requests = true },
+        .{ .input = .bit, .output = .bit, .requests = true, .performs = true },
+        .{ .input = .bit, .output = .bit },
+    },
+    .blocks = &.{
+        .{ .signature = 0, .body = &.{
+            .{ .request = .{ .site = 0, .payload = 0, .nested = 1 } },
+        }, .result = 1 },
+        .{ .signature = 0, .body = &.{
+            .{ .close = .{ .block = 2 } },
+            .{ .close = .{ .block = 4 } },
+            .{ .handle = .{ .body = 1, .argument = 0, .clause = 2 } },
+        }, .result = 3 },
+        .{ .signature = 1, .body = &.{
+            .{ .close = .{ .block = 3 } },
+            .{ .close = .{ .block = 5 } },
+            .{ .handle = .{ .body = 1, .argument = 0, .clause = 2, .allow_shallow = true } },
+        }, .result = 3 },
+        .{ .signature = 1, .body = &.{
+            .{ .request = .{ .site = 1, .payload = 0, .repeatable = true } },
+            .{ .bit_at = .{ .value = 1, .index = 7 } },
+            .{ .perform = 2 },
+        }, .result = 3 },
+        .{ .signature = 2, .body = &.{.{ .negate = 0 }}, .result = 1 },
+        .{ .signature = 2, .body = &.{}, .result = 0 },
+    },
+};
+
+test "a linear caller joins one of two interpretations of a nested byte reply" {
+    const alloc = std.testing.allocator;
+    const dialog = p.run.context.Dialog;
+    const names = [_]dialog.Name{ "identical import".*, "identical import".* };
+    const program = try p.check.context.CheckedProgram.admit(alloc, nested_guest, .{});
+    defer program.deinit();
+    for ([_]u8{ 127, 128 }, [_]bool{ false, true }) |byte, high| {
+        var fuel: usize = 128;
+        const parent = try dialog.startLinear(alloc, program, true, &names, .{});
+        defer parent.deinit();
+        const prompt = (try parent.pump(&fuel)).request;
+        try equal(true, prompt.nested);
+        const child = try parent.beginNested(prompt, alloc, .{});
+        defer child.deinit();
+        const request = (try child.pump(&fuel)).request;
+        try equal(.byte, request.reply_kind);
+        const before = fuel;
+        try fails(error.WrongSort, child.respond(request, .{ .value = high }, &fuel));
+        try equal(before, fuel);
+        const trial = try child.capture(request);
+        const deep = try trial.forkReply(alloc, .{ .byte = byte }, null, .{});
+        defer deep.deinit();
+        const shallow = try trial.forkShallow(alloc, .{ .byte = byte }, .{});
+        defer shallow.deinit();
+        const inner = (try deep.pumpObserved(&fuel)).performed;
+        const outer = (try shallow.pumpObserved(&fuel)).performed;
+        try equal(5, inner.block);
+        try equal(4, outer.block);
+        try equal(high, inner.payload);
+        try equal(high, outer.payload);
+        try std.testing.expect(inner.attachment != outer.attachment);
+        try equal(high, (try deep.pump(&fuel)).returned);
+        try equal(!high, (try shallow.pump(&fuel)).returned);
+        fuel = 0;
+        try equal(false, try parent.join(prompt, shallow, &fuel));
+        fuel = 1;
+        try equal(true, try parent.join(prompt, shallow, &fuel));
+        try equal(0, fuel);
+        fuel = 1;
+        try fails(error.NotWaiting, parent.join(prompt, deep, &fuel));
+        try equal(1, fuel);
+        try equal(!high, (try parent.pump(&fuel)).returned);
+    }
+}
+
+test "a repeatable clause offers the suspended caller a different interpretation" {
+    const alloc = std.testing.allocator;
+    const dialog = p.run.context.Dialog;
+    const program = try p.check.context.CheckedProgram.admit(alloc, .{
+        .operations = 1,
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit, .requests = true },
+            .{ .input = .bit, .output = .bit, .performs = true },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .close = .{ .block = 2 } },
+                .{ .close = .{ .block = 3 } },
+                .{ .handle = .{
+                    .body = 1,
+                    .argument = 0,
+                    .clause = 2,
+                    .successors = .{ .first = 3, .count = 1 },
+                } },
+            }, .result = 4 },
+            .{ .signature = 1, .body = &.{ .{ .perform = 0 }, .{ .perform = 1 } }, .result = 2 },
+            .{ .signature = 0, .body = &.{.{ .request = .{
+                .site = 0,
+                .payload = 0,
+                .repeatable = true,
+                .successor_target = .performer,
+            } }}, .result = 1 },
+            .{ .signature = 0, .body = &.{.{ .negate = 0 }}, .result = 1 },
+        },
+    }, .{});
+    defer program.deinit();
+    const guest = try dialog.start(alloc, program, false, &.{@splat('s')}, .{});
+    defer guest.deinit();
+    var fuel: usize = 64;
+    const first = (try guest.pumpObserved(&fuel)).performed;
+    try equal(2, first.block);
+    const trial = try guest.capture((try guest.pump(&fuel)).request);
+    for ([_]bool{ true, false }) |go| {
+        const copy = try trial.forkUnder(alloc, go, 0, .{});
+        defer copy.deinit();
+        const second = (try copy.pumpObserved(&fuel)).performed;
+        try equal(3, second.block);
+        try equal(go, second.payload);
+        try std.testing.expect(first.attachment != second.attachment);
+        try equal(!go, (try copy.pump(&fuel)).returned);
+    }
+}
+
+test "a linear byte reply selects the inner or outer receiver exactly once" {
+    const alloc = std.testing.allocator;
+    const dialog = p.run.context.Dialog;
+    var source = nested_guest;
+    source.entry = 1;
+    const program = try p.check.context.CheckedProgram.admit(alloc, source, .{});
+    defer program.deinit();
+    try equal(.bit, program.replyKind(0).?);
+    try equal(.byte, program.replyKind(1).?);
+    try equal(null, program.replyKind(2));
+    const names = [_]dialog.Name{ @splat('a'), @splat('b') };
+    inline for (.{ dialog.respond, dialog.replyShallow }, .{ 5, 4 }) |send, receiver| {
+        for ([_]u8{ 127, 128 }, [_]bool{ false, true }) |byte, high| {
+            const guest = try dialog.startLinear(alloc, program, true, &names, .{});
+            defer guest.deinit();
+            var fuel: usize = 32;
+            const request = (try guest.pump(&fuel)).request;
+            try equal(.byte, request.reply_kind);
+            try equal(names[1], request.name);
+            try fails(error.OneShot, guest.capture(request));
+            fuel = 1;
+            try fails(error.WrongSort, send(guest, request, .{ .value = high }, &fuel));
+            try equal(1, fuel);
+            fuel = 0;
+            const answer = dialog.Reply{ .byte = byte };
+            try equal(false, try send(guest, request, answer, &fuel));
+            try equal(request, (try guest.pump(&fuel)).request);
+            fuel = 1;
+            try equal(true, try send(guest, request, answer, &fuel));
+            try equal(0, fuel);
+            fuel = 32;
+            try fails(error.NotWaiting, send(guest, request, answer, &fuel));
+            try equal(32, fuel);
+            const receipt = (try guest.pumpObserved(&fuel)).performed;
+            try equal(receiver, receipt.block);
+            try equal(high, receipt.payload);
+            try equal(if (receiver == 5) high else !high, (try guest.pump(&fuel)).returned);
+        }
+    }
+}
+
+const computed_guest = d.context.calls.Program{
+    .operations = 1,
+    .signatures = nested_guest.signatures,
+    .blocks = &.{
+        .{ .signature = 0, .body = &.{
+            .{ .close = .{ .block = 1 } },
+            .{ .close = .{ .block = 5 } },
+            .{ .handle = .{ .body = 1, .argument = 0, .clause = 2 } },
+        }, .result = 3 },
+        .{ .signature = 1, .body = &.{
+            .{ .close = .{ .block = 2 } },
+            .{ .close = .{ .block = 3 } },
+            .{ .close = .{ .block = 4 } },
+            .{ .handle = .{
+                .body = 1,
+                .argument = 0,
+                .clause = 2,
+                .successors = .{ .first = 3, .count = 1 },
+            } },
+        }, .result = 4 },
+        .{ .signature = 1, .body = &.{ .{ .perform = 0 }, .{ .perform = 1 } }, .result = 2 },
+        .{ .signature = 1, .body = &.{
+            .{ .close = .{ .block = 6 } },
+            .{ .request = .{
+                .site = 0,
+                .payload = 0,
+                .repeatable = true,
+                .successor_target = .performer,
+                .computation = 1,
+            } },
+        }, .result = 2 },
+        .{ .signature = 2, .body = &.{.{ .negate = 0 }}, .result = 1 },
+        .{ .signature = 2, .body = &.{}, .result = 0 },
+        .{ .signature = 1, .body = &.{.{ .perform = 0 }}, .result = 1 },
+    },
+};
+
+test "a computed reply observes its receiver before the suspended caller resumes" {
+    const alloc = std.testing.allocator;
+    const dialog = p.run.context.Dialog;
+    const program = try p.check.context.CheckedProgram.admit(alloc, computed_guest, .{});
+    defer program.deinit();
+    const names = [_]dialog.Name{@splat('s')};
+    const direct = try dialog.startLinear(alloc, program, false, &names, .{});
+    defer direct.deinit();
+    var fuel: usize = 32;
+    const request = (try direct.pump(&fuel)).request;
+    const before = fuel;
+    try equal(true, try direct.replyWith(request, false, &fuel));
+    try equal(before - 1, fuel);
+    const guest = try dialog.start(alloc, program, false, &names, .{});
+    defer guest.deinit();
+    const trial = try guest.capture((try guest.pump(&fuel)).request);
+    const ambient = try trial.forkWith(alloc, false, null, .{});
+    defer ambient.deinit();
+    const ordinary = try trial.fork(alloc, true, .{});
+    defer ordinary.deinit();
+    for ([_]*dialog{ direct, ambient, ordinary }) |run| {
+        fuel = 64;
+        if (run != ordinary) {
+            const computation = (try run.pumpObserved(&fuel)).performed;
+            try equal(5, computation.block);
+            try equal(false, computation.payload);
+        }
+        const caller = (try run.pumpObserved(&fuel)).performed;
+        try equal(3, caller.block);
+        try equal(run == ordinary, caller.payload);
+        const next = (try run.pump(&fuel)).request;
+        try fails(error.WrongRequest, run.reply(request, false, &fuel));
+        try equal(true, try run.reply(next, !caller.payload, &fuel));
+        try equal(dialog.Progress{ .returned = run != ordinary }, try run.pump(&fuel));
+    }
+    const selected = try trial.forkWith(alloc, false, 0, .{});
+    defer selected.deinit();
+    fuel = 64;
+    const computation = (try selected.pumpObserved(&fuel)).performed;
+    try equal(4, computation.block);
+    try equal(false, computation.payload);
+    const caller = (try selected.pumpObserved(&fuel)).performed;
+    try equal(4, caller.block);
+    try equal(true, caller.payload);
+    try equal(computation.attachment, caller.attachment);
+    try equal(dialog.Progress{ .returned = false }, try selected.pump(&fuel));
+}
+
 test {
     _ = @import("boolean_link.zig");
 }

@@ -383,25 +383,32 @@ test "§10.3 checking a program uses only its final reservation" {
     image.deinit();
     try expect(!once.has_induced_failure);
 
-    for ([_]bool{ false, true }) |thread_safe| {
-        var buf: [5000]u8 align(16) = undefined;
-        var space = std.heap.FixedBufferAllocator.init(&buf);
-        const child = if (thread_safe) space.threadSafeAllocator() else space.allocator();
-        var arena = std.heap.ArenaAllocator.init(child);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const prefix = try a.alloc(u8, 1);
-        prefix[0] = 37;
-        for (0..4) |_| {
-            block.result = copies.len + 1;
-            try fails(error.InvalidSlot, Checked.admit(a, large, .{}));
-            try equal(1, arena.state.used_list.?.end_index);
-            block.result = copies.len;
-            const valid = try Checked.admit(a, large, .{});
-            valid.deinit();
-            try equal(1, arena.state.used_list.?.end_index);
-            try runIdentity(a, program);
-            try equal(37, prefix[0]);
+    for ([_]usize{ 5000, once.allocated_bytes + 64 }) |limit| {
+        for ([_]bool{ false, true }) |thread_safe| {
+            var buf: [64 * @sizeOf(d.Op) + 5000]u8 align(16) = undefined;
+            var space = std.heap.FixedBufferAllocator.init(buf[0..limit]);
+            const child = if (thread_safe) space.threadSafeAllocator() else space.allocator();
+            var arena = std.heap.ArenaAllocator.init(child);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const prefix = try a.alloc(u8, 1);
+            prefix[0] = 37;
+            const header = @sizeOf(@TypeOf(arena.state.used_list.?.*));
+            const need = std.mem.alignForward(usize, header + 1 + once.allocated_bytes, 2);
+            for (0..4) |_| {
+                block.result = copies.len + 1;
+                try fails(error.InvalidSlot, Checked.admit(a, large, .{}));
+                try equal(1, arena.state.used_list.?.end_index);
+                block.result = copies.len;
+                if (limit < need) {
+                    try fails(error.OutOfMemory, Checked.admit(a, large, .{}));
+                } else {
+                    (try Checked.admit(a, large, .{})).deinit();
+                }
+                try equal(1, arena.state.used_list.?.end_index);
+                try runIdentity(a, program);
+                try equal(37, prefix[0]);
+            }
         }
     }
 }
@@ -614,5 +621,28 @@ test "§10.3 fixed reservations can be released on the last page" {
     for (0..1024) |seed| {
         try checkPage(memory[0..65535], program, seed, true);
         try checkPage(memory, program, seed, !wasm);
+    }
+}
+
+test "count-only bit imports occupy constant admission space" {
+    var storage: [4096]u8 align(16) = undefined;
+    var space = std.heap.FixedBufferAllocator.init(&storage);
+    const a = space.allocator();
+    const prefix = try a.alloc(u8, 1);
+    prefix[0] = 17;
+    var program = source;
+    var used: ?usize = null;
+    for ([_]usize{ 1, 4096, std.math.maxInt(usize) }) |count| {
+        program.operations = count;
+        try fails(error.TooLarge, Checked.admit(a, program, .{ .imports = count - 1 }));
+        const checked = try Checked.admit(a, program, .{ .imports = count });
+        try equal(count, checked.imports());
+        try equal(d.ReplyKind.bit, checked.replyKind(count - 1).?);
+        try equal(null, checked.replyKind(count));
+        if (used) |size| try equal(size, space.end_index);
+        used = space.end_index;
+        checked.deinit();
+        try equal(1, space.end_index);
+        try equal(17, prefix[0]);
     }
 }

@@ -493,6 +493,12 @@ fn registerCaseSuites(
         .{ context, "context_forks" },
         .{ context, "context_successors" },
         .{ context, "context_computed" },
+        .{ context, "context_trial_routes" },
+        .{ context, "context_return" },
+        .{ context, "context_shallow" },
+        .{ context, "context_byte" },
+        .{ context, "context_linear" },
+        .{ context, "context_nested" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {
@@ -547,6 +553,21 @@ const Input = struct {
         };
     }
 };
+
+fn suffixInput(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+) Input {
+    const module = createModule(b, "test/consumer/suffix_issue.zig", target, optimize);
+    module.addImport("praxis", mods.lib);
+    const issue = b.addRunArtifact(
+        b.addExecutable(.{ .name = "praxis-suffix-issue", .root_module = module }),
+    );
+    issue.has_side_effects = true;
+    return Input.output(issue, "suffix", null);
+}
 
 fn addJoinChunks(
     b: *Build,
@@ -697,6 +718,13 @@ fn addWasmRecovery(
             .inputs = &.{saved},
             .native_step = demo,
             .wasi_step = test_wasm,
+        },
+        .{
+            .name = "praxis-suffix-recover",
+            .path = "test/consumer/suffix_recover.zig",
+            .inputs = &.{suffixInput(b, target, optimize, mods)},
+            .native_step = late_demo,
+            .wasi_step = late_wasm,
         },
         .{
             .name = "praxis-late-recover",

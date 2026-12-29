@@ -2,13 +2,14 @@ const std = @import("std");
 const Program = @import("check").context.CheckedProgram;
 const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
-const Value = union(enum) { unit, bit: bool, cell: usize, function: usize };
+const Value = union(enum) { unit, bit: bool, byte: u8, cell: usize, function: usize };
 const Closure = struct { block: usize, capture: Value };
 const Frame = struct {
     block: d.Block,
     base: usize,
     installation: ?usize,
     clause: d.Slot = 0,
+    attachment: u64 = 0,
     pc: usize = 0,
 };
 
@@ -58,7 +59,18 @@ const Run = struct {
     names: []Dialog.Name,
     generation: Generation,
     ordinal: u64 = 0,
-    phase: union(enum) { running, waiting: Dialog.Request, captured, copying: Copy } = .running,
+    installations: u64 = 0,
+    linear: bool = false,
+    origin: ?Dialog.Occurrence = null,
+    phase: union(enum) {
+        running,
+        waiting: Dialog.Request,
+        joining: Dialog.Request,
+        captured,
+        copying: Copy,
+        removing: Removal,
+        finished: bool,
+    } = .running,
     depth: usize = 0,
     functions: usize = 0,
     locations: usize = 0,
@@ -98,6 +110,9 @@ const Run = struct {
     fn compute(self: *Run, slots: []const Value, op: d.Op) !Value {
         return switch (op) {
             .literal => |v| .{ .bit = v },
+            .byte => |v| .{ .byte = v },
+            .add_bytes => |p| .{ .byte = try std.math.add(u8, slots[p[0]].byte, slots[p[1]].byte) },
+            .bit_at => |bit| .{ .bit = (slots[bit.value].byte >> bit.index) & 1 != 0 },
             .copy => |i| slots[i],
             .negate => |i| .{ .bit = !slots[i].bit },
             .both => |p| .{ .bit = slots[p[0]].bit and slots[p[1]].bit },
@@ -128,7 +143,7 @@ const Run = struct {
         };
     }
 
-    fn step(self: *Run) !?bool {
+    fn step(self: *Run, comptime observe: bool) !?Dialog.Event {
         const frame = &self.frames[self.depth - 1];
         const b = frame.block;
         const slots = self.values[frame.base..][0 .. b.first() + b.body.len];
@@ -141,6 +156,8 @@ const Run = struct {
                     .occurrence = @fromBackingInt(self.generation.prefix() | self.ordinal),
                     .name = self.names[request.site],
                     .payload = slots[request.payload].bit,
+                    .reply_kind = self.program.replyKind(request.site).?,
+                    .nested = request.nested != null,
                 } };
             } else if (op == .call) {
                 const pair = op.call;
@@ -155,6 +172,10 @@ const Run = struct {
             } else if (op == .handle) {
                 const h = op.handle;
                 const body = self.closures[slots[h.body].function];
+                const serial = if (self.generation == .none)
+                    0
+                else
+                    try std.math.add(u64, self.installations, 1);
                 try self.enter(
                     self.depth,
                     frame.base + slots.len,
@@ -163,6 +184,8 @@ const Run = struct {
                     self.depth - 1,
                 );
                 frame.clause = h.clause;
+                frame.attachment = serial;
+                self.installations = serial;
             } else if (op == .perform) {
                 const owner = self.frames[frame.installation.?];
                 const clause = self.closures[self.values[owner.base + owner.clause].function];
@@ -173,6 +196,13 @@ const Run = struct {
                     slots[op.perform],
                     owner.installation,
                 );
+                if (observe) return .{ .performed = .{
+                    .attachment = @fromBackingInt(
+                        self.generation.prefix() | owner.attachment,
+                    ),
+                    .block = clause.block,
+                    .payload = slots[op.perform].bit,
+                } };
             } else {
                 slots[b.first() + frame.pc] = try self.compute(slots, op);
                 frame.pc += 1;
@@ -182,7 +212,7 @@ const Run = struct {
         return self.finishBlock(frame, slots);
     }
 
-    fn finishBlock(self: *Run, frame: *Frame, slots: []const Value) !?bool {
+    fn finishBlock(self: *Run, frame: *Frame, slots: []const Value) !?Dialog.Event {
         const b = frame.block;
         const result = slots[b.result];
         if (b.branch) |edge| {
@@ -195,8 +225,21 @@ const Run = struct {
                 return null;
             }
         }
+        if (frame.installation) |index| {
+            if (index + 2 == self.depth) {
+                const owner = self.frames[index];
+                if (owner.block.body[owner.pc].handle.on_return) |slot| {
+                    const finish = self.closures[self.values[owner.base + slot].function];
+                    try self.enter(self.depth - 1, frame.base, finish, result, owner.installation);
+                    return null;
+                }
+            }
+        }
         self.depth -= 1;
-        if (self.depth == 0) return result.bit;
+        if (self.depth == 0) {
+            self.phase = .{ .finished = result.bit };
+            return .{ .returned = result.bit };
+        }
         const caller = &self.frames[self.depth - 1];
         self.values[caller.base + caller.block.first() + caller.pc] = result;
         caller.pc += 1;
@@ -206,16 +249,18 @@ const Run = struct {
     fn create(
         alloc: Allocator,
         program: *const Program,
+        entry: usize,
         bit: bool,
-        bindings: []const Dialog.Name,
+        dialog: ?[]const Dialog.Name,
         capacity: Capacity,
     ) !*Run {
+        const bindings = dialog orelse &.{};
         if (bindings.len != program.imports()) return error.WrongBindings;
-        const entry = program.block(program.entry()).?;
-        try checkSpace(entry, capacity.frames, capacity.values);
-        const run = try reserve(alloc, program, capacity, bindings.len != 0);
+        const target = program.block(entry).?;
+        try checkSpace(target, capacity.frames, capacity.values);
+        const run = try reserve(alloc, program, capacity, dialog != null);
         @memcpy(run.names, bindings);
-        run.install(0, 0, entry, .unit, .{ .bit = bit }, null);
+        run.install(0, 0, target, .unit, .{ .bit = bit }, null);
         return run;
     }
 
@@ -245,20 +290,49 @@ const Run = struct {
         return &owner[0];
     }
 
-    fn pump(run: *Run, fuel: *usize) !?bool {
+    fn pump(run: *Run, fuel: *usize, comptime observe: bool) !Dialog.Event {
         if (run.phase == .captured) return error.Captured;
-        if (run.phase == .running and run.depth == 0) return error.Finished;
-        while (fuel.* != 0 and run.phase != .waiting) {
+        if (run.phase == .finished) return error.Finished;
+        while (fuel.* != 0 and run.phase != .waiting and run.phase != .joining) {
             fuel.* -= 1;
-            if (run.phase == .copying) {
-                try run.phase.copying.advance(run);
-            } else if (try run.step()) |answer| return answer;
+            switch (run.phase) {
+                .copying => |*copy| try copy.advance(run),
+                .removing => |*scan| scan.advance(run),
+                .running => if (try run.step(observe)) |event| return event,
+                .captured, .waiting, .joining, .finished => unreachable,
+            }
         }
-        return null;
+        return switch (run.phase) {
+            .waiting, .joining => |request| .{ .request = request },
+            else => .paused,
+        };
+    }
+
+    const Removal = struct {
+        owner: usize,
+        next: usize,
+
+        fn advance(self: *Removal, run: *Run) void {
+            run.retarget(self.next, self.owner);
+            self.next += 1;
+            if (self.next == run.depth) run.phase = .running;
+        }
+    };
+
+    fn retarget(run: *Run, index: usize, owner: usize) void {
+        const frame = &run.frames[index];
+        if (frame.installation == owner) frame.installation = run.frames[owner].installation;
+    }
+
+    fn shallowOwner(run: *const Run) !usize {
+        const index = run.frames[run.depth - 1].installation orelse return error.NoShallow;
+        const owner = run.frames[index];
+        if (!owner.block.body[owner.pc].handle.allow_shallow) return error.NoShallow;
+        return index;
     }
 
     const Copy = struct {
-        const Replacement = struct { owner: usize, clause: d.Slot };
+        const Replacement = struct { owner: usize, clause: ?d.Slot };
         from: *const Run,
         answer: Answer,
         replacement: ?Replacement,
@@ -285,37 +359,38 @@ const Run = struct {
                 } else {
                     to.frames[to.depth] = frame;
                     if (self.replacement) |choice| {
-                        if (choice.owner == to.depth) to.frames[to.depth].clause = choice.clause;
+                        if (choice.clause) |slot| {
+                            if (choice.owner == to.depth) to.frames[to.depth].clause = slot;
+                        } else to.retarget(to.depth, choice.owner);
                     }
                     to.depth += 1;
                     self.slot = 0;
                 }
-            } else try to.resolve(self.answer);
+            } else try to.resolve(self.answer, self.selectedOwner());
+        }
+
+        fn selectedOwner(self: *const Copy) ?usize {
+            const choice = self.replacement orelse return null;
+            return if (choice.clause != null) choice.owner else null;
         }
     };
 
     fn match(self: *Run, request: Dialog.Request) !void {
         switch (self.phase) {
             .captured => return error.Captured,
+            .joining => return error.ChildPending,
             .waiting => |pending| if (!std.meta.eql(pending, request)) return error.WrongRequest,
             else => return error.NotWaiting,
         }
     }
 
-    const Answer = union(enum) { value: bool, call: struct { slot: d.Slot, input: bool } };
+    const Answer = union(enum) { value: Value, call: struct { slot: d.Slot, input: bool } };
 
-    fn computation(self: *const Run, input: bool) !Answer {
-        const frame = self.frames[self.depth - 1];
-        const slot = frame.block.body[frame.pc].request.computation orelse
-            return error.NoComputation;
-        return .{ .call = .{ .slot = slot, .input = input } };
-    }
-
-    fn resolve(self: *Run, answer: Answer) !void {
+    fn resolve(self: *Run, answer: Answer, selected: ?usize) !void {
         const frame = &self.frames[self.depth - 1];
         switch (answer) {
-            .value => |bit| {
-                self.values[frame.base + frame.block.first() + frame.pc] = .{ .bit = bit };
+            .value => |value| {
+                self.values[frame.base + frame.block.first() + frame.pc] = value;
                 frame.pc += 1;
             },
             .call => |call| {
@@ -323,7 +398,7 @@ const Run = struct {
                 const end = frame.base + frame.block.first() + frame.block.body.len;
                 try self.enter(self.depth, end, closure, .{
                     .bit = call.input,
-                }, frame.installation);
+                }, selected orelse frame.installation);
             },
         }
         self.phase = .running;
@@ -341,11 +416,15 @@ pub const Guest = opaque {
     }
 
     pub fn start(alloc: Allocator, program: *const Program, bit: bool, capacity: Capacity) !*Guest {
-        return @ptrCast(try Run.create(alloc, program, bit, &.{}, capacity));
+        return @ptrCast(try Run.create(alloc, program, program.entry(), bit, null, capacity));
     }
 
     pub fn pump(self: *Guest, fuel: *usize) !?bool {
-        return self.state().pump(fuel);
+        return switch (try self.state().pump(fuel, false)) {
+            .paused => null,
+            .returned => |bit| bit,
+            .request, .performed => unreachable,
+        };
     }
 
     pub fn deinit(self: *Guest) void {
@@ -355,8 +434,18 @@ pub const Guest = opaque {
 
 pub const Dialog = opaque {
     pub const Name = [16]u8;
-    pub const Request = struct { occurrence: enum(u128) { _ }, name: Name, payload: bool };
+    const Occurrence = enum(u128) { _ };
+    pub const Request = struct {
+        occurrence: Occurrence,
+        name: Name,
+        payload: bool,
+        reply_kind: d.ReplyKind = .bit,
+        nested: bool = false,
+    };
     pub const Progress = union(enum) { paused, request: Request, returned: bool };
+    pub const Attachment = enum(u128) { _ };
+    pub const Receipt = struct { attachment: Attachment, block: usize, payload: bool };
+    pub const Event = union(enum) { paused, request: Request, returned: bool, performed: Receipt };
 
     fn state(self: *Dialog) *Run {
         return @ptrCast(@alignCast(self));
@@ -369,7 +458,19 @@ pub const Dialog = opaque {
         names: []const Name,
         capacity: Capacity,
     ) !*Dialog {
-        return @ptrCast(try Run.create(alloc, program, bit, names, capacity));
+        return @ptrCast(try Run.create(alloc, program, program.entry(), bit, names, capacity));
+    }
+
+    pub fn startLinear(
+        alloc: Allocator,
+        program: *const Program,
+        bit: bool,
+        names: []const Name,
+        capacity: Capacity,
+    ) !*Dialog {
+        const self = try start(alloc, program, bit, names, capacity);
+        self.state().linear = true;
+        return self;
     }
 
     pub fn deinit(self: *Dialog) void {
@@ -377,27 +478,104 @@ pub const Dialog = opaque {
     }
 
     pub fn pump(self: *Dialog, fuel: *usize) !Progress {
-        const run = self.state();
-        if (try run.pump(fuel)) |answer| return .{ .returned = answer };
-        return if (run.phase == .waiting) .{ .request = run.phase.waiting } else .paused;
+        return switch (try self.state().pump(fuel, false)) {
+            .paused => .paused,
+            .returned => |bit| .{ .returned = bit },
+            .request => |request| .{ .request = request },
+            .performed => unreachable,
+        };
+    }
+
+    pub fn pumpObserved(self: *Dialog, fuel: *usize) !Event {
+        return self.state().pump(fuel, true);
+    }
+
+    pub fn beginNested(
+        self: *Dialog,
+        request: Request,
+        alloc: Allocator,
+        capacity: Capacity,
+    ) !*Dialog {
+        const parent = self.state();
+        try parent.match(request);
+        const frame = parent.frames[parent.depth - 1];
+        const entry = frame.block.body[frame.pc].request.nested orelse return error.NotNested;
+        parent.phase = .{ .joining = request };
+        errdefer parent.phase = .{ .waiting = request };
+        const child = try Run.create(
+            alloc,
+            parent.program,
+            entry,
+            request.payload,
+            parent.names,
+            capacity,
+        );
+        child.origin = request.occurrence;
+        return @ptrCast(child);
+    }
+
+    pub fn join(self: *Dialog, request: Request, child: *Dialog, fuel: *usize) !bool {
+        const parent = self.state();
+        if (parent.phase != .joining) return error.NotWaiting;
+        if (!std.meta.eql(parent.phase.joining, request)) return error.WrongRequest;
+        const result = child.state();
+        if (result.origin != request.occurrence) return error.WrongChild;
+        if (result.phase != .finished) return error.UnfinishedChild;
+        return supply(parent, .{ .value = .{ .bit = result.phase.finished } }, fuel);
     }
 
     pub fn reply(self: *Dialog, request: Request, answer: bool, fuel: *usize) !bool {
-        const run = self.state();
-        try run.match(request);
-        return supply(run, .{ .value = answer }, fuel);
+        return self.respond(request, .{ .value = answer }, fuel);
     }
 
     pub fn replyWith(self: *Dialog, request: Request, input: bool, fuel: *usize) !bool {
+        return self.respond(request, .{ .compute = input }, fuel);
+    }
+
+    pub const Reply = union(enum) {
+        value: bool,
+        byte: u8,
+        compute: bool,
+
+        fn prepare(response: Reply, run: *const Run) !Run.Answer {
+            const frame = run.frames[run.depth - 1];
+            const request = frame.block.body[frame.pc].request;
+            if (request.nested != null) return error.NestedRequired;
+            const kind = run.program.replyKind(request.site).?;
+            return switch (response) {
+                .value => |bit| if (kind == .bit) .{
+                    .value = .{ .bit = bit },
+                } else error.WrongSort,
+                .byte => |byte| if (kind == .byte) .{
+                    .value = .{ .byte = byte },
+                } else error.WrongSort,
+                .compute => |input| .{ .call = .{
+                    .slot = request.computation orelse return error.NoComputation,
+                    .input = input,
+                } },
+            };
+        }
+    };
+
+    pub fn respond(self: *Dialog, request: Request, response: Reply, fuel: *usize) !bool {
         const run = self.state();
         try run.match(request);
-        return supply(run, try run.computation(input), fuel);
+        return supply(run, try response.prepare(run), fuel);
+    }
+
+    pub fn replyShallow(self: *Dialog, request: Request, response: Reply, fuel: *usize) !bool {
+        const run = self.state();
+        try run.match(request);
+        const owner = try run.shallowOwner();
+        if (!try supply(run, try response.prepare(run), fuel)) return false;
+        run.phase = .{ .removing = .{ .owner = owner, .next = owner + 1 } };
+        return true;
     }
 
     fn supply(run: *Run, answer: Run.Answer, fuel: *usize) !bool {
         if (fuel.* == 0) return false;
         fuel.* -= 1;
-        try run.resolve(answer);
+        try run.resolve(answer, null);
         return true;
     }
 
@@ -405,7 +583,7 @@ pub const Dialog = opaque {
         const run = self.state();
         try run.match(request);
         const frame = run.frames[run.depth - 1];
-        if (!frame.block.body[frame.pc].request.repeatable) return error.OneShot;
+        if (run.linear or !frame.block.body[frame.pc].request.repeatable) return error.OneShot;
         run.phase = .captured;
         return @ptrCast(run);
     }
@@ -417,7 +595,7 @@ pub const Dialog = opaque {
             answer: bool,
             capacity: Capacity,
         ) !*Dialog {
-            return self.branchWith(alloc, .{ .value = answer }, null, capacity);
+            return self.forkReply(alloc, .{ .value = answer }, null, capacity);
         }
 
         pub fn forkUnder(
@@ -427,7 +605,21 @@ pub const Dialog = opaque {
             successor: usize,
             capacity: Capacity,
         ) !*Dialog {
-            return self.branchWith(alloc, .{ .value = answer }, successor, capacity);
+            return self.forkReply(alloc, .{ .value = answer }, successor, capacity);
+        }
+
+        pub fn forkShallow(
+            self: *const Trial,
+            alloc: Allocator,
+            response: Reply,
+            capacity: Capacity,
+        ) !*Dialog {
+            const source: *const Run = @ptrCast(@alignCast(self));
+            const owner = try source.shallowOwner();
+            return self.branchWith(alloc, try response.prepare(source), .{
+                .owner = owner,
+                .clause = null,
+            }, capacity);
         }
 
         pub fn forkWith(
@@ -437,13 +629,39 @@ pub const Dialog = opaque {
             successor: ?usize,
             capacity: Capacity,
         ) !*Dialog {
-            const source: *const Run = @ptrCast(@alignCast(self));
-            return self.branchWith(alloc, try source.computation(input), successor, capacity);
+            return self.forkReply(alloc, .{ .compute = input }, successor, capacity);
         }
 
-        fn select(source: *const Run, successor: usize) !Run.Copy.Replacement {
-            const index = source.frames[source.depth - 1].installation orelse
-                return error.NoSuccessor;
+        pub fn forkReply(
+            self: *const Trial,
+            alloc: Allocator,
+            response: Reply,
+            successor: ?usize,
+            capacity: Capacity,
+        ) !*Dialog {
+            const source: *const Run = @ptrCast(@alignCast(self));
+            const answer = try response.prepare(source);
+            return self.branchWith(alloc, answer, if (successor) |i|
+                try self.select(i)
+            else
+                null, capacity);
+        }
+
+        fn select(self: *const Trial, successor: usize) !Run.Copy.Replacement {
+            const source: *const Run = @ptrCast(@alignCast(self));
+            const waiting = &source.frames[source.depth - 1];
+            const request = waiting.block.body[waiting.pc].request;
+            const target = switch (request.successor_target) {
+                .ambient => waiting,
+                .performer => blk: {
+                    if (source.depth < 2) return error.NoSuccessor;
+                    const caller = &source.frames[source.depth - 2];
+                    if (caller.block.body[caller.pc] != .perform) return error.NoSuccessor;
+                    if (caller.installation == waiting.installation) return error.NoSuccessor;
+                    break :blk caller;
+                },
+            };
+            const index = target.installation orelse return error.NoSuccessor;
             const owner = source.frames[index];
             const range = owner.block.body[owner.pc].handle.successors orelse
                 return error.NoSuccessor;
@@ -455,17 +673,18 @@ pub const Dialog = opaque {
             self: *const Trial,
             alloc: Allocator,
             answer: Run.Answer,
-            successor: ?usize,
+            replacement: ?Run.Copy.Replacement,
             capacity: Capacity,
         ) !*Dialog {
             const source: *const Run = @ptrCast(@alignCast(self));
-            const replacement = if (successor) |i| try select(source, i) else null;
             const frame = source.frames[source.depth - 1];
             const width = frame.base + frame.block.first() + frame.block.body.len;
             if (capacity.frames < source.depth or capacity.values < width or
                 capacity.closures < source.functions or capacity.cells < source.locations)
                 return error.NoSpace;
             const branch = try Run.reserve(alloc, source.program, capacity, true);
+            branch.installations = source.installations;
+            branch.origin = source.origin;
             branch.phase = .{
                 .copying = .{ .from = source, .answer = answer, .replacement = replacement },
             };
@@ -474,7 +693,7 @@ pub const Dialog = opaque {
     };
 };
 
-test "§10.3 only presenting a request consumes the final generation" {
+test "§10.3 presenting a request consumes the final generation" {
     const alloc = std.testing.allocator;
     const fails = std.testing.expectError;
     const names = [_]Dialog.Name{@splat(0x62)};
@@ -510,4 +729,50 @@ test "§10.3 only presenting a request consumes the final generation" {
         try std.testing.expectEqual(last, @backingInt(request.occurrence) >> 64);
     }
     try fails(error.CounterExhausted, Dialog.start(alloc, program, false, &names, cap));
+}
+
+test "E1 only an observed dispatch spends the last generation without imports" {
+    const alloc = std.testing.allocator;
+    const fails = std.testing.expectError;
+    const program = try Program.admit(alloc, .{
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit },
+            .{ .input = .bit, .output = .bit, .performs = true },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .close = .{ .block = 2 } },
+                .{ .handle = .{ .body = 1, .argument = 0, .clause = 2 } },
+            }, .result = 3 },
+            .{ .signature = 1, .body = &.{.{ .perform = 0 }}, .result = 1 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+        },
+    }, .{});
+    defer program.deinit();
+    const last = std.math.maxInt(usize) - 1;
+    const next = Generation.next.swap(last, .monotonic);
+    defer Generation.next.store(next, .monotonic);
+    const claims = Generation.claims.swap(last - 1, .monotonic);
+    defer Generation.claims.store(claims, .monotonic);
+
+    var fuel: usize = 15;
+    {
+        const short = try Dialog.start(alloc, program, true, &.{}, .{ .frames = 2 });
+        defer short.deinit();
+        try fails(error.NoSpace, short.pumpObserved(&fuel));
+    }
+    {
+        const silent = try Dialog.start(alloc, program, true, &.{}, .{});
+        defer silent.deinit();
+        try std.testing.expect((try silent.pump(&fuel)).returned);
+    }
+    {
+        const seen = try Dialog.start(alloc, program, true, &.{}, .{});
+        defer seen.deinit();
+        const receipt = (try seen.pumpObserved(&fuel)).performed;
+        try std.testing.expectEqual(last, @backingInt(receipt.attachment) >> 64);
+        try std.testing.expectEqual(0, fuel);
+    }
+    try fails(error.CounterExhausted, Dialog.start(alloc, program, false, &.{}, .{}));
 }

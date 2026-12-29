@@ -107,7 +107,8 @@ const Storage = struct {
     alloc: Allocator,
     memory: []u8,
     entry: usize,
-    operations: usize,
+    import_count: usize,
+    replies: ?[*]const d.ReplyKind,
     blocks: []d.Block,
 };
 
@@ -133,7 +134,13 @@ pub const CheckedProgram = opaque {
     }
 
     pub fn imports(self: *const CheckedProgram) usize {
-        return self.storage().operations;
+        return self.storage().import_count;
+    }
+
+    pub fn replyKind(self: *const CheckedProgram, site: usize) ?d.ReplyKind {
+        const s = self.storage();
+        if (site >= s.import_count) return null;
+        return if (s.replies) |kinds| kinds[site] else .bit;
     }
 
     pub fn block(self: *const CheckedProgram, index: usize) ?d.Block {
@@ -145,7 +152,9 @@ pub const CheckedProgram = opaque {
         if (source.signatures.len > limits.signatures or source.blocks.len > limits.blocks) {
             return error.TooLarge;
         }
-        if (source.operations > limits.imports) return error.TooLarge;
+        if (source.operations != 0 and source.replies.len != 0) return error.InvalidImports;
+        const import_count = @max(source.operations, source.replies.len);
+        if (import_count > limits.imports) return error.TooLarge;
         if (source.entry >= source.blocks.len) return error.InvalidEntry;
         for (source.signatures) |sig| {
             try valid(source, sig.input);
@@ -178,9 +187,14 @@ pub const CheckedProgram = opaque {
         var owner: []Storage = undefined;
         var blocks: []d.Block = undefined;
         var ops: []d.Op = undefined;
+        var replies: []d.ReplyKind = undefined;
         const memory = try reserve(alloc, .{
-            .{ &owner, 1 }, .{ &blocks, source.blocks.len }, .{ &ops, count },
+            .{ &owner, 1 },
+            .{ &blocks, source.blocks.len },
+            .{ &ops, count },
+            .{ &replies, source.replies.len },
         });
+        @memcpy(replies, source.replies);
         var pos: usize = 0;
         for (blocks, source.blocks) |*dest, b| {
             const body = ops[pos..][0..b.body.len];
@@ -193,7 +207,8 @@ pub const CheckedProgram = opaque {
             .alloc = alloc,
             .memory = memory,
             .entry = source.entry,
-            .operations = source.operations,
+            .import_count = import_count,
+            .replies = if (replies.len == 0) null else replies.ptr,
             .blocks = blocks,
         };
         return @ptrCast(&owner[0]);
@@ -202,11 +217,9 @@ pub const CheckedProgram = opaque {
     fn checkBlocks(source: d.Program) !void {
         for (source.blocks) |b| {
             const signature = source.signatures[b.signature];
-            var slots: Slots = .{ .program = source, .block = b };
-            slots.append(signature.input);
-            if (b.capture) |sort| slots.append(sort);
+            var slots = Slots.init(source, b);
             for (b.body) |op| slots.append(try infer(source, &slots, op, signature));
-            if (slots.distant_offers) try checkOffers(source, &slots, signature);
+            if (slots.distant_kind != null) try checkOffers(source, &slots, signature);
             try require(&slots, b.result, signature.output);
             if (b.branch) |edge| {
                 try require(&slots, edge.when, .bit);
@@ -228,13 +241,14 @@ pub const CheckedProgram = opaque {
 fn valid(source: d.Program, sort: Sort) !void {
     switch (sort) {
         .function, .binding => |i| if (i >= source.signatures.len) return error.InvalidSignature,
-        .unit, .bit, .cell => {},
+        .unit, .bit, .byte, .cell, .byte_cell => {},
     }
 }
 
 fn contents(location: Sort) !Sort {
     return switch (location) {
         .cell => .bit,
+        .byte_cell => .byte,
         .binding => |i| .{ .function = i },
         else => error.WrongSort,
     };
@@ -244,10 +258,18 @@ const Slots = struct {
     program: d.Program,
     block: d.Block,
     len: usize = 0,
-    distant_offers: bool = false,
-    walk_left: usize = 0,
+    distant_kind: ?d.ReplyKind = null,
+    mixed: bool = false,
+    walk_left: usize = std.math.maxInt(usize),
     recent: [192]Sort = undefined,
     older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
+
+    fn init(source: d.Program, block: d.Block) Slots {
+        var slots: Slots = .{ .program = source, .block = block };
+        slots.append(source.signatures[block.signature].input);
+        if (block.capture) |sort| slots.append(sort);
+        return slots;
+    }
 
     fn distant(self: *const Slots, position: usize, first: usize, count: usize) bool {
         return count > 1 and position - first > self.recent.len;
@@ -264,7 +286,7 @@ const Slots = struct {
         return if (hit.slot == i) hit.sort else null;
     }
 
-    fn earlier(self: *Slots, slot: usize) Sort {
+    fn earlier(self: *Slots, slot: usize) !Sort {
         var i = slot;
         var calls: usize = 0;
         var location: ?bool = null;
@@ -274,7 +296,16 @@ const Slots = struct {
             if (i == 1 and self.block.capture != null) break self.block.capture.?;
             const op = self.block.body[i - self.block.first()];
             switch (op) {
-                .literal, .negate, .both, .xor_bits, .perform, .request => break .bit,
+                .literal, .negate, .both, .xor_bits, .bit_at => break .bit,
+                .byte, .add_bytes => break .byte,
+                .perform => {
+                    const sig = self.program.signatures[self.block.signature];
+                    break replySort(sig.perform_result);
+                },
+                .request => |r| {
+                    const kind = try declaredReply(self.program, r.site);
+                    break replySort(kind);
+                },
                 .write => break .unit,
                 .close => |c| break .{ .function = self.program.blocks[c.block].signature },
                 .copy => |src| i = src,
@@ -286,7 +317,7 @@ const Slots = struct {
                 },
                 .handle => |h| {
                     calls += 1;
-                    i = h.body;
+                    i = h.on_return orelse h.body;
                 },
                 .call => |pair| {
                     calls += 1;
@@ -304,6 +335,7 @@ const Slots = struct {
         const cell = location orelse return sort;
         return switch (sort) {
             .bit, .cell => if (cell) .cell else .bit,
+            .byte, .byte_cell => if (cell) .byte_cell else .byte,
             .function, .binding => |sig| if (cell) .{ .binding = sig } else .{ .function = sig },
             .unit => unreachable,
         };
@@ -313,7 +345,7 @@ const Slots = struct {
 fn at(slots: *Slots, i: usize) !Sort {
     if (i >= slots.len) return error.InvalidSlot;
     if (slots.cached(i)) |known| return known;
-    const sort = slots.earlier(i);
+    const sort = try slots.earlier(i);
     slots.older[i % slots.older.len] = .{ .slot = i, .sort = sort };
     return sort;
 }
@@ -325,6 +357,7 @@ fn require(slots: *Slots, i: usize, sort: Sort) !void {
 fn effects(caller: d.Signature, callee: d.Signature) !void {
     if (callee.requests and !caller.requests) return error.UndeclaredEffect;
     if (callee.performs and !caller.performs) return error.UndeclaredEffect;
+    if (callee.performs and caller.perform_result != callee.perform_result) return error.WrongSort;
 }
 
 fn callable(
@@ -340,19 +373,49 @@ fn callable(
     return signature;
 }
 
-fn checkBitFunction(
+fn replySort(kind: d.ReplyKind) Sort {
+    return switch (kind) {
+        .bit => .bit,
+        .byte => .byte,
+    };
+}
+
+fn replyKindOf(
     source: d.Program,
     slots: *Slots,
     index: usize,
     caller: d.Signature,
-) !void {
-    const clause = try callable(source, slots, index, caller);
-    if (clause.input != .bit or clause.output != .bit) return error.WrongSort;
+) !d.ReplyKind {
+    return replyKind(try callable(source, slots, index, caller));
+}
+
+fn replyKind(clause: d.Signature) !d.ReplyKind {
+    if (clause.input != .bit) return error.WrongSort;
+    return switch (clause.output) {
+        .bit => .bit,
+        .byte => .byte,
+        else => error.WrongSort,
+    };
+}
+
+fn declaredReply(source: d.Program, site: usize) !d.ReplyKind {
+    if (site < source.operations) return .bit;
+    if (site >= source.replies.len) return error.InvalidSite;
+    return source.replies[site];
 }
 
 fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort {
     switch (op) {
         .literal => return .bit,
+        .byte => return .byte,
+        .add_bytes => |pair| {
+            for ([_]usize{ pair[0], pair[1] }) |i| try require(slots, i, .byte);
+            return .byte;
+        },
+        .bit_at => |bit| {
+            try require(slots, bit.value, .byte);
+            return .bit;
+        },
         .copy => |i| return at(slots, i),
         .negate => |i| {
             try require(slots, i, .bit);
@@ -364,6 +427,7 @@ fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort 
         },
         .fresh => |i| return switch (try at(slots, i)) {
             .bit => .cell,
+            .byte => .byte_cell,
             .function => |sig| .{ .binding = sig },
             else => error.WrongSort,
         },
@@ -390,15 +454,9 @@ fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort 
         .perform => |i| {
             if (!caller.performs) return error.UndeclaredEffect;
             try require(slots, i, .bit);
-            return .bit;
+            return replySort(caller.perform_result);
         },
-        .request => |r| {
-            if (!caller.requests) return error.UndeclaredEffect;
-            if (r.site >= source.operations) return error.InvalidSite;
-            try require(slots, r.payload, .bit);
-            if (r.computation) |slot| try checkBitFunction(source, slots, slot, caller);
-            return .bit;
-        },
+        .request => |r| return requestResult(source, slots, r, caller),
     }
 }
 
@@ -408,44 +466,96 @@ fn handle(
     h: @FieldType(d.Op, "handle"),
     caller: d.Signature,
 ) !Sort {
-    try checkBitFunction(source, slots, h.clause, caller);
+    const kind = try replyKindOf(source, slots, h.clause, caller);
     if (h.successors) |range| {
         if (range.first > slots.len or range.count > slots.len - range.first) {
             return error.InvalidSlot;
         }
         if (slots.distant(slots.len, range.first, range.count)) {
-            slots.distant_offers = true;
+            if (slots.distant_kind) |prior| slots.mixed = slots.mixed or prior != kind;
+            slots.distant_kind = kind;
         } else {
-            for (0..range.count) |i| try checkBitFunction(source, slots, range.first + i, caller);
+            for (0..range.count) |i| {
+                if (try replyKindOf(source, slots, range.first + i, caller) != kind) {
+                    return error.WrongSort;
+                }
+            }
         }
     }
     var inside = caller;
     inside.performs = true;
+    inside.perform_result = kind;
     const body = try callable(source, slots, h.body, inside);
     try require(slots, h.argument, body.input);
+    if (h.allow_shallow) try effects(caller, body);
+    if (h.on_return) |slot| {
+        const finish = try callable(source, slots, slot, caller);
+        if (!std.meta.eql(finish.input, body.output)) return error.WrongSort;
+        if (h.allow_shallow and !std.meta.eql(finish.output, body.output)) {
+            return error.WrongSort;
+        }
+        return finish.output;
+    }
     return body.output;
 }
 
-// Check lists directly until following references costs a block scan.
-// Each scan then certifies a new part of the union for all lists at once.
-// Ordinary closure lists stay linear. At most one scan per distinct end
-// and one scan-driven walk per covered slot bound total work by O(n²).
+fn requestResult(
+    source: d.Program,
+    slots: *Slots,
+    r: @FieldType(d.Op, "request"),
+    caller: d.Signature,
+) !Sort {
+    if (!caller.requests) return error.UndeclaredEffect;
+    const reply = try declaredReply(source, r.site);
+    try require(slots, r.payload, .bit);
+    if (!r.repeatable and r.successor_target == .performer) return error.OneShot;
+    if (r.nested) |index| {
+        if (r.repeatable or r.computation != null) return error.InvalidNested;
+        if (index >= source.blocks.len) return error.InvalidTarget;
+        const child = source.blocks[index];
+        if (child.capture != null) return error.InvalidCapture;
+        const sig = source.signatures[child.signature];
+        if (sig.performs) return error.UndeclaredEffect;
+        if (sig.input != .bit or sig.output != .bit or reply != .bit) {
+            return error.WrongSort;
+        }
+    }
+    if (r.computation) |slot| {
+        const computation = try callable(source, slots, slot, caller);
+        if (try replyKind(computation) != reply) return error.WrongSort;
+        if (r.successor_target == .performer and computation.performs) {
+            if (!std.meta.eql(caller.output, replySort(computation.perform_result))) {
+                return error.WrongSort;
+            }
+        }
+    }
+    return replySort(reply);
+}
+
+const Prefix = struct { end: usize = 0, kind: ?d.ReplyKind = null };
+
 fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
-    var cursor: usize = 0;
+    var prefix: Prefix = .{};
+    const replay_cost = std.math.maxInt(usize) - slots.walk_left;
+    var owners = Slots.init(source, slots.block);
     slots.walk_left = slots.len;
     for (slots.block.body, slots.block.first()..) |op, position| {
+        if (slots.mixed) owners.append(try infer(source, &owners, op, caller));
         if (op != .handle) continue;
         const range = op.handle.successors orelse continue;
         if (!slots.distant(position, range.first, range.count)) continue;
-        var i = @max(cursor, range.first);
-        while (i < range.first + range.count) {
+        const end = range.first + range.count;
+        if (prefix.end >= end) continue;
+        const kind = if (slots.mixed) owners.distant_kind.? else slots.distant_kind.?;
+        var i = @max(prefix.end, range.first);
+        while (i < end) {
             if (slots.walk_left == 0) {
-                cursor = try checkNext(source, slots, caller, cursor);
+                prefix = try checkNext(source, slots, caller, prefix, replay_cost);
                 slots.walk_left = slots.len;
-                i = @max(i, cursor);
+                i = @max(i, prefix.end);
                 continue;
             }
-            try checkBitFunction(source, slots, i, caller);
+            if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
             i += 1;
         }
     }
@@ -453,7 +563,14 @@ fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
 
 // Every offered slot below cursor is valid under this block's signature.
 // The caller has an uncovered slot, so at least one list extends past it.
-fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usize) !usize {
+fn checkNext(
+    source: d.Program,
+    slots: *Slots,
+    caller: d.Signature,
+    prefix: Prefix,
+    replay_cost: usize,
+) !Prefix {
+    const cursor = prefix.end;
     var first = slots.len;
     var end = cursor;
     for (slots.block.body, slots.block.first()..) |op, position| {
@@ -467,6 +584,42 @@ fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usiz
         end = limit;
     }
     std.debug.assert(end > cursor and end <= slots.len);
-    for (@max(first, cursor)..end) |i| try checkBitFunction(source, slots, i, caller);
-    return end;
+    const start = @max(first, cursor);
+    const kind = try replyKindOf(source, slots, start, caller);
+    if (first < cursor and kind != prefix.kind) return error.WrongSort;
+    if (!slots.mixed and kind != slots.distant_kind.?) return error.WrongSort;
+    for (start + 1..end) |i| {
+        if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
+    }
+    if (slots.mixed) try checkOwners(slots, caller, cursor, end, kind, replay_cost);
+    return .{ .end = end, .kind = kind };
+}
+
+fn checkOwners(
+    slots: *const Slots,
+    caller: d.Signature,
+    cursor: usize,
+    end: usize,
+    kind: d.ReplyKind,
+    replay_cost: usize,
+) !void {
+    const source = slots.program;
+    for ([_]bool{ false, true }) |replay| {
+        var owners = if (replay) Slots.init(source, slots.block) else slots.*;
+        owners.walk_left = replay_cost;
+        for (slots.block.body, slots.block.first()..) |op, position| {
+            if (replay) owners.append(try infer(source, &owners, op, caller));
+            if (op != .handle) continue;
+            const range = op.handle.successors orelse continue;
+            if (range.first < cursor or range.first >= end) continue;
+            if (!slots.distant(position, range.first, range.count)) continue;
+            if (!replay and owners.walk_left == 0 and replay_cost != std.math.maxInt(usize)) break;
+            const expected = if (replay)
+                owners.distant_kind.?
+            else
+                try replyKindOf(source, &owners, op.handle.clause, caller);
+            if (expected != kind) return error.WrongSort;
+        } else return;
+    }
+    unreachable;
 }
