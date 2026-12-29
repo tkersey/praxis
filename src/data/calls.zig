@@ -3,6 +3,7 @@ pub const Signature = struct {
     input: Sort,
     output: Sort,
     requests: bool = false,
+    performs: bool = false,
 };
 pub const Slot = usize;
 pub const Pair = struct { Slot, Slot };
@@ -18,7 +19,19 @@ pub const Op = union(enum) {
     write: Pair,
     close: struct { block: usize, capture: ?Slot = null },
     call: Pair,
-    request: struct { site: usize, payload: Slot },
+    handle: struct {
+        body: Slot,
+        argument: Slot,
+        clause: Slot,
+        successors: ?struct { first: Slot, count: usize } = null,
+    },
+    perform: Slot,
+    request: struct {
+        site: usize,
+        payload: Slot,
+        repeatable: bool = false,
+        computation: ?Slot = null,
+    },
 };
 
 pub const Block = struct {
