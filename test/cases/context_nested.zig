@@ -75,6 +75,66 @@ test "failed child allocation leaves the pending parent available" {
     try std.testing.checkAllAllocationFailures(alloc, nestedAllocation, .{});
 }
 
+const BeginOnAllocation = struct {
+    parent: *Dialog,
+    pending: Dialog.Request,
+    fail: bool,
+    result: ?anyerror = null,
+
+    fn allocator(self: *BeginOnAllocation) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = acquire,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = release,
+        } };
+    }
+
+    fn acquire(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *BeginOnAllocation = @ptrCast(@alignCast(ctx));
+        if (self.parent.beginNested(self.pending, alloc, exact)) |extra| {
+            extra.deinit();
+            self.result = error.UnexpectedSuccess;
+        } else |err| self.result = err;
+        if (self.fail) return null;
+        return alloc.rawAlloc(len, alignment, ra);
+    }
+
+    fn release(_: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        alloc.rawFree(bytes, alignment, ra);
+    }
+};
+
+test "a child allocation excludes a second start even when the allocation fails" {
+    const program = try Checked.admit(alloc, closed, .{});
+    defer program.deinit();
+    for ([_]bool{ false, true }) |fail| {
+        const parent = try Dialog.startLinear(alloc, program, false, names[0..1], exact);
+        defer parent.deinit();
+        var fuel: usize = 2;
+        const pending = (try parent.pump(&fuel)).request;
+        var hook = BeginOnAllocation{ .parent = parent, .pending = pending, .fail = fail };
+        const start = parent.beginNested(pending, hook.allocator(), exact);
+        const child = if (fail) retry: {
+            try fails(error.OutOfMemory, start);
+            try equal(pending, (try parent.pump(&fuel)).request);
+            try equal(1, fuel);
+            break :retry try parent.beginNested(pending, alloc, exact);
+        } else try start;
+        defer child.deinit();
+        try equal(error.ChildPending, hook.result orelse return error.MissingCallback);
+        try equal(pending, (try parent.pump(&fuel)).request);
+        try fails(error.ChildPending, parent.reply(pending, false, &fuel));
+        try equal(1, fuel);
+        var steps: usize = 2;
+        try equal(Dialog.Progress{ .returned = true }, try child.pump(&steps));
+        try expect(try parent.join(pending, child, &fuel));
+        try equal(0, fuel);
+        fuel = 1;
+        try equal(Dialog.Progress{ .returned = true }, try parent.pump(&fuel));
+    }
+}
+
 fn request(guest: *Dialog, site: usize, payload: bool) !Dialog.Request {
     var fuel: usize = 64;
     const r = (try guest.pump(&fuel)).request;

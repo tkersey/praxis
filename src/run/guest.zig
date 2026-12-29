@@ -495,6 +495,8 @@ pub const Dialog = opaque {
         try parent.match(request);
         const frame = parent.frames[parent.depth - 1];
         const entry = frame.block.body[frame.pc].request.nested orelse return error.NotNested;
+        parent.phase = .{ .joining = request };
+        errdefer parent.phase = .{ .waiting = request };
         const child = try Run.create(
             alloc,
             parent.program,
@@ -504,7 +506,6 @@ pub const Dialog = opaque {
             capacity,
         );
         child.origin = request.occurrence;
-        parent.phase = .{ .joining = request };
         return @ptrCast(child);
     }
 

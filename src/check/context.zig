@@ -459,13 +459,13 @@ fn handle(
         if (range.first > slots.len or range.count > slots.len - range.first) {
             return error.InvalidSlot;
         }
-        // Each list must match its own clause, even inside a longer list.
-        // The sweep below proves the rest of a distant list is homogeneous.
-        const distant = slots.distant(slots.len, range.first, range.count);
-        if (distant) slots.distant_offers = true;
-        for (0..if (distant) 1 else range.count) |i| {
-            if (try replyKindOf(source, slots, range.first + i, caller) != kind) {
-                return error.WrongSort;
+        if (slots.distant(slots.len, range.first, range.count)) {
+            slots.distant_offers = true;
+        } else {
+            for (0..range.count) |i| {
+                if (try replyKindOf(source, slots, range.first + i, caller) != kind) {
+                    return error.WrongSort;
+                }
             }
         }
     }
@@ -512,12 +512,10 @@ fn requestResult(
     return replySort(reply);
 }
 
-// Check lists directly until following references costs a block scan.
-// Each scan then certifies a new part of the union for all lists at once.
-// Ordinary closure lists stay linear. At most one scan per distinct end
-// and one scan-driven walk per covered slot bound total work by O(n²).
 fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
     var cursor: usize = 0;
+    var clause: ?usize = null;
+    var kind: d.ReplyKind = undefined;
     slots.walk_left = slots.len;
     for (slots.block.body, slots.block.first()..) |op, position| {
         if (op != .handle) continue;
@@ -525,7 +523,10 @@ fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
         if (!slots.distant(position, range.first, range.count)) continue;
         const end = range.first + range.count;
         if (cursor >= end) continue;
-        const kind = try replyKindOf(source, slots, range.first, caller);
+        if (clause != op.handle.clause) {
+            clause = op.handle.clause;
+            kind = try replyKindOf(source, slots, op.handle.clause, caller);
+        }
         var i = @max(cursor, range.first);
         while (i < end) {
             if (slots.walk_left == 0) {
@@ -556,10 +557,18 @@ fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usiz
         end = limit;
     }
     std.debug.assert(end > cursor and end <= slots.len);
-    // If this list overlaps the prefix, its first member binds the new tail.
     const kind = try replyKindOf(source, slots, first, caller);
     for (@max(first, cursor)..end) |i| {
         if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
+    }
+    for (slots.block.body, slots.block.first()..) |op, position| {
+        if (op != .handle) continue;
+        const range = op.handle.successors orelse continue;
+        if (range.first < cursor or range.first >= end) continue;
+        if (!slots.distant(position, range.first, range.count)) continue;
+        if (try replyKindOf(source, slots, op.handle.clause, caller) != kind) {
+            return error.WrongSort;
+        }
     }
     return end;
 }

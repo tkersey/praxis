@@ -222,7 +222,6 @@ test "overlap shares a reply kind but adjacent offers can differ" {
     @memset(code[268..462], .{ .literal = false });
     const install = d.Op{ .handle = .{ .body = 1, .argument = 0, .clause = 1 } };
     @memset(code[462..], install);
-    // Repeated byte lists force the sweep across two overlapping bit lists.
     for (code[462..475]) |*op| {
         op.handle.clause = 141;
         op.handle.successors = .{ .first = 141, .count = 128 };
@@ -292,5 +291,41 @@ test "§6.3 direct pairs stay checked after a shared distant list" {
             try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
             pairs[index] = closure;
         }
+    }
+}
+
+test "distant pairs sharing a copy chain still match every clause" {
+    const n = 4096;
+    const code = try alloc.alloc(d.Op, 2 * n + 260);
+    defer alloc.free(code);
+    code[0] = .{ .close = .{ .block = 1 } };
+    for (1..n + 1) |i| code[i] = .{ .copy = i };
+    @memset(code[n + 1 .. n + 66], .{ .copy = n + 1 });
+    code[n + 66] = .{ .close = .{ .block = 2 } };
+    @memset(code[n + 67 .. n + 260], .{ .literal = false });
+    const handles = code[n + 260 ..];
+    @memset(handles, .{ .handle = .{
+        .body = 1,
+        .argument = 0,
+        .clause = 1,
+        .successors = .{ .first = n + 1, .count = 2 },
+    } });
+    const program = d.Program{
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit },
+            .{ .input = .bit, .output = .byte },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = code, .result = code.len },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 1, .body = &.{.{ .byte = 0 }}, .result = 1 },
+        },
+    };
+    for ([_]usize{ 0, 64 }) |stride| {
+        for (handles, 0..) |*op, i| op.handle.successors.?.first = n + 1 + stride * (i % 2);
+        (try Checked.admit(alloc, program, .{})).deinit();
+        handles[n - 1].handle.clause = n + 67;
+        try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+        handles[n - 1].handle.clause = 1;
     }
 }
