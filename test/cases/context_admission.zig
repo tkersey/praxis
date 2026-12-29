@@ -676,3 +676,466 @@ test "literal admission checks the entire encoded length before reserving storag
     try equal(1, fixed.end_index);
     try equal(91, prefix[0]);
 }
+
+fn recover(a: std.mem.Allocator) !void {
+    var transport: [4096]u8 = undefined;
+    const image: Checked.Runtime = blk: {
+        const issuer = try Checked.issueRuntime(a, source, .{}, contract, transport.len);
+        defer issuer.deinit();
+        const issued = issuer.runtime().?;
+        @memcpy(transport[0..issued.bytes.len], issued.bytes);
+        break :blk .{ .identity = issued.identity, .bytes = transport[0..issued.bytes.len] };
+    };
+    const program = try p.check.context.admit(a, image.bytes, image.identity, .{
+        .signatures = signatures.len,
+        .blocks = blocks.len,
+        .operations = 15,
+        .imports = 0,
+        .max_bytes = image.bytes.len,
+    });
+    defer program.deinit();
+    @memset(&transport, 0);
+    try equal(image.identity.binding, program.binding().?);
+    try equal(image.identity, program.runtime().?.identity);
+    for (blocks, 0..) |b, i| try testing.expectEqualDeep(b, program.block(i).?);
+    for ([_]bool{ false, true }) |bit| {
+        const guest = try Guest.start(a, program, bit, exact);
+        defer guest.deinit();
+        var fuel: usize = if (bit) 19 else 14;
+        try equal(@as(?bool, bit), try guest.pump(&fuel));
+        try equal(0, fuel);
+    }
+}
+
+test "§10.2 admit a literal runtime after producer destruction at every allocation boundary" {
+    try testing.checkAllAllocationFailures(alloc, recover, .{});
+}
+
+const admit = p.check.context.admit;
+
+test "§10.3 runtime admission recovers shorthand without a second table" {
+    const count = 4096;
+    var bytes: [2 * count + 1024]u8 align(16) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&bytes);
+    const program = blk: {
+        const issuer = try Checked.issueRuntime(alloc, .{
+            .operations = count,
+            .signatures = &.{unary},
+            .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+        }, .{}, contract, bytes.len);
+        defer issuer.deinit();
+        const image = issuer.runtime().?;
+        break :blk try admit(fixed.allocator(), image.bytes, image.identity, .{});
+    };
+    defer program.deinit();
+    try equal(count, program.imports());
+    try equal(d.ReplyKind.bit, program.replyKind(count - 1).?);
+    try equal(null, program.replyKind(count));
+    try testing.expectEqualDeep(unary, program.signature(0).?);
+    try equal(null, program.signature(1));
+}
+
+fn rehash(bytes: []u8, binding: [32]u8) p.check.Identity {
+    std.mem.writeInt(u64, bytes[8..16], bytes.len - 48, .little);
+    bytes[16..48].* = fixtureDigest(bytes[0..16], bytes[48..]);
+    return .{ .binding = binding, .digest = bytes[16..48].* };
+}
+
+test "§10.2 inert table readers stop at their own boundaries and leave admission to check" {
+    const wire = p.data.literal_reader;
+    const c = p.data.catalog;
+    const binding: [32]u8 = @splat(0x71);
+    var bytes = runtimeFixture(binding, true);
+    bytes[184] = 2; // A canonical result index, outside this block's two slots.
+    const id = rehash(&bytes, binding);
+    const header = try wire.header(&bytes, bytes.len);
+    try equal(id.digest, header.digest);
+    try equal(binding, header.binding);
+    const limits: wire.Limits = .{
+        .signatures = 1,
+        .blocks = 1,
+        .operations = 1,
+        .imports = 0,
+        .max_bytes = bytes.len,
+    };
+    var rows = try wire.tables(header.rest, limits);
+    try equal(c.BlockId, @TypeOf(rows.entry));
+    try testing.expectEqualDeep(unary, try rows.signatures.reader.signature());
+    try fails(error.Malformed, rows.signatures.reader.signature());
+    try fails(error.Malformed, rows.replies.reader.reply());
+    var block = try rows.blocks.reader.block(1);
+    try equal(c.SignatureId, @TypeOf(block.signature));
+    try equal(c.SlotId, @TypeOf(block.result));
+    try equal(2, @backingInt(block.result));
+    try equal(?c.CallBranch, @TypeOf(block.branch));
+    try equal(true, (try block.body.reader.op()).literal);
+    try fails(error.Malformed, block.body.reader.op());
+    try fails(error.Malformed, rows.blocks.reader.block(1));
+    try fails(error.InvalidSlot, admit(alloc, &bytes, id, .{}));
+}
+
+test "§10.2 one-shot requests are canonical only for the ambient target" {
+    const binding: [32]u8 = @splat(0x71);
+    const fixture = runtimeFixture(binding, true);
+    const one_bit_import = [_]u8{ 1, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+    const performer = [_]u8{ 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var reader = p.data.literal_reader.Reader{ .rest = &performer };
+    try fails(error.OneShot, reader.op());
+    // Replace the empty imports and the sole literal with a request on site zero.
+    var bytes = fixture[0..144].* ++ one_bit_import ++ fixture[152..181].* ++
+        performer ++ fixture[184..].*;
+    bytes[140] = 1; // The signature permits requests.
+    const invalid = rehash(&bytes, binding);
+    try fails(error.OneShot, admit(testing.failing_allocator, &bytes, invalid, .{}));
+    bytes[183] = 16;
+    const valid = rehash(&bytes, binding);
+    const ambient = try admit(alloc, &bytes, valid, .{});
+    defer ambient.deinit();
+    const request = ambient.block(0).?.body[0].request;
+    try equal(.ambient, request.successor_target);
+    try equal(false, request.repeatable);
+}
+
+test "§10.2 raw operand readers reject truncated fields and overflowing successor spans" {
+    const Reader = p.data.literal_reader.Reader;
+    const performer = [_]u8{
+        17, 0, 2, 1, 0, 0, 3, 0, 0, 0, 1, 1, 5, 0, 0, 0, 0,
+    };
+    for (0..performer.len) |n| {
+        var truncated = Reader{ .rest = performer[0..n] };
+        try fails(error.Malformed, truncated.op());
+    }
+    var reader = Reader{ .rest = &performer };
+    const request = (try reader.op()).request;
+    try equal(258, request.site);
+    try equal(3, request.payload);
+    try equal(true, request.repeatable);
+    try equal(.performer, request.successor_target);
+    try equal(5, request.computation.?);
+    try testing.expect(request.nested == null);
+    for ([_]usize{ 10, 11, 16 }) |flag| {
+        var bad = performer;
+        bad[flag] = 2;
+        reader = .{ .rest = &bad };
+        try fails(error.Malformed, reader.op());
+    }
+    var nested = performer;
+    nested[16] = 1;
+    reader = .{ .rest = &nested };
+    try fails(error.Malformed, reader.op());
+    var span = [_]u8{
+        14,  0,   1,   0,   0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 1,
+        255, 255, 255, 255, 1, 0, 0, 0,
+    };
+    reader = .{ .rest = &span };
+    try equal(std.math.maxInt(u32), (try reader.op()).handle.successors.?.first);
+    span[21] = 2;
+    reader = .{ .rest = &span };
+    try fails(error.IndexTooLarge, reader.op());
+}
+
+test "§10.2 independently bounded runtime rejects truncated or extended canonical bodies" {
+    const binding = try sourceBinding(.{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    });
+    const bytes = runtimeFixture(binding, false);
+    const expected: p.check.Identity = .{ .binding = binding, .digest = bytes[16..48].* };
+    var refusing = testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const a = refusing.allocator();
+    for (0..bytes.len) |i| {
+        var truncated = bytes;
+        const id = if (i < 48) expected else rehash(truncated[0..i], binding);
+        try fails(error.Malformed, admit(a, truncated[0..i], id, .{}));
+    }
+    var extended = bytes ++ [_]u8{0};
+    const extra = rehash(&extended, binding);
+    try fails(error.Malformed, admit(a, &extended, extra, .{}));
+    var other = expected;
+    other.binding[0] ^= 1;
+    try fails(error.IdentityMismatch, admit(a, &bytes, other, .{}));
+    try fails(error.IdentityMismatch, admit(a, &runtimeFixture(binding, true), expected, .{}));
+    for ([_]usize{ 88, 232 }) |offset| {
+        var bad = bytes;
+        bad[offset] ^= 1;
+        try fails(error.BadDigest, admit(a, &bad, expected, .{}));
+        _ = rehash(&bad, binding);
+        try fails(error.IdentityMismatch, admit(a, &bad, expected, .{}));
+    }
+    try fails(error.TooLarge, admit(a, &bytes, expected, .{ .max_bytes = bytes.len - 1 }));
+    for ([_]usize{ 128, 144, 160, 173, 224 }) |offset| {
+        var bad = bytes;
+        @memset(bad[offset..][0..8], 0xff);
+        const id = rehash(&bad, binding);
+        try fails(error.TooLarge, admit(a, &bad, id, .{}));
+    }
+    try testing.expect(!refusing.has_induced_failure);
+    const program = try admit(alloc, &bytes, expected, .{ .max_bytes = bytes.len });
+    defer program.deinit();
+    try program.verifyRuntime(&bytes, expected);
+}
+
+test "§10.2 a matching envelope cannot excuse a malformed literal program" {
+    const binding: [32]u8 = @splat(0x4f);
+    const bytes = runtimeFixture(binding, false);
+    var data: [2048]u8 align(16) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&data);
+    const a = fixed.allocator();
+    const prefix = try a.create(u8);
+    prefix.* = 0x45;
+    const Mutation = struct { at: usize, value: u8, failure: anyerror };
+    for ([_]Mutation{
+        .{ .at = 48, .value = 1, .failure = error.Unsupported },
+        .{ .at = 82, .value = 11, .failure = error.Malformed },
+        .{ .at = 84, .value = 2, .failure = error.Malformed },
+        .{ .at = 86, .value = 1, .failure = error.Malformed },
+        .{ .at = 120, .value = 1, .failure = error.Malformed },
+        .{ .at = 136, .value = 0, .failure = error.Unsupported },
+        .{ .at = 138, .value = 3, .failure = error.InvalidEntry },
+        .{ .at = 140, .value = 2, .failure = error.Malformed },
+        .{ .at = 141, .value = 1, .failure = error.UndeclaredEffect },
+        .{ .at = 142, .value = 0, .failure = error.Unsupported },
+        .{ .at = 152, .value = 1, .failure = error.Malformed },
+        .{ .at = 168, .value = 1, .failure = error.InvalidSignature },
+        .{ .at = 172, .value = 2, .failure = error.Malformed },
+        .{ .at = 181, .value = 1, .failure = error.InvalidSlot },
+        .{ .at = 185, .value = 2, .failure = error.Malformed },
+        .{ .at = 186, .value = 1, .failure = error.Malformed },
+        .{ .at = 194, .value = 2, .failure = error.Malformed },
+        .{ .at = 202, .value = 0, .failure = error.Malformed },
+        .{ .at = 204, .value = 0, .failure = error.Malformed },
+        .{ .at = 212, .value = 1, .failure = error.InvalidEntry },
+        .{ .at = 216, .value = 1, .failure = error.Malformed },
+        .{ .at = 233, .value = 0, .failure = error.Malformed },
+        .{ .at = 241, .value = 1, .failure = error.Malformed },
+    }) |change| {
+        var bad = bytes;
+        bad[change.at] = change.value;
+        const id = rehash(&bad, binding);
+        try fails(change.failure, admit(a, &bad, id, .{}));
+        try equal(1, fixed.end_index);
+        try equal(0x45, prefix.*);
+    }
+    var literal = runtimeFixture(binding, true);
+    const bit_at = [_]u8{ 4, 0, 0, 0, 0, 0, 8 };
+    var projection = literal[0..181].* ++ bit_at ++ literal[184..].*;
+    const invalid_index = rehash(&projection, binding);
+    try fails(error.Malformed, admit(alloc, &projection, invalid_index, .{}));
+    literal[183] = 2;
+    const invalid_bit = rehash(&literal, binding);
+    try fails(error.Malformed, admit(alloc, &literal, invalid_bit, .{}));
+    literal[181] = 0;
+    const invalid_tag = rehash(&literal, binding);
+    try fails(error.Unsupported, admit(alloc, &literal, invalid_tag, .{}));
+}
+
+const handler: d.Program = .{
+    .entry = 5,
+    .signatures = &.{
+        .{ .input = .bit, .output = .bit, .requests = true },
+        .{ .input = .bit, .output = .bit, .performs = true, .perform_result = .byte },
+        .{ .input = .bit, .output = .byte },
+        unary,
+        .{ .input = .{ .binding = 2 }, .output = .{ .function = 2 } },
+        .{ .input = .unit, .output = .unit },
+    },
+    .replies = &.{ .byte, .bit },
+    .blocks = &.{
+        .{ .signature = 5, .body = &.{}, .result = 0 },
+        .{ .signature = 1, .body = &.{
+            .{ .perform = 0 },
+            .{ .bit_at = .{ .value = 1, .index = 1 } },
+        }, .result = 2 },
+        .{ .signature = 2, .body = &.{
+            .{ .byte = 42 }, .{ .fresh = 1 }, .{ .read = 2 },
+        }, .result = 3 },
+        .{ .signature = 3, .body = &.{.{ .copy = 0 }}, .result = 1 },
+        .{ .signature = 4, .capture = .byte_cell, .body = &.{.{ .read = 0 }}, .result = 2 },
+        .{ .signature = 0, .body = &.{
+            .{ .close = .{ .block = 1 } },
+            .{ .close = .{ .block = 2 } },
+            .{ .close = .{ .block = 3 } },
+            .{ .handle = .{
+                .body = 1,
+                .argument = 0,
+                .clause = 2,
+                .on_return = 3,
+                .successors = .{ .first = 2, .count = 1 },
+            } },
+            .{ .request = .{ .site = 0, .payload = 4, .repeatable = true, .computation = 2 } },
+            .{ .add_bytes = .{ 5, 5 } },
+            .{ .bit_at = .{ .value = 6, .index = 6 } },
+            .{ .request = .{ .site = 1, .payload = 7, .nested = 3 } },
+        }, .result = 8 },
+    },
+};
+
+test "§6.3 decoded handlers retain reply types, computed values and nested control" {
+    const Dialog = p.run.context.Dialog;
+    const names = [_]Dialog.Name{ @splat('C'), @splat('N') };
+    const program = blk: {
+        const issuer = try Checked.issueRuntime(alloc, handler, .{}, contract, 4096);
+        defer issuer.deinit();
+        const image = issuer.runtime().?;
+        const limits: p.check.context.Limits = .{
+            .signatures = 6,
+            .blocks = 6,
+            .operations = 16,
+            .imports = 2,
+            .max_bytes = image.bytes.len,
+        };
+        inline for (.{ "signatures", "blocks", "operations", "imports", "max_bytes" }) |field| {
+            var short = limits;
+            @field(short, field) -= 1;
+            try fails(error.TooLarge, admit(alloc, image.bytes, image.identity, short));
+        }
+        break :blk try admit(alloc, image.bytes, image.identity, limits);
+    };
+    defer program.deinit();
+    try equal(handler.entry, program.entry());
+    for (handler.signatures, 0..) |sig, i| try testing.expectEqualDeep(sig, program.signature(i).?);
+    for (handler.replies, 0..) |reply, i| try equal(reply, program.replyKind(i).?);
+    for (handler.blocks, 0..) |b, i| try testing.expectEqualDeep(b, program.block(i).?);
+    const guest = try Dialog.start(alloc, program, false, &names, .{});
+    defer guest.deinit();
+    var fuel: usize = 64;
+    const first = (try guest.pump(&fuel)).request;
+    try equal(names[0], first.name);
+    try equal(d.ReplyKind.byte, first.reply_kind);
+    try testing.expect(first.payload);
+    try fails(error.WrongSort, guest.reply(first, false, &fuel));
+    try testing.expect(try guest.replyWith(first, false, &fuel));
+    const second = (try guest.pump(&fuel)).request;
+    try equal(names[1], second.name);
+    try equal(d.ReplyKind.bit, second.reply_kind);
+    try testing.expect(second.payload);
+    const child = try guest.beginNested(second, alloc, .{});
+    defer child.deinit();
+    try testing.expect((try child.pump(&fuel)).returned);
+    try testing.expect(try guest.join(second, child, &fuel));
+    try testing.expect((try guest.pump(&fuel)).returned);
+}
+
+test "§10.3 runtime admission and release restore the fixed prefix through the first fit" {
+    var data: [8192]u8 align(16) = undefined;
+    const issuer = try Checked.issueRuntime(alloc, source, .{}, contract, 4096);
+    defer issuer.deinit();
+    const image = issuer.runtime().?;
+    for (0..16) |offset| {
+        var low: usize = offset;
+        var high: usize = data.len;
+        while (low <= high) {
+            const limit = low + (high - low) / 2;
+            var fixed = std.heap.FixedBufferAllocator.init(data[0..limit]);
+            const a = fixed.allocator();
+            const prefix = try a.alloc(u8, offset);
+            @memset(prefix, 0x45);
+            if (admit(a, image.bytes, image.identity, .{})) |program| {
+                try program.verifyRuntime(image.bytes, image.identity);
+                program.deinit();
+                high = limit - 1;
+            } else |err| {
+                try equal(error.OutOfMemory, err);
+                low = limit + 1;
+            }
+            try equal(offset, fixed.end_index);
+            try testing.expect(std.mem.allEqual(u8, prefix, 0x45));
+        }
+        try testing.expect(low <= data.len);
+    }
+}
+
+fn admitSmall(a: std.mem.Allocator, wire: bool) !*const Checked {
+    if (!wire) return Checked.admit(a, .{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    }, .{});
+    const binding: [32]u8 = @splat(0x4f);
+    const bytes = runtimeFixture(binding, false);
+    return admit(a, &bytes, .{ .binding = binding, .digest = bytes[16..48].* }, .{});
+}
+
+fn rejectBeforeRetry(a: std.mem.Allocator, wire: bool) !void {
+    if (!wire) return fails(error.InvalidSlot, Checked.admit(a, .{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{.{ .literal = true }}, .result = 2 }},
+    }, .{}));
+    const binding: [32]u8 = @splat(0x4f);
+    var bad = runtimeFixture(binding, true);
+    bad[184] = 2;
+    const id = rehash(&bad, binding);
+    try fails(error.InvalidSlot, admit(a, &bad, id, .{}));
+}
+
+test "§10.3 malformed blocks preserve the only resize for admission and startup" {
+    for ([_]bool{ true, false }) |wire| {
+        var meter = testing.FailingAllocator.init(alloc, .{});
+        (try admitSmall(meter.allocator(), wire)).deinit();
+        const size = std.mem.alignForward(usize, meter.allocated_bytes + 1, 2);
+        for ([_]bool{ false, true }) |reject| {
+            var data: [8192]u8 align(16) = undefined;
+            var space = std.heap.FixedBufferAllocator.init(&data);
+            var once = testing.FailingAllocator.init(space.allocator(), .{});
+            var arena = std.heap.ArenaAllocator.init(once.allocator());
+            defer arena.deinit();
+            const a = arena.allocator();
+            _ = try a.alloc(u8, size);
+            try testing.expect(arena.reset(.{ .retain_with_limit = size }));
+            const prefix = try a.create(u8);
+            prefix.* = 0x34;
+            once.fail_index = once.alloc_index;
+            once.resize_fail_index = once.resize_index + 1;
+            if (reject) try rejectBeforeRetry(a, wire);
+            const program = try admitSmall(a, wire);
+            defer program.deinit();
+            const run = try Guest.start(a, program, true, .{
+                .frames = 1,
+                .values = 128,
+                .closures = 0,
+                .cells = 0,
+            });
+            defer run.deinit();
+            var fuel: usize = 1;
+            try equal(@as(?bool, true), try run.pump(&fuel));
+            try equal(0x34, prefix.*);
+        }
+    }
+}
+
+test "§10.3 decoding uses one reservation even when slot types exceed the image" {
+    const copies: [192]d.Op = @splat(.{ .copy = 0 });
+    const issuer = try Checked.issueRuntime(alloc, .{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &copies, .result = copies.len }},
+    }, .{}, contract, 4096);
+    defer issuer.deinit();
+    const image = issuer.runtime().?;
+    try testing.expect(image.bytes.len < (1 + copies.len) * @sizeOf(d.Sort));
+    var once = testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    const program = try admit(once.allocator(), image.bytes, image.identity, .{});
+    defer program.deinit();
+    try testing.expect(!once.has_induced_failure);
+    try program.verifyRuntime(image.bytes, image.identity);
+    try testing.expectEqualDeep(issuer.block(0).?, program.block(0).?);
+
+    const small = try Checked.issueRuntime(alloc, .{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    }, .{}, contract, 512);
+    defer small.deinit();
+    const next = small.runtime().?;
+    var data: [4096]u8 align(16) = undefined;
+    var space = std.heap.FixedBufferAllocator.init(&data);
+    var arena = std.heap.ArenaAllocator.init(space.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = try a.alloc(u8, 1);
+    prefix[0] = 91;
+    for (0..4) |_| {
+        try fails(error.OutOfMemory, admit(a, image.bytes, image.identity, .{}));
+        const loaded = try admit(a, next.bytes, next.identity, .{});
+        defer loaded.deinit();
+        try loaded.verifyRuntime(next.bytes, next.identity);
+        try equal(91, prefix[0]);
+    }
+}

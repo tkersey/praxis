@@ -4,6 +4,7 @@ const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 const Sort = d.Sort;
 const literal = @import("guest_source.zig");
+const decode = @import("guest_decode.zig");
 const Identity = @import("root.zig").Identity;
 
 const Fixed = std.heap.FixedBufferAllocator;
@@ -112,23 +113,96 @@ const Storage = struct {
     alloc: Allocator,
     memory: []u8,
     entry: usize,
+    signatures: []d.Signature,
     import_count: usize,
     replies: ?[*]const d.ReplyKind,
     blocks: []d.Block,
     evidence: union(enum) { none, bound: [32]u8, issued: []const u8 },
+
+    fn create(
+        alloc: Allocator,
+        input: decode.Program,
+        layout: CheckedProgram.Layout,
+        stored: usize,
+        image_len: usize,
+    ) !struct { owner: *Storage, image: []u8 } {
+        var owner: []Storage = undefined;
+        var signatures: []d.Signature = undefined;
+        var blocks: []d.Block = undefined;
+        var ops: []d.Op = undefined;
+        var image: []u8 = undefined;
+        var replies: []d.ReplyKind = undefined;
+        const memory = try reserve(alloc, .{
+            .{ &owner, 1 },
+            .{ &signatures, input.signatures.len },
+            .{ &blocks, input.blocks.len },
+            .{ &ops, layout.ops },
+            .{ &image, image_len },
+            .{ &replies, stored },
+        });
+        var source = input;
+        for (signatures) |*sig| sig.* = source.signatures.take();
+        if (source.operations != 0) {
+            @memset(replies, .bit);
+        } else {
+            for (replies) |*reply| reply.* = source.replies.take();
+        }
+        var pos: usize = 0;
+        for (blocks) |*dest| {
+            var b = source.blocks.take();
+            const body = ops[pos..][0..b.body.len];
+            for (body) |*op| op.* = b.body.take();
+            dest.* = .{
+                .signature = b.signature,
+                .capture = b.capture,
+                .body = body,
+                .result = b.result,
+                .branch = b.branch,
+            };
+            pos += body.len;
+        }
+        owner[0] = .{
+            .alloc = alloc,
+            .memory = memory,
+            .entry = source.entry,
+            .signatures = signatures,
+            .import_count = layout.replies,
+            .replies = if (replies.len == 0) null else replies.ptr,
+            .blocks = blocks,
+            .evidence = .none,
+        };
+        return .{ .owner = &owner[0], .image = image };
+    }
 };
+
+pub fn admit(
+    alloc: Allocator,
+    bytes: []const u8,
+    expected: Identity,
+    limits: Limits,
+) !*const CheckedProgram {
+    const source = try decode.read(bytes, expected, limits);
+    const layout = CheckedProgram.validate(source, limits, true) catch |err| switch (err) {
+        error.IndexTooLarge => return error.InvalidSlot,
+        else => |e| return e,
+    };
+    const buffer = try Storage.create(alloc, source, layout, source.replies.len, bytes.len);
+    @memcpy(buffer.image, bytes);
+    buffer.owner.evidence = .{ .issued = buffer.image };
+    return @ptrCast(buffer.owner);
+}
 
 pub const Limits = struct {
     signatures: usize = 1 << 20,
     blocks: usize = 1 << 20,
     operations: usize = 1 << 22,
     imports: usize = 1 << 20,
+    max_bytes: usize = 64 << 20,
 };
 
 pub const CheckedProgram = opaque {
     pub const Contract = literal.Contract;
     pub const Runtime = struct { bytes: []const u8, identity: Identity };
-
     fn storage(self: *const CheckedProgram) *const Storage {
         return @ptrCast(@alignCast(self));
     }
@@ -155,6 +229,11 @@ pub const CheckedProgram = opaque {
     pub fn block(self: *const CheckedProgram, index: usize) ?d.Block {
         const blocks = self.storage().blocks;
         return if (index < blocks.len) blocks[index] else null;
+    }
+
+    pub fn signature(self: *const CheckedProgram, index: usize) ?d.Signature {
+        const signatures = self.storage().signatures;
+        return if (index < signatures.len) signatures[index] else null;
     }
 
     pub fn admit(alloc: Allocator, source: d.Program, limits: Limits) !*const CheckedProgram {
@@ -206,7 +285,7 @@ pub const CheckedProgram = opaque {
 
     const Layout = struct { ops: usize, replies: usize };
 
-    fn validate(source: d.Program, limits: Limits, comptime literal_profile: bool) !Layout {
+    fn validate(source: decode.Program, limits: Limits, comptime literal_profile: bool) !Layout {
         if (source.signatures.len > limits.signatures or source.blocks.len > limits.blocks) {
             return error.TooLarge;
         }
@@ -214,13 +293,17 @@ pub const CheckedProgram = opaque {
         const import_count = @max(source.operations, source.replies.len);
         if (import_count > limits.imports) return error.TooLarge;
         if (source.entry >= source.blocks.len) return error.InvalidEntry;
-        for (source.signatures) |sig| {
+        var signatures = source.signatures;
+        for (0..signatures.len) |_| {
+            const sig = signatures.take();
             try valid(source, sig.input);
             try valid(source, sig.output);
         }
         var count: usize = 0;
         var remaining = limits.operations;
-        for (source.blocks) |b| {
+        var blocks = source.blocks;
+        for (0..blocks.len) |_| {
+            const b = blocks.take();
             if (b.signature >= source.signatures.len) return error.InvalidSignature;
             if (b.capture) |sort| try valid(source, sort);
             if (b.body.len > remaining) return error.TooLarge;
@@ -230,7 +313,9 @@ pub const CheckedProgram = opaque {
             if (literal_profile and count > max_reservation / @sizeOf(d.Op)) {
                 return error.OutOfMemory;
             }
-            for (b.body) |op| {
+            var body = b.body;
+            for (0..body.len) |_| {
+                const op = body.take();
                 if (op != .handle) continue;
                 const range = op.handle.successors orelse continue;
                 if (range.count > remaining) return error.TooLarge;
@@ -238,8 +323,8 @@ pub const CheckedProgram = opaque {
             }
             _ = std.math.add(usize, b.first(), b.body.len) catch return error.TooLarge;
         }
-        const root = source.blocks[source.entry];
-        const sig = source.signatures[root.signature];
+        const root = source.blocks.at(source.entry);
+        const sig = source.signatures.at(root.signature);
         if (root.capture != null or sig.input != .bit or sig.output != .bit) {
             return error.InvalidEntry;
         }
@@ -259,7 +344,8 @@ pub const CheckedProgram = opaque {
             .issued => struct { contract: Contract, max_bytes: usize },
         },
     ) !*const CheckedProgram {
-        const layout = try validate(source, limits, mode != .plain);
+        const input = decode.Program.from(source);
+        const layout = try validate(input, limits, mode != .plain);
         const overhead = if (mode == .bound) @sizeOf(Storage) else 0;
         if (mode != .plain and layout.replies > max_reservation - overhead) {
             return error.OutOfMemory;
@@ -277,63 +363,41 @@ pub const CheckedProgram = opaque {
             .issued => options.contract,
         };
         if (mode != .plain) _ = try literal.sourceSize(source, contract);
-        var image: []u8 = undefined;
-        var owner: []Storage = undefined;
-        var blocks: []d.Block = undefined;
-        var ops: []d.Op = undefined;
-        var replies: []d.ReplyKind = undefined;
-        const memory = try reserve(alloc, .{
-            .{ &owner, 1 },
-            .{ &blocks, source.blocks.len },
-            .{ &ops, layout.ops },
-            .{ &replies, stored },
-            .{ &image, image_len },
-        });
-        errdefer alloc.free(memory);
-        if (source.replies.len != 0) @memcpy(replies, source.replies) else @memset(replies, .bit);
-        var pos: usize = 0;
-        for (blocks, source.blocks) |*dest, b| {
-            const body = ops[pos..][0..b.body.len];
-            @memcpy(body, b.body);
-            dest.* = b;
-            dest.body = body;
-            pos += body.len;
-        }
-        owner[0] = .{
-            .alloc = alloc,
-            .memory = memory,
-            .entry = source.entry,
-            .import_count = layout.replies,
-            .replies = if (replies.len == 0) null else replies.ptr,
-            .blocks = blocks,
-            .evidence = .none,
-        };
+        const buffer = try Storage.create(alloc, input, layout, stored, image_len);
+        errdefer alloc.free(buffer.owner.memory);
         if (mode != .plain) {
             const id = try literal.bind(source, contract);
-            owner[0].evidence = if (mode == .bound)
+            const image = buffer.image;
+            buffer.owner.evidence = if (mode == .bound)
                 .{ .bound = id }
             else
                 .{ .issued = try literal.emit(image, source, id, contract) };
         }
-        return @ptrCast(&owner[0]);
+        return @ptrCast(buffer.owner);
     }
 
-    fn checkBlocks(source: d.Program) !void {
-        for (source.blocks) |b| {
-            const signature = source.signatures[b.signature];
-            var slots = Slots.init(source, b);
-            for (b.body) |op| slots.append(try infer(source, &slots, op, signature));
-            if (slots.distant_kind != null) try checkOffers(source, &slots, signature);
-            try require(&slots, b.result, signature.output);
+    fn checkBlocks(source: decode.Program) !void {
+        var blocks = source.blocks;
+        for (0..blocks.len) |_| {
+            const b = blocks.take();
+            const sig = source.signatures.at(b.signature);
+            var slots = Slots.init(source, b, sig.input);
+            var body = b.body;
+            for (0..body.len) |_| {
+                const op = body.take();
+                slots.append(try infer(source, &slots, op, sig));
+            }
+            if (slots.distant_kind != null) try checkOffers(source, &slots, sig);
+            try require(&slots, b.result, sig.output);
             if (b.branch) |edge| {
                 try require(&slots, edge.when, .bit);
                 if (edge.target >= source.blocks.len) return error.InvalidTarget;
-                const target = source.blocks[edge.target];
+                const target = source.blocks.at(edge.target);
                 if (!std.meta.eql(target.capture, b.capture)) return error.InvalidCapture;
-                const next = source.signatures[target.signature];
-                try effects(signature, next);
-                if (!std.meta.eql(next.input, signature.output) or
-                    !std.meta.eql(next.output, signature.output))
+                const next = source.signatures.at(target.signature);
+                try effects(sig, next);
+                if (!std.meta.eql(next.input, sig.output) or
+                    !std.meta.eql(next.output, sig.output))
                 {
                     return error.WrongSort;
                 }
@@ -342,7 +406,7 @@ pub const CheckedProgram = opaque {
     }
 };
 
-fn valid(source: d.Program, sort: Sort) !void {
+fn valid(source: decode.Program, sort: Sort) !void {
     switch (sort) {
         .function, .binding => |i| if (i >= source.signatures.len) return error.InvalidSignature,
         .unit, .bit, .byte, .cell, .byte_cell => {},
@@ -359,8 +423,8 @@ fn contents(location: Sort) !Sort {
 }
 
 const Slots = struct {
-    program: d.Program,
-    block: d.Block,
+    program: decode.Program,
+    block: decode.Block,
     len: usize = 0,
     distant_kind: ?d.ReplyKind = null,
     mixed: bool = false,
@@ -368,9 +432,9 @@ const Slots = struct {
     recent: [192]Sort = undefined,
     older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
 
-    fn init(source: d.Program, block: d.Block) Slots {
+    fn init(source: decode.Program, block: decode.Block, input: Sort) Slots {
         var slots: Slots = .{ .program = source, .block = block };
-        slots.append(source.signatures[block.signature].input);
+        slots.append(input);
         if (block.capture) |sort| slots.append(sort);
         return slots;
     }
@@ -398,12 +462,12 @@ const Slots = struct {
             self.walk_left -|= 1;
             if (self.cached(i)) |known| break known;
             if (i == 1 and self.block.capture != null) break self.block.capture.?;
-            const op = self.block.body[i - self.block.first()];
+            const op = self.block.body.at(i - self.block.first());
             switch (op) {
                 .literal, .negate, .both, .xor_bits, .bit_at => break .bit,
                 .byte, .add_bytes => break .byte,
                 .perform => {
-                    const sig = self.program.signatures[self.block.signature];
+                    const sig = self.program.signatures.at(self.block.signature);
                     break replySort(sig.perform_result);
                 },
                 .request => |r| {
@@ -411,7 +475,10 @@ const Slots = struct {
                     break replySort(kind);
                 },
                 .write => break .unit,
-                .close => |c| break .{ .function = self.program.blocks[c.block].signature },
+                .close => |c| {
+                    const target = self.program.blocks.at(c.block);
+                    break .{ .function = target.signature };
+                },
                 .copy => |src| i = src,
                 .fresh, .read => |src| {
                     if (calls == 0 and location == null) {
@@ -428,13 +495,13 @@ const Slots = struct {
                     i = pair[0];
                 },
             }
-        } else self.program.signatures[self.block.signature].input;
+        } else self.program.signatures.at(self.block.signature).input;
         while (calls != 0) : (calls -= 1) {
             const sig = switch (sort) {
                 .binding, .function => |sig| sig,
                 else => unreachable,
             };
-            sort = self.program.signatures[sig].output;
+            sort = self.program.signatures.at(sig).output;
         }
         const cell = location orelse return sort;
         return switch (sort) {
@@ -465,14 +532,14 @@ fn effects(caller: d.Signature, callee: d.Signature) !void {
 }
 
 fn callable(
-    source: d.Program,
+    source: decode.Program,
     slots: *Slots,
     index: usize,
     caller: d.Signature,
 ) !d.Signature {
     const value = try at(slots, index);
     if (value != .function) return error.WrongSort;
-    const signature = source.signatures[value.function];
+    const signature = source.signatures.at(value.function);
     try effects(caller, signature);
     return signature;
 }
@@ -485,7 +552,7 @@ fn replySort(kind: d.ReplyKind) Sort {
 }
 
 fn replyKindOf(
-    source: d.Program,
+    source: decode.Program,
     slots: *Slots,
     index: usize,
     caller: d.Signature,
@@ -502,13 +569,13 @@ fn replyKind(clause: d.Signature) !d.ReplyKind {
     };
 }
 
-fn declaredReply(source: d.Program, site: usize) !d.ReplyKind {
+fn declaredReply(source: decode.Program, site: usize) !d.ReplyKind {
     if (site < source.operations) return .bit;
     if (site >= source.replies.len) return error.InvalidSite;
-    return source.replies[site];
+    return source.replies.at(site);
 }
 
-fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort {
+fn infer(source: decode.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort {
     switch (op) {
         .literal => return .bit,
         .byte => return .byte,
@@ -543,7 +610,7 @@ fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort 
         },
         .close => |closure| {
             if (closure.block >= source.blocks.len) return error.InvalidTarget;
-            const target = source.blocks[closure.block];
+            const target = source.blocks.at(closure.block);
             if (target.capture) |sort| {
                 try require(slots, closure.capture orelse return error.InvalidCapture, sort);
             } else if (closure.capture != null) return error.InvalidCapture;
@@ -565,7 +632,7 @@ fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort 
 }
 
 fn handle(
-    source: d.Program,
+    source: decode.Program,
     slots: *Slots,
     h: @FieldType(d.Op, "handle"),
     caller: d.Signature,
@@ -604,7 +671,7 @@ fn handle(
 }
 
 fn requestResult(
-    source: d.Program,
+    source: decode.Program,
     slots: *Slots,
     r: @FieldType(d.Op, "request"),
     caller: d.Signature,
@@ -616,9 +683,9 @@ fn requestResult(
     if (r.nested) |index| {
         if (r.repeatable or r.computation != null) return error.InvalidNested;
         if (index >= source.blocks.len) return error.InvalidTarget;
-        const child = source.blocks[index];
+        const child = source.blocks.at(index);
         if (child.capture != null) return error.InvalidCapture;
-        const sig = source.signatures[child.signature];
+        const sig = source.signatures.at(child.signature);
         if (sig.performs) return error.UndeclaredEffect;
         if (sig.input != .bit or sig.output != .bit or reply != .bit) {
             return error.WrongSort;
@@ -638,12 +705,16 @@ fn requestResult(
 
 const Prefix = struct { end: usize = 0, kind: ?d.ReplyKind = null };
 
-fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
+// Count logical slot visits here. Wire lookups can themselves require scans.
+fn checkOffers(source: decode.Program, slots: *Slots, caller: d.Signature) !void {
     var prefix: Prefix = .{};
     const replay_cost = std.math.maxInt(usize) - slots.walk_left;
-    var owners = Slots.init(source, slots.block);
+    var owners = Slots.init(source, slots.block, caller.input);
     slots.walk_left = slots.len;
-    for (slots.block.body, slots.block.first()..) |op, position| {
+    var body = slots.block.body;
+    for (0..body.len) |offset| {
+        const op = body.take();
+        const position = slots.block.first() + offset;
         if (slots.mixed) owners.append(try infer(source, &owners, op, caller));
         if (op != .handle) continue;
         const range = op.handle.successors orelse continue;
@@ -668,7 +739,7 @@ fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
 // Every offered slot below cursor is valid under this block's signature.
 // The caller has an uncovered slot, so at least one list extends past it.
 fn checkNext(
-    source: d.Program,
+    source: decode.Program,
     slots: *Slots,
     caller: d.Signature,
     prefix: Prefix,
@@ -677,7 +748,10 @@ fn checkNext(
     const cursor = prefix.end;
     var first = slots.len;
     var end = cursor;
-    for (slots.block.body, slots.block.first()..) |op, position| {
+    var body = slots.block.body;
+    for (0..body.len) |offset| {
+        const op = body.take();
+        const position = slots.block.first() + offset;
         if (op != .handle) continue;
         const range = op.handle.successors orelse continue;
         if (!slots.distant(position, range.first, range.count)) continue;
@@ -709,9 +783,12 @@ fn checkOwners(
 ) !void {
     const source = slots.program;
     for ([_]bool{ false, true }) |replay| {
-        var owners = if (replay) Slots.init(source, slots.block) else slots.*;
+        var owners = if (replay) Slots.init(source, slots.block, caller.input) else slots.*;
         owners.walk_left = replay_cost;
-        for (slots.block.body, slots.block.first()..) |op, position| {
+        var body = slots.block.body;
+        for (0..body.len) |offset| {
+            const op = body.take();
+            const position = slots.block.first() + offset;
             if (replay) owners.append(try infer(source, &owners, op, caller));
             if (op != .handle) continue;
             const range = op.handle.successors orelse continue;
