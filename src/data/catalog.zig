@@ -29,6 +29,32 @@ pub const Kind = enum(u16) {
 pub const finite_profile: u16 = 1;
 pub const open_profile: u16 = 2;
 
+// The source-facing API uses host indices. The literal record carries local
+// IDs. The declaration order of these operands is their wire order.
+pub const SignatureId = enum(u32) { _ };
+pub const BlockId = enum(u32) { _ };
+pub const ImportId = enum(u32) { _ };
+pub const SlotId = enum(u32) { _ };
+
+pub const CallClose = struct { block: BlockId, capture: ?SlotId };
+pub const CallBranch = struct { when: SlotId, target: BlockId };
+pub const CallSpan = struct { first: SlotId, count: u32 };
+pub const CallHandle = struct {
+    body: SlotId,
+    argument: SlotId,
+    clause: SlotId,
+    on_return: ?SlotId,
+    allow_shallow: bool,
+    successors: ?CallSpan,
+};
+pub const CallRequest = struct {
+    site: ImportId,
+    payload: SlotId,
+    repeatable: bool,
+    computation: ?SlotId,
+    nested: ?BlockId,
+};
+
 pub const literal_source = .{
     "profile:u16",
     "signatures:vec(Signature)",

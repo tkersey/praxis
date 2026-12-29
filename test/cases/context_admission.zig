@@ -189,6 +189,30 @@ fn runtimeFixture(binding: [32]u8, comptime substitute: bool) [if (substitute) 2
     return header ++ fixtureDigest(&header, &body) ++ body;
 }
 
+test "literal operands retain their table types and the data writer reproduces the body" {
+    const c = p.data.catalog;
+    const ids = .{ c.SignatureId, c.BlockId, c.ImportId, c.SlotId };
+    inline for (ids, 0..) |Id, i| {
+        try equal(32, @bitSizeOf(Id));
+        inline for (ids, 0..) |Other, j| try testing.expect((Id == Other) == (i == j));
+    }
+    try equal(c.ImportId, @FieldType(c.CallRequest, "site"));
+    try equal(c.SlotId, @FieldType(c.CallRequest, "payload"));
+    try equal(?c.SlotId, @FieldType(c.CallRequest, "computation"));
+    try equal(?c.BlockId, @FieldType(c.CallRequest, "nested"));
+    const input: d.Program = .{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    };
+    const binding: [32]u8 = @splat(7);
+    const fixture = runtimeFixture(binding, false);
+    const expected = fixture[48..];
+    var bytes: [expected.len]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try p.data.literal.body(&out, input, binding, expected[40..72].*, "e");
+    try testing.expectEqualSlices(u8, expected, out.buffered());
+}
+
 test "§10.2 literal runtime matches bytes and rejects rehashed code with the old binding" {
     const input: d.Program = .{
         .signatures = &.{unary},
