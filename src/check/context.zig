@@ -386,7 +386,10 @@ fn replyKindOf(
     index: usize,
     caller: d.Signature,
 ) !d.ReplyKind {
-    const clause = try callable(source, slots, index, caller);
+    return replyKind(try callable(source, slots, index, caller));
+}
+
+fn replyKind(clause: d.Signature) !d.ReplyKind {
     if (clause.input != .bit) return error.WrongSort;
     return switch (clause.output) {
         .bit => .bit,
@@ -518,7 +521,13 @@ fn requestResult(
         }
     }
     if (r.computation) |slot| {
-        if (try replyKindOf(source, slots, slot, caller) != reply) return error.WrongSort;
+        const computation = try callable(source, slots, slot, caller);
+        if (try replyKind(computation) != reply) return error.WrongSort;
+        if (r.successor_target == .performer and computation.performs) {
+            if (!std.meta.eql(caller.output, replySort(computation.perform_result))) {
+                return error.WrongSort;
+            }
+        }
     }
     return replySort(reply);
 }

@@ -366,7 +366,12 @@ const Run = struct {
                     to.depth += 1;
                     self.slot = 0;
                 }
-            } else try to.resolve(self.answer);
+            } else try to.resolve(self.answer, self.selectedOwner());
+        }
+
+        fn selectedOwner(self: *const Copy) ?usize {
+            const choice = self.replacement orelse return null;
+            return if (choice.clause != null) choice.owner else null;
         }
     };
 
@@ -381,7 +386,7 @@ const Run = struct {
 
     const Answer = union(enum) { value: Value, call: struct { slot: d.Slot, input: bool } };
 
-    fn resolve(self: *Run, answer: Answer) !void {
+    fn resolve(self: *Run, answer: Answer, selected: ?usize) !void {
         const frame = &self.frames[self.depth - 1];
         switch (answer) {
             .value => |value| {
@@ -393,7 +398,7 @@ const Run = struct {
                 const end = frame.base + frame.block.first() + frame.block.body.len;
                 try self.enter(self.depth, end, closure, .{
                     .bit = call.input,
-                }, frame.installation);
+                }, selected orelse frame.installation);
             },
         }
         self.phase = .running;
@@ -570,7 +575,7 @@ pub const Dialog = opaque {
     fn supply(run: *Run, answer: Run.Answer, fuel: *usize) !bool {
         if (fuel.* == 0) return false;
         fuel.* -= 1;
-        try run.resolve(answer);
+        try run.resolve(answer, null);
         return true;
     }
 
@@ -652,6 +657,7 @@ pub const Dialog = opaque {
                     if (source.depth < 2) return error.NoSuccessor;
                     const caller = &source.frames[source.depth - 2];
                     if (caller.block.body[caller.pc] != .perform) return error.NoSuccessor;
+                    if (caller.installation == waiting.installation) return error.NoSuccessor;
                     break :blk caller;
                 },
             };

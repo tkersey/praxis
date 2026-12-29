@@ -1,6 +1,7 @@
 const std = @import("std");
 const p = @import("praxis");
 const d = p.data.context.calls;
+const Checked = p.check.context.CheckedProgram;
 const Dialog = p.run.context.Dialog;
 const alloc = std.testing.allocator;
 const equal = std.testing.expectEqual;
@@ -61,8 +62,12 @@ fn run(trial: *const Dialog.Trial, successor: ?usize, state: bool) !void {
     try equal(Dialog.Progress{ .returned = false }, try advance(guest));
 }
 
-fn example(receiver: d.Block, offer_outer: bool) !*const p.check.context.CheckedProgram {
-    return p.check.context.CheckedProgram.admit(alloc, .{
+fn example(receiver: d.Block, offer_outer: bool) !*const Checked {
+    return nested(receiver, offer_outer, false);
+}
+
+fn nested(receiver: d.Block, offer_outer: bool, removable: bool) !*const Checked {
+    return Checked.admit(alloc, .{
         .operations = names.len,
         .signatures = &.{
             .{ .input = .bit, .output = .bit, .requests = true },
@@ -91,6 +96,7 @@ fn example(receiver: d.Block, offer_outer: bool) !*const p.check.context.Checked
                         .argument = 0,
                         .clause = 2,
                         .successors = .{ .first = 3, .count = 2 },
+                        .allow_shallow = removable,
                     },
                 },
                 .{ .call = .{ 2, 5 } },
@@ -216,4 +222,74 @@ test "only a perform lets the receiving clause select the performer's successor"
     const changed = try direct.forkUnder(alloc, true, 0, .{});
     defer changed.deinit();
     try equal(Dialog.Progress{ .returned = true }, try advance(changed));
+}
+
+fn afterRemoval(guest: *Dialog) !void {
+    try answer(guest, 5, true, false);
+    const next = (try advance(guest)).request;
+    try equal(names[4], next.name);
+    const retained = try guest.capture(next);
+    try std.testing.expectError(error.NoSuccessor, retained.forkUnder(alloc, true, 0, .{}));
+    const plain = try retained.fork(alloc, true, .{});
+    defer plain.deinit();
+    try answer(plain, 5, true, false);
+    try answer(plain, 5, false, false);
+    try equal(names[4], (try advance(plain)).request.name);
+}
+
+test "the injected computation and body share the selected performer until shallow removal" {
+    const program = try nested(.{ .signature = 1, .body = &.{
+        .{ .close = .{ .block = 5 } },
+        .{ .request = .{
+            .site = 4,
+            .payload = 0,
+            .computation = 1,
+            .successor_target = .performer,
+            .repeatable = true,
+        } },
+        .{ .request = .{
+            .site = 4,
+            .payload = 2,
+            .successor_target = .performer,
+            .repeatable = true,
+        } },
+        .{ .perform = 3 },
+    }, .result = 4 }, true, true);
+    defer program.deinit();
+    const original = try Dialog.start(alloc, program, false, &names, .{});
+    defer original.deinit();
+    try answer(original, 0, false, true);
+    try answer(original, 1, true, false);
+    const trial = try original.capture((try advance(original)).request);
+    for ([_]bool{ true, false }) |direct| {
+        const branch = try trial.forkWith(alloc, true, 1, .{});
+        defer branch.deinit();
+        const next = (try advance(branch)).request;
+        try equal(names[2], next.name);
+        if (direct) {
+            var fuel: usize = 1;
+            try equal(true, try branch.replyShallow(next, .{ .value = true }, &fuel));
+            try afterRemoval(branch);
+        } else {
+            const inside = try branch.capture(next);
+            const copy = try inside.forkShallow(alloc, .{ .value = true }, .{});
+            defer copy.deinit();
+            try afterRemoval(copy);
+        }
+    }
+    const deep = try trial.forkReply(alloc, .{ .compute = true }, 1, .{});
+    defer deep.deinit();
+    try answer(deep, 2, true, false);
+    var fuel: usize = 32;
+    const first = (try deep.pumpObserved(&fuel)).performed;
+    try equal(6, first.block);
+    try dispatch(deep, 3, false, false);
+    try answer(deep, 4, true, true);
+    const outer = (try deep.pumpObserved(&fuel)).performed;
+    try equal(7, outer.block);
+    try std.testing.expect(first.attachment != outer.attachment);
+    try answer(deep, 5, true, false);
+    try equal(first, (try deep.pumpObserved(&fuel)).performed);
+    try dispatch(deep, 3, false, false);
+    try equal(names[4], (try advance(deep)).request.name);
 }

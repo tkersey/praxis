@@ -366,6 +366,8 @@ A request may name an earlier closure in its `computation` slot. The closure tak
 
 For a captured request, `trial.forkWith(allocator, input, successor, capacity)` first copies the branch, then starts the computation under the chosen handler. Pass `null` to keep the saved handler. If entry runs out of space during a pump, discard that branch and try another. The [computed reply example](test/cases/context_computed.zig) checks the receiving clause and captures again inside it. This supports guest-provided closures and inert requests. Guest exceptions and cleanup during unwinding remain open.
 
+For a `.performer` request, the injected computation and the suspended body share the selected receiver. The clause that requested the computation keeps its enclosing receiver. An offered computation must work in both environments. If it performs an operation, its declared operation result must match the enclosing clause’s output as well as the ambient operation result. A shallow reply inside the computation can remove the selected handler. A later attempt by the old clause to choose a successor for that removed handler returns `NoSuccessor`.
+
 ## Write a consumer
 
 The public Zig modules are `praxis` and `praxis_data`. The [downstream test](test/consumer/main.zig) includes both binding orders and malformed records.

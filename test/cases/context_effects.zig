@@ -187,6 +187,73 @@ test "an installed reply type survives calls, transfers and successor selection"
     try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
 }
 
+test "a computed bit reply must run under both the ambient and selected operation" {
+    for ([_]d.ReplyKind{ .byte, .bit }) |ambient| {
+        var scope = source.signatures[1];
+        scope.requests = true;
+        scope.perform_result = ambient;
+        var receiver = scope;
+        receiver.output = .byte;
+        const outer_result: usize = @intFromBool(ambient == .byte);
+        var code = [_]d.Op{
+            .{ .close = .{ .block = 6 } },
+            .{ .request = .{
+                .site = 0,
+                .payload = 0,
+                .repeatable = true,
+                .successor_target = .performer,
+            } },
+            .{ .byte = 4 },
+        };
+        const program = d.Program{
+            .operations = 1,
+            .signatures = &.{
+                source.signatures[2],
+                scope,
+                .{ .input = .bit, .output = .bit, .performs = true, .perform_result = .byte },
+                receiver,
+                .{ .input = .bit, .output = if (ambient == .byte) .byte else .bit },
+                source.signatures[0],
+            },
+            .blocks = &.{
+                blocks[0],
+                .{ .signature = 1, .body = &.{
+                    .{ .close = .{ .block = 2 } },
+                    .{ .close = .{ .block = 3 } },
+                    .{ .handle = .{
+                        .body = 1,
+                        .argument = 0,
+                        .clause = 2,
+                        .successors = .{ .first = 2, .count = 1 },
+                    } },
+                }, .result = 3 },
+                .{ .signature = 2, .body = &.{.{ .perform = 0 }}, .result = 0 },
+                .{ .signature = 3, .body = &code, .result = 3 },
+                .{ .signature = 4, .body = &.{.{ .byte = 7 }}, .result = outer_result },
+                .{ .signature = 1, .body = &.{.{ .perform = 0 }}, .result = 0 },
+                .{ .signature = 5, .body = &.{}, .result = 0 },
+            },
+        };
+        (try Checked.admit(alloc, program, .{})).deinit();
+        code[1].request.computation = 1;
+        (try Checked.admit(alloc, program, .{})).deinit();
+        code[0].close.block = 5;
+        code[1].request.successor_target = .ambient;
+        (try Checked.admit(alloc, program, .{})).deinit();
+        code[1].request.successor_target = .performer;
+        if (ambient == .byte) {
+            (try Checked.admit(alloc, program, .{})).deinit();
+        } else {
+            var none = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+            code[0].close.block = 2;
+            try fails(error.WrongSort, Checked.admit(none.allocator(), program, .{}));
+            code[0].close.block = 5;
+            try fails(error.WrongSort, Checked.admit(none.allocator(), program, .{}));
+            try equal(false, none.has_induced_failure);
+        }
+    }
+}
+
 test "a byte cell keeps its write type through an alias" {
     var code = [_]d.Op{
         .{ .byte = 0 },
