@@ -245,9 +245,8 @@ const Slots = struct {
         var i = slot;
         var calls: usize = 0;
         var location: ?bool = null;
-        var sort: Sort = while (true) {
+        var sort: Sort = while (i != 0) {
             if (self.cached(i)) |known| break known;
-            if (i == 0) break self.program.signatures[self.block.signature].input;
             if (i == 1 and self.block.capture != null) break self.block.capture.?;
             const op = self.block.body[i - self.block.first()];
             switch (op) {
@@ -266,7 +265,7 @@ const Slots = struct {
                     i = pair[0];
                 },
             }
-        };
+        } else self.program.signatures[self.block.signature].input;
         while (calls != 0) : (calls -= 1) {
             const sig = switch (sort) {
                 .binding, .function => |sig| sig,
