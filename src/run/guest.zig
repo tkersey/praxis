@@ -283,3 +283,41 @@ pub const Dialog = opaque {
         return true;
     }
 };
+
+test "§10.3 only presenting a request consumes the final generation" {
+    const alloc = std.testing.allocator;
+    const fails = std.testing.expectError;
+    const names = [_]Dialog.Name{@splat(0x62)};
+    const program = try Program.admit(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{.{ .signature = 0, .body = &.{
+            .{ .fresh = 0 }, .{ .request = .{ .site = 0, .payload = 0 } },
+        }, .result = 2 }},
+    }, .{});
+    defer program.deinit();
+
+    const last = std.math.maxInt(usize) - 1;
+    const next = Generation.next.swap(last, .monotonic);
+    defer Generation.next.store(next, .monotonic);
+    const claims = Generation.claims.swap(last - 1, .monotonic);
+    defer Generation.claims.store(claims, .monotonic);
+    var cap: Capacity = .{ .frames = 1, .values = 3, .cells = 0, .closures = 0 };
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    try fails(error.OutOfMemory, Dialog.start(empty.allocator(), program, true, &names, cap));
+    var fuel: usize = 4;
+    {
+        const run = try Dialog.start(alloc, program, true, &names, cap);
+        defer run.deinit();
+        try fails(error.CounterExhausted, Dialog.start(alloc, program, false, &names, cap));
+        try fails(error.NoSpace, run.pump(&fuel));
+    }
+    cap.cells = 1;
+    {
+        const retry = try Dialog.start(alloc, program, true, &names, cap);
+        defer retry.deinit();
+        const request = (try retry.pump(&fuel)).request;
+        try std.testing.expectEqual(last, @backingInt(request.occurrence) >> 64);
+    }
+    try fails(error.CounterExhausted, Dialog.start(alloc, program, false, &names, cap));
+}

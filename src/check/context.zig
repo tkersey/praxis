@@ -5,23 +5,28 @@ const Sort = d.Sort;
 const Fixed = std.heap.FixedBufferAllocator;
 const Arena = std.heap.ArenaAllocator;
 
-fn fixedCursor(alloc: Allocator) usize {
+fn fixedCursor(alloc: Allocator) Allocator.Error!usize {
     var empty = Fixed.init(&.{});
     const request = alloc.vtable.alloc;
     if (request != Fixed.alloc and request != empty.threadSafeAllocator().vtable.alloc) return 0;
     const space: *Fixed = @ptrCast(@alignCast(alloc.ptr));
-    return if (request == Fixed.alloc) space.end_index else space.buffer.len;
+    if (request != Fixed.alloc) return space.buffer.len;
+    // Fixed.free and Fixed.resize check ownership using the end of the entire buffer.
+    if (space.buffer.len > std.math.maxInt(usize) - @intFromPtr(space.buffer.ptr)) {
+        return error.OutOfMemory;
+    }
+    return space.end_index;
 }
 
 const Node = std.meta.Child(std.meta.Child(@FieldType(Arena.State, "used_list")));
 
-fn extend(child: Allocator, node: *Node, mark: usize, bytes: usize) bool {
+fn extend(child: Allocator, cursor: usize, node: *Node, mark: usize, bytes: usize) bool {
     const old: usize = @bitCast(node.size);
     const end = @sizeOf(Node) + @as(u128, mark) + bytes;
     if (end <= old) return true;
     const size = std.math.cast(usize, std.mem.alignForward(u128, end, 2)) orelse return false;
     if (child.vtable.alloc == Fixed.alloc) {
-        if (size - old > std.math.maxInt(usize) - fixedCursor(child)) return false;
+        if (size - old > std.math.maxInt(usize) - cursor) return false;
     }
     const memory: [*]u8 = @ptrCast(node);
     if (!child.rawResize(memory[0..old], .of(Node), size, @returnAddress())) return false;
@@ -29,17 +34,16 @@ fn extend(child: Allocator, node: *Node, mark: usize, bytes: usize) bool {
     return true;
 }
 
-fn acquire(arena: *Arena, bytes: usize) Allocator.Error!*Node {
+fn acquire(arena: *Arena, cursor: usize, bytes: usize) Allocator.Error!*Node {
     const child = arena.child_allocator;
     var link = &arena.state.free_list;
     while (link.*) |node| : (link = &node.next) {
-        if (extend(child, node, 0, bytes)) {
+        if (extend(child, cursor, node, 0, bytes)) {
             link.* = node.next;
             return node;
         }
     }
     const size = std.mem.alignForward(usize, @sizeOf(Node) + bytes, 2);
-    const cursor = fixedCursor(child);
     const padding = if (child.vtable.alloc == Fixed.alloc) blk: {
         const fixed: *Fixed = @ptrCast(@alignCast(child.ptr));
         if (size > fixed.buffer.len - cursor) return error.OutOfMemory;
@@ -54,9 +58,11 @@ fn acquire(arena: *Arena, bytes: usize) Allocator.Error!*Node {
 }
 
 fn arenaBytes(arena: *Arena, bytes: usize) Allocator.Error![]u8 {
+    const child = arena.child_allocator;
+    const cursor = try fixedCursor(child);
     const head = arena.state.used_list;
-    if (head == null or !extend(arena.child_allocator, head.?, head.?.end_index, bytes)) {
-        const node = try acquire(arena, bytes);
+    if (head == null or !extend(child, cursor, head.?, head.?.end_index, bytes)) {
+        const node = try acquire(arena, cursor, bytes);
         node.end_index = 0;
         node.next = head;
         arena.state.used_list = node;
@@ -72,7 +78,7 @@ fn allocate(alloc: Allocator, bytes: usize) Allocator.Error![]u8 {
     if (alloc.vtable.alloc == empty.allocator().vtable.alloc) {
         return arenaBytes(@ptrCast(@alignCast(alloc.ptr)), bytes);
     }
-    if (bytes > max - fixedCursor(alloc)) return error.OutOfMemory;
+    if (bytes > max - try fixedCursor(alloc)) return error.OutOfMemory;
     return alloc.alloc(u8, bytes);
 }
 

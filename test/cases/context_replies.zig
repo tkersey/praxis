@@ -576,3 +576,43 @@ test "§10.3 direct thread-safe fixed exhaustion through representable requests"
     }
     try equal(1536, trials);
 }
+
+fn checkPage(memory: []u8, checked: *const Checked, seed: usize, usable: bool) !void {
+    const offset = seed / 4 % 16;
+    var space = std.heap.FixedBufferAllocator.init(memory[seed / 64 ..]);
+    const thread_safe = seed & 1 != 0;
+    const child = if (thread_safe) space.threadSafeAllocator() else space.allocator();
+    const prefix = try child.alloc(u8, offset);
+    @memset(prefix, 0x52);
+    {
+        var arena = std.heap.ArenaAllocator.init(child);
+        defer arena.deinit();
+        const a = if (seed & 2 != 0) arena.allocator() else child;
+        if (usable or thread_safe) {
+            const program = try Checked.admit(a, identity, .{});
+            defer program.deinit();
+            try runIdentity(a, program);
+        } else {
+            try fails(error.OutOfMemory, Checked.admit(a, identity, .{}));
+            try fails(error.OutOfMemory, runIdentity(a, checked));
+        }
+    }
+    if ((seed & 2) == 0 or !(usable or thread_safe)) try equal(offset, space.end_index);
+    try expect(std.mem.allEqual(u8, prefix, 0x52));
+}
+
+test "§10.3 fixed reservations can be released on the last page" {
+    const program = try Checked.admit(alloc, identity, .{});
+    defer program.deinit();
+    const wasm = @import("builtin").cpu.arch == .wasm32;
+    var local: [if (wasm) 0 else 65536]u8 = undefined;
+    const memory = if (wasm) blk: {
+        if (@wasmMemoryGrow(0, 65536 - @wasmMemorySize(0)) == -1) return error.OutOfMemory;
+        const ptr: [*]u8 = @ptrFromInt(0xffff0000);
+        break :blk ptr[0..65536];
+    } else &local;
+    for (0..1024) |seed| {
+        try checkPage(memory[0..65535], program, seed, true);
+        try checkPage(memory, program, seed, !wasm);
+    }
+}
