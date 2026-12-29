@@ -487,29 +487,50 @@ fn registerCaseSuites(
         .{ context, "context_requests" },
         .{ context, "context_replies" },
         .{ context, "context_cycles" },
+        .{ context, "context_handlers" },
+        .{ context, "context_effects" },
+        .{ context, "context_trials" },
+        .{ context, "context_forks" },
+        .{ context, "context_successors" },
+        .{ context, "context_computed" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {
         const path = b.fmt("test/cases/{s}.zig", .{suite[1]});
         registered.* = path;
-        const root = b.createModule(.{
-            .root_source_file = b.path(path),
-            .target = target,
-            .optimize = optimize,
-        });
-        root.addImport("praxis", mods.lib);
-        root.addImport("oracle", mods.oracle);
-        root.addImport("conventional", mods.conventional);
-        root.addImport("praxis_data", mods.data);
-        runTests(b, suite[0], root);
+        registerCase(b, target, optimize, mods, suite[0], path);
     }
+    registerInventory(b, audit, &paths);
+}
+
+fn registerInventory(b: *Build, audit: AuditSetup, paths: []const []const u8) void {
     const suite_list = b.addOptions();
-    suite_list.addOption([]const []const u8, "suites", &paths);
+    suite_list.addOption([]const []const u8, "suites", paths);
     suite_list.addOptionPathUntracked("source", b.path("."));
     for (audit.outputs, [_][]const u8{ "local", "global", "bin" }) |output, name| {
         suite_list.addOptionPathUntracked(name, output);
     }
     audit.root.addOptions("suite_list", suite_list);
+}
+
+fn registerCase(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    group: *Build.Step,
+    path: []const u8,
+) void {
+    const root = b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = target,
+        .optimize = optimize,
+    });
+    root.addImport("praxis", mods.lib);
+    root.addImport("oracle", mods.oracle);
+    root.addImport("conventional", mods.conventional);
+    root.addImport("praxis_data", mods.data);
+    runTests(b, group, root);
 }
 
 // The host may receive an absolute cache path. The guest sees only the

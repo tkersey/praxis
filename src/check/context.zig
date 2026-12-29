@@ -2,6 +2,7 @@ const std = @import("std");
 const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 const Sort = d.Sort;
+
 const Fixed = std.heap.FixedBufferAllocator;
 const Arena = std.heap.ArenaAllocator;
 
@@ -151,10 +152,18 @@ pub const CheckedProgram = opaque {
             try valid(source, sig.output);
         }
         var count: usize = 0;
+        var remaining = limits.operations;
         for (source.blocks) |b| {
             if (b.signature >= source.signatures.len) return error.InvalidSignature;
             if (b.capture) |sort| try valid(source, sort);
-            if (b.body.len > limits.operations - count) return error.TooLarge;
+            if (b.body.len > remaining) return error.TooLarge;
+            remaining -= b.body.len;
+            for (b.body) |op| {
+                if (op != .handle) continue;
+                const range = op.handle.successors orelse continue;
+                if (range.count > remaining) return error.TooLarge;
+                remaining -= range.count;
+            }
             count += b.body.len;
             _ = std.math.add(usize, b.first(), b.body.len) catch return error.TooLarge;
         }
@@ -163,6 +172,7 @@ pub const CheckedProgram = opaque {
         if (root.capture != null or sig.input != .bit or sig.output != .bit) {
             return error.InvalidEntry;
         }
+        if (sig.performs) return error.UndeclaredEffect;
 
         try checkBlocks(source);
         var owner: []Storage = undefined;
@@ -195,7 +205,8 @@ pub const CheckedProgram = opaque {
             var slots: Slots = .{ .program = source, .block = b };
             slots.append(signature.input);
             if (b.capture) |sort| slots.append(sort);
-            for (b.body) |op| slots.append(try infer(source, &slots, op, signature.requests));
+            for (b.body) |op| slots.append(try infer(source, &slots, op, signature));
+            if (slots.distant_offers) try checkOffers(source, &slots, signature);
             try require(&slots, b.result, signature.output);
             if (b.branch) |edge| {
                 try require(&slots, edge.when, .bit);
@@ -203,7 +214,7 @@ pub const CheckedProgram = opaque {
                 const target = source.blocks[edge.target];
                 if (!std.meta.eql(target.capture, b.capture)) return error.InvalidCapture;
                 const next = source.signatures[target.signature];
-                if (next.requests and !signature.requests) return error.UndeclaredEffect;
+                try effects(signature, next);
                 if (!std.meta.eql(next.input, signature.output) or
                     !std.meta.eql(next.output, signature.output))
                 {
@@ -233,8 +244,14 @@ const Slots = struct {
     program: d.Program,
     block: d.Block,
     len: usize = 0,
+    distant_offers: bool = false,
+    walk_left: usize = 0,
     recent: [192]Sort = undefined,
     older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
+
+    fn distant(self: *const Slots, position: usize, first: usize, count: usize) bool {
+        return count > 1 and position - first > self.recent.len;
+    }
 
     fn append(self: *Slots, sort: Sort) void {
         self.recent[self.len % self.recent.len] = sort;
@@ -247,16 +264,17 @@ const Slots = struct {
         return if (hit.slot == i) hit.sort else null;
     }
 
-    fn earlier(self: *const Slots, slot: usize) Sort {
+    fn earlier(self: *Slots, slot: usize) Sort {
         var i = slot;
         var calls: usize = 0;
         var location: ?bool = null;
         var sort: Sort = while (i != 0) {
+            self.walk_left -|= 1;
             if (self.cached(i)) |known| break known;
             if (i == 1 and self.block.capture != null) break self.block.capture.?;
             const op = self.block.body[i - self.block.first()];
             switch (op) {
-                .literal, .negate, .both, .xor_bits, .request => break .bit,
+                .literal, .negate, .both, .xor_bits, .perform, .request => break .bit,
                 .write => break .unit,
                 .close => |c| break .{ .function = self.program.blocks[c.block].signature },
                 .copy => |src| i = src,
@@ -265,6 +283,10 @@ const Slots = struct {
                         location = op == .fresh;
                     }
                     i = src;
+                },
+                .handle => |h| {
+                    calls += 1;
+                    i = h.body;
                 },
                 .call => |pair| {
                     calls += 1;
@@ -300,7 +322,35 @@ fn require(slots: *Slots, i: usize, sort: Sort) !void {
     if (!std.meta.eql(try at(slots, i), sort)) return error.WrongSort;
 }
 
-fn infer(source: d.Program, slots: *Slots, op: d.Op, requests: bool) !Sort {
+fn effects(caller: d.Signature, callee: d.Signature) !void {
+    if (callee.requests and !caller.requests) return error.UndeclaredEffect;
+    if (callee.performs and !caller.performs) return error.UndeclaredEffect;
+}
+
+fn callable(
+    source: d.Program,
+    slots: *Slots,
+    index: usize,
+    caller: d.Signature,
+) !d.Signature {
+    const value = try at(slots, index);
+    if (value != .function) return error.WrongSort;
+    const signature = source.signatures[value.function];
+    try effects(caller, signature);
+    return signature;
+}
+
+fn checkBitFunction(
+    source: d.Program,
+    slots: *Slots,
+    index: usize,
+    caller: d.Signature,
+) !void {
+    const clause = try callable(source, slots, index, caller);
+    if (clause.input != .bit or clause.output != .bit) return error.WrongSort;
+}
+
+fn infer(source: d.Program, slots: *Slots, op: d.Op, caller: d.Signature) !Sort {
     switch (op) {
         .literal => return .bit,
         .copy => |i| return at(slots, i),
@@ -332,18 +382,91 @@ fn infer(source: d.Program, slots: *Slots, op: d.Op, requests: bool) !Sort {
             return .{ .function = target.signature };
         },
         .call => |pair| {
-            const callee = try at(slots, pair[0]);
-            if (callee != .function) return error.WrongSort;
-            const signature = source.signatures[callee.function];
-            if (signature.requests and !requests) return error.UndeclaredEffect;
+            const signature = try callable(source, slots, pair[0], caller);
             try require(slots, pair[1], signature.input);
             return signature.output;
         },
+        .handle => |h| return handle(source, slots, h, caller),
+        .perform => |i| {
+            if (!caller.performs) return error.UndeclaredEffect;
+            try require(slots, i, .bit);
+            return .bit;
+        },
         .request => |r| {
-            if (!requests) return error.UndeclaredEffect;
+            if (!caller.requests) return error.UndeclaredEffect;
             if (r.site >= source.operations) return error.InvalidSite;
             try require(slots, r.payload, .bit);
+            if (r.computation) |slot| try checkBitFunction(source, slots, slot, caller);
             return .bit;
         },
     }
+}
+
+fn handle(
+    source: d.Program,
+    slots: *Slots,
+    h: @FieldType(d.Op, "handle"),
+    caller: d.Signature,
+) !Sort {
+    try checkBitFunction(source, slots, h.clause, caller);
+    if (h.successors) |range| {
+        if (range.first > slots.len or range.count > slots.len - range.first) {
+            return error.InvalidSlot;
+        }
+        if (slots.distant(slots.len, range.first, range.count)) {
+            slots.distant_offers = true;
+        } else {
+            for (0..range.count) |i| try checkBitFunction(source, slots, range.first + i, caller);
+        }
+    }
+    var inside = caller;
+    inside.performs = true;
+    const body = try callable(source, slots, h.body, inside);
+    try require(slots, h.argument, body.input);
+    return body.output;
+}
+
+// Check lists directly until following references costs a block scan.
+// Each scan then certifies a new part of the union for all lists at once.
+// Ordinary closure lists stay linear. At most one scan per distinct end
+// and one scan-driven walk per covered slot bound total work by O(n²).
+fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
+    var cursor: usize = 0;
+    slots.walk_left = slots.len;
+    for (slots.block.body, slots.block.first()..) |op, position| {
+        if (op != .handle) continue;
+        const range = op.handle.successors orelse continue;
+        if (!slots.distant(position, range.first, range.count)) continue;
+        var i = @max(cursor, range.first);
+        while (i < range.first + range.count) {
+            if (slots.walk_left == 0) {
+                cursor = try checkNext(source, slots, caller, cursor);
+                slots.walk_left = slots.len;
+                i = @max(i, cursor);
+                continue;
+            }
+            try checkBitFunction(source, slots, i, caller);
+            i += 1;
+        }
+    }
+}
+
+// Every offered slot below cursor is valid under this block's signature.
+// The caller has an uncovered slot, so at least one list extends past it.
+fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usize) !usize {
+    var first = slots.len;
+    var end = cursor;
+    for (slots.block.body, slots.block.first()..) |op, position| {
+        if (op != .handle) continue;
+        const range = op.handle.successors orelse continue;
+        if (!slots.distant(position, range.first, range.count)) continue;
+        const limit = range.first + range.count; // bounds checked at the handle
+        if (limit <= cursor or range.first > first) continue;
+        if (range.first == first and limit <= end) continue;
+        first = range.first;
+        end = limit;
+    }
+    std.debug.assert(end > cursor and end <= slots.len);
+    for (@max(first, cursor)..end) |i| try checkBitFunction(source, slots, i, caller);
+    return end;
 }
