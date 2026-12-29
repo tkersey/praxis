@@ -145,16 +145,12 @@ pub const CheckedProgram = opaque {
             try valid(source, sig.output);
         }
         var count: usize = 0;
-        var width: usize = 0;
         for (source.blocks) |b| {
             if (b.signature >= source.signatures.len) return error.InvalidSignature;
             if (b.capture) |sort| try valid(source, sort);
             if (b.body.len > limits.operations - count) return error.TooLarge;
             count += b.body.len;
-            width = @max(
-                width,
-                std.math.add(usize, b.first(), b.body.len) catch return error.TooLarge,
-            );
+            _ = std.math.add(usize, b.first(), b.body.len) catch return error.TooLarge;
         }
         const root = source.blocks[source.entry];
         const sig = source.signatures[root.signature];
@@ -162,14 +158,13 @@ pub const CheckedProgram = opaque {
             return error.InvalidEntry;
         }
 
+        try checkBlocks(source);
         var owner: []Storage = undefined;
         var blocks: []d.Block = undefined;
         var ops: []d.Op = undefined;
         const memory = try reserve(alloc, .{
             .{ &owner, 1 }, .{ &blocks, source.blocks.len }, .{ &ops, count },
         });
-        errdefer alloc.free(memory);
-        try checkBlocks(memory, source, width);
         var pos: usize = 0;
         for (blocks, source.blocks) |*dest, b| {
             const body = ops[pos..][0..b.body.len];
@@ -188,24 +183,16 @@ pub const CheckedProgram = opaque {
         return @ptrCast(&owner[0]);
     }
 
-    fn checkBlocks(memory: []u8, source: d.Program, width: usize) !void {
-        comptime {
-            std.debug.assert(@alignOf(Storage) >= @alignOf(Sort));
-            std.debug.assert(@sizeOf(Storage) >= 2 * @sizeOf(Sort));
-            std.debug.assert(@sizeOf(d.Op) >= @sizeOf(Sort));
-        }
-        var scratch = Fixed.init(memory);
-        const slots = try scratch.allocator().alloc(Sort, width);
+    fn checkBlocks(source: d.Program) !void {
         for (source.blocks) |b| {
             const signature = source.signatures[b.signature];
-            slots[0] = signature.input;
-            if (b.capture) |sort| slots[1] = sort;
-            for (b.body, b.first()..) |op, i| {
-                slots[i] = try infer(source, slots[0..i], op, signature.requests);
-            }
-            try require(slots[0 .. b.first() + b.body.len], b.result, signature.output);
+            var slots: Slots = .{ .program = source, .block = b };
+            slots.append(signature.input);
+            if (b.capture) |sort| slots.append(sort);
+            for (b.body) |op| slots.append(try infer(source, &slots, op, signature.requests));
+            try require(&slots, b.result, signature.output);
             if (b.branch) |edge| {
-                try require(slots[0 .. b.first() + b.body.len], edge.when, .bit);
+                try require(&slots, edge.when, .bit);
                 if (edge.target >= source.blocks.len) return error.InvalidTarget;
                 const target = source.blocks[edge.target];
                 if (!std.meta.eql(target.capture, b.capture)) return error.InvalidCapture;
@@ -236,15 +223,79 @@ fn contents(location: Sort) !Sort {
     };
 }
 
-fn at(slots: []const Sort, i: usize) !Sort {
-    return if (i < slots.len) slots[i] else error.InvalidSlot;
+const Slots = struct {
+    program: d.Program,
+    block: d.Block,
+    len: usize = 0,
+    recent: [192]Sort = undefined,
+    older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
+
+    fn append(self: *Slots, sort: Sort) void {
+        self.recent[self.len % self.recent.len] = sort;
+        self.len += 1;
+    }
+
+    fn cached(self: *const Slots, i: usize) ?Sort {
+        if (self.len - i <= self.recent.len) return self.recent[i % self.recent.len];
+        const hit = self.older[i % self.older.len] orelse return null;
+        return if (hit.slot == i) hit.sort else null;
+    }
+
+    fn earlier(self: *const Slots, slot: usize) Sort {
+        var i = slot;
+        var calls: usize = 0;
+        var location: ?bool = null;
+        var sort: Sort = while (true) {
+            if (self.cached(i)) |known| break known;
+            if (i == 0) break self.program.signatures[self.block.signature].input;
+            if (i == 1 and self.block.capture != null) break self.block.capture.?;
+            const op = self.block.body[i - self.block.first()];
+            switch (op) {
+                .literal, .negate, .both, .xor_bits, .request => break .bit,
+                .write => break .unit,
+                .close => |c| break .{ .function = self.program.blocks[c.block].signature },
+                .copy => |src| i = src,
+                .fresh, .read => |src| {
+                    if (calls == 0 and location == null) {
+                        location = op == .fresh;
+                    }
+                    i = src;
+                },
+                .call => |pair| {
+                    calls += 1;
+                    i = pair[0];
+                },
+            }
+        };
+        while (calls != 0) : (calls -= 1) {
+            const sig = switch (sort) {
+                .binding, .function => |sig| sig,
+                else => unreachable,
+            };
+            sort = self.program.signatures[sig].output;
+        }
+        const cell = location orelse return sort;
+        return switch (sort) {
+            .bit, .cell => if (cell) .cell else .bit,
+            .function, .binding => |sig| if (cell) .{ .binding = sig } else .{ .function = sig },
+            .unit => unreachable,
+        };
+    }
+};
+
+fn at(slots: *Slots, i: usize) !Sort {
+    if (i >= slots.len) return error.InvalidSlot;
+    if (slots.cached(i)) |known| return known;
+    const sort = slots.earlier(i);
+    slots.older[i % slots.older.len] = .{ .slot = i, .sort = sort };
+    return sort;
 }
 
-fn require(slots: []const Sort, i: usize, sort: Sort) !void {
+fn require(slots: *Slots, i: usize, sort: Sort) !void {
     if (!std.meta.eql(try at(slots, i), sort)) return error.WrongSort;
 }
 
-fn infer(source: d.Program, slots: []const Sort, op: d.Op, requests: bool) !Sort {
+fn infer(source: d.Program, slots: *Slots, op: d.Op, requests: bool) !Sort {
     switch (op) {
         .literal => return .bit,
         .copy => |i| return at(slots, i),

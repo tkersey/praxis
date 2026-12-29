@@ -33,16 +33,27 @@ const Run = struct {
     functions: usize = 0,
     locations: usize = 0,
 
+    fn checkSpace(target: d.Block, frames: usize, slots: usize) !void {
+        if (frames == 0 or target.first() + target.body.len > slots) return error.NoSpace;
+    }
+
     fn enter(self: *Run, index: usize, base: usize, closure: Closure, arg: Value) !void {
         const target = self.program.block(closure.block).?;
-        if (index == self.frames.len or
-            target.first() + target.body.len > self.values.len - base)
-        {
-            return error.NoSpace;
-        }
+        try checkSpace(target, self.frames.len - index, self.values.len - base);
+        self.install(index, base, target, closure.capture, arg);
+    }
+
+    fn install(
+        self: *Run,
+        index: usize,
+        base: usize,
+        target: d.Block,
+        capture: Value,
+        arg: Value,
+    ) void {
         self.frames[index] = .{ .block = target, .base = base };
         self.values[base] = arg;
-        if (target.capture != null) self.values[base + 1] = closure.capture;
+        if (target.capture != null) self.values[base + 1] = capture;
         self.depth = index + 1;
     }
 
@@ -137,11 +148,16 @@ const Run = struct {
         capacity: Capacity,
     ) !*Run {
         if (bindings.len != program.imports()) return error.WrongBindings;
+        const entry = program.block(program.entry()).?;
+        try checkSpace(entry, capacity.frames, capacity.values);
+        if (bindings.len != 0) try Dialog.claim();
+        errdefer if (bindings.len != 0) {
+            _ = Dialog.claims.fetchSub(1, .monotonic);
+        };
         const run = try reserve(alloc, program, capacity);
-        errdefer run.destroy();
         @memcpy(run.names, bindings);
-        try run.enter(0, 0, .{ .block = program.entry(), .capture = .unit }, .{ .bit = bit });
-        if (bindings.len != 0) run.generation = try Dialog.issue();
+        run.install(0, 0, entry, .unit, .{ .bit = bit });
+        if (bindings.len != 0) run.generation = Dialog.next.fetchAdd(1, .monotonic);
         return run;
     }
 
@@ -208,11 +224,12 @@ pub const Dialog = opaque {
     pub const Progress = union(enum) { paused, request: Request, returned: bool };
 
     var next = std.atomic.Value(usize).init(1);
+    var claims = std.atomic.Value(usize).init(0);
 
-    fn issue() !usize {
-        var id = next.load(.monotonic);
-        while (id != std.math.maxInt(usize)) {
-            id = next.cmpxchgWeak(id, id + 1, .monotonic, .monotonic) orelse return id;
+    fn claim() !void {
+        var count = claims.load(.monotonic);
+        while (count != std.math.maxInt(usize) - 1) {
+            count = claims.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse return;
         }
         return error.CounterExhausted;
     }

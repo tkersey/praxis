@@ -173,3 +173,45 @@ test "§5 deinitialization releases each aligned private workspace in reverse or
         try equal(0, storage.end_index);
     }
 }
+
+test "§6.1 distant slots retain each call result and each level of indirection" {
+    const n = 1024;
+    var ops: [n]d.Op = @splat(.{ .copy = 0 });
+    ops[0] = .{ .close = .{ .block = 1 } };
+    ops[1] = .{ .call = .{ 1, 0 } };
+    ops[2] = .{ .read = 2 };
+    ops[3] = .{ .fresh = 3 };
+    ops[4] = .{ .read = 4 };
+    ops[5] = .{ .call = .{ 5, 0 } };
+    ops[6] = .{ .fresh = 6 };
+    ops[7] = .{ .read = 7 };
+    for (ops[8..512], 8..) |*op, i| op.* = .{ .copy = i };
+    ops[n - 5] = .{ .write = .{ 2, 5 } };
+    ops[n - 4] = .{ .write = .{ 7, 512 } };
+    ops[n - 3] = .{ .call = .{ 3, 6 } };
+    ops[n - 2] = .{ .read = 7 };
+    ops[n - 1] = .{ .both = .{ n - 1, n - 2 } };
+    const product: d.Signature = .{ .input = .bit, .output = .{ .binding = 0 } };
+    const guest: d.Program = .{
+        .signatures = &.{ unary, product },
+        .blocks = &.{
+            .{ .signature = 0, .body = &ops, .result = n },
+            .{ .signature = 1, .body = &.{
+                .{ .close = .{ .block = 2 } }, .{ .fresh = 1 },
+            }, .result = 2 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+        },
+    };
+    const checked = try Checked.admit(alloc, guest, .{});
+    defer checked.deinit();
+    for ([_]usize{ 1, 2, 3, 4, 5, 7, n, n + 1 }) |bad| {
+        ops[n - 1] = .{ .both = .{ 512, bad } };
+        const err = if (bad >= n) error.InvalidSlot else error.WrongSort;
+        try fails(err, Checked.admit(alloc, guest, .{}));
+    }
+    const running = try Guest.start(alloc, checked, true, .{ .values = n + 4 });
+    defer running.deinit();
+    var budget: usize = n + 6;
+    try equal(@as(?bool, true), try running.pump(&budget));
+    try equal(0, budget);
+}

@@ -438,3 +438,109 @@ test "§10.3 a nonlast arena node can reuse spare storage after a rejected start
         try expect(std.mem.allEqual(u8, stop, 0x71));
     }
 }
+
+fn measuredSizes() ![2]usize {
+    var meter = std.testing.FailingAllocator.init(alloc, .{});
+    const a = meter.allocator();
+    const program = try Checked.admit(a, identity, .{});
+    defer program.deinit();
+    const size = meter.allocated_bytes;
+    try runIdentity(a, program);
+    return .{ size, meter.allocated_bytes - size };
+}
+
+fn retryAfterRejection(
+    sizes: [2]usize,
+    checked: *const Checked,
+    seed: usize,
+    reject: usize,
+) !void {
+    const count = 1 + seed % 4;
+    const offset = 1 + (seed / 4) % 16;
+    const extra = seed / 64;
+    const split = extra % 2 == 0;
+    const slack = (extra / 2) * 2;
+    const copies: [4]d.Op = @splat(.{ .copy = 0 });
+    const block: d.Block = .{ .signature = 0, .body = copies[0..count], .result = count + 1 };
+    const bad: d.Program = .{ .signatures = &.{pure}, .blocks = (&block)[0..1] };
+    var buf: [16384]u8 align(16) = undefined;
+    var space = std.heap.FixedBufferAllocator.init(&buf);
+    const child = space.allocator();
+    var once = std.testing.FailingAllocator.init(child, .{});
+    var arena = std.heap.ArenaAllocator.init(if (split) child else once.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = std.mem.alignForward(usize, sizes[0] + offset + slack, 2);
+    _ = try a.alloc(u8, head);
+    try expect(arena.reset(.{ .retain_with_limit = head }));
+    const prefix = try a.alloc(u8, offset);
+    @memset(prefix, 0x5b);
+    if (split) {
+        var spare = std.heap.ArenaAllocator.init(child);
+        _ = try spare.allocator().alloc(u8, sizes[1] + slack + 4);
+        try expect(spare.reset(.{ .retain_with_limit = sizes[1] + slack + 4 }));
+        arena.state.free_list = spare.state.used_list;
+        spare.state = .init;
+        _ = try child.alloc(u8, buf.len - space.end_index);
+    } else {
+        once.fail_index = once.alloc_index;
+        once.resize_fail_index = once.resize_index + 1;
+    }
+    for (0..1 + seed % 3) |_| {
+        if (reject == 1) try fails(error.InvalidSlot, Checked.admit(a, bad, .{}));
+        if (reject >= 2) try fails(error.NoSpace, p.run.context.Guest.start(a, checked, false, .{
+            .frames = if (reject == 2) 0 else 5,
+            .values = if (reject == 2) 128 else 0,
+            .cells = 0,
+            .closures = 0,
+        }));
+    }
+    const program = try Checked.admit(a, identity, .{});
+    defer program.deinit();
+    try runIdentity(a, program);
+    try expect(std.mem.allEqual(u8, prefix, 0x5b));
+}
+
+test "§10.3 a rejected program or start preserves a spare node or the only resize" {
+    const checked = try Checked.admit(alloc, identity, .{});
+    defer checked.deinit();
+    const sizes = try measuredSizes();
+    for (0..512) |seed| {
+        for (0..4) |reject| {
+            errdefer std.debug.print("seed={} rejection={}\n", .{ seed, reject });
+            try retryAfterRejection(sizes, checked, seed, reject);
+        }
+    }
+}
+
+test "§10.3 direct thread-safe fixed exhaustion through representable requests" {
+    const program = try Checked.admit(alloc, identity, .{});
+    defer program.deinit();
+    var buf: [8192]u8 align(16) = undefined;
+    var trials: usize = 0;
+    for (0..16) |mark| {
+        for ([_]usize{ 2600, 3100, 4000, 7000 }) |bound| {
+            var space = std.heap.FixedBufferAllocator.init(buf[0..bound]);
+            const a = space.threadSafeAllocator();
+            const live = try a.alloc(u8, mark);
+            @memset(live, 0x84);
+            for ([_]usize{ 4096, 1024 * 1024, std.math.maxInt(usize) / 64 }) |values| {
+                const cap: p.run.context.Capacity = .{
+                    .frames = 1,
+                    .values = values,
+                    .cells = 0,
+                    .closures = 0,
+                };
+                for (0..8) |_| {
+                    try fails(error.OutOfMemory, p.run.context.Guest.start(a, program, false, cap));
+                    try equal(mark, space.end_index);
+                    try runIdentity(a, program);
+                    try equal(mark, space.end_index);
+                    try expect(std.mem.allEqual(u8, live, 0x84));
+                    trials += 1;
+                }
+            }
+        }
+    }
+    try equal(1536, trials);
+}
