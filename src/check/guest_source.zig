@@ -123,10 +123,42 @@ fn source(out: *Writer, program: d.Program) !void {
     try index(out, program.entry);
 }
 
-pub fn sourceSize(program: d.Program) !u64 {
-    var count = Writer.Discarding.init(&.{});
+// A block body can be shared by many blocks. Count each occurrence. Admission
+// bounds the total instruction count by usize. Encoded bytes can exceed u64.
+const Counter = struct {
+    bytes: u128 = 0,
+    writer: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(w: *Writer, slices: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *Counter = @alignCast(@fieldParentPtr("writer", w));
+        const n = Writer.countSplat(slices, splat);
+        self.bytes += n;
+        return n;
+    }
+};
+
+const domain = "Praxis/Open/1\x00";
+const max_digest_bytes = std.math.maxInt(u64) / 8;
+
+fn fields(contract: Contract) [4][]const u8 {
+    return .{ contract.promise, contract.rules, contract.observations, contract.dependencies };
+}
+
+pub fn sourceSize(program: d.Program, contract: Contract) !u64 {
+    var count = Counter{};
     try source(&count.writer, program);
-    return count.fullCount();
+    // The binding includes the domain and five length-prefixed strings.
+    var total = domain.len + @sizeOf(u64) + count.bytes;
+    for (fields(contract)) |field| total += @sizeOf(u64) + @as(u128, field.len);
+    if (total > max_digest_bytes) return error.TooLarge;
+    return @intCast(count.bytes);
+}
+
+// Leave space for the buffered prefix in Writer and Sha256, even with
+// nearly address-space-sized contract fields on 32-bit targets.
+fn parts(bytes: []const u8) [2][]const u8 {
+    const split = @min(bytes.len, std.math.maxInt(usize) / 2);
+    return .{ bytes[0..split], bytes[split..] };
 }
 
 pub fn bind(program: d.Program, contract: Contract, source_len: u64) ![32]u8 {
@@ -134,17 +166,12 @@ pub fn bind(program: d.Program, contract: Contract, source_len: u64) ![32]u8 {
     var sink = Writer.Discarding.init(&.{});
     var hashed = sink.writer.hashed(Sha256.init(.{}), &scratch);
     const out = &hashed.writer;
-    try out.writeAll("Praxis/Open/1\x00");
+    try out.writeAll(domain);
     try out.writeInt(u64, source_len, .little);
     try source(out, program);
-    for ([_][]const u8{
-        contract.promise,
-        contract.rules,
-        contract.observations,
-        contract.dependencies,
-    }) |field| {
+    for (fields(contract)) |field| {
         try out.writeInt(u64, field.len, .little);
-        try out.writeAll(field);
+        for (parts(field)) |part| try out.writeAll(part);
     }
     try out.flush();
     return hashed.hasher.finalResult();
@@ -155,7 +182,7 @@ fn ruleDigest(rules: []const u8) ![32]u8 {
     var hash = Sha256.init(.{});
     hash.update(&envelope.prefix(.catalog, size));
     hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u16, catalog.open_profile)));
-    hash.update(rules);
+    for (parts(rules)) |part| hash.update(part);
     return hash.finalResult();
 }
 
@@ -196,10 +223,12 @@ fn body(
 pub fn runtimeSize(program: d.Program, contract: Contract, limit: usize) !usize {
     if (program.operations > limit / @sizeOf(u16)) return error.TooLarge;
     _ = std.math.add(usize, 2, contract.rules.len) catch return error.TooLarge;
-    var count = Writer.Discarding.init(&.{});
+    var count = Counter{};
     try body(&count.writer, program, @splat(0), @splat(0), contract.dependencies);
-    const total = @as(u128, envelope.header_size) + count.fullCount();
+    const total = @as(u128, envelope.header_size) + count.bytes;
     if (total > limit) return error.TooLarge;
+    if (total > std.math.maxInt(usize) / 4) return error.OutOfMemory;
+    if (16 + count.bytes > max_digest_bytes) return error.TooLarge;
     return @intCast(total);
 }
 

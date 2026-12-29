@@ -74,10 +74,12 @@ fn arenaBytes(arena: *Arena, bytes: usize) Allocator.Error![]u8 {
     return arena.allocator().alloc(u8, bytes);
 }
 
+const max_reservation = std.math.maxInt(usize) / 4;
+
 fn allocate(alloc: Allocator, bytes: usize) Allocator.Error![]u8 {
     const max = std.math.maxInt(usize);
     if (bytes == 0) return alloc.alloc(u8, 0);
-    if (bytes > max / 4) return error.OutOfMemory;
+    if (bytes > max_reservation) return error.OutOfMemory;
     var empty = Arena.init(alloc);
     if (alloc.vtable.alloc == empty.allocator().vtable.alloc) {
         return arenaBytes(@ptrCast(@alignCast(alloc.ptr)), bytes);
@@ -224,13 +226,16 @@ pub const CheckedProgram = opaque {
             if (b.body.len > remaining) return error.TooLarge;
             if (literal_profile) try catalog.checkLocalSlots(b.first(), b.body.len);
             remaining -= b.body.len;
+            count += b.body.len;
+            if (literal_profile and count > max_reservation / @sizeOf(d.Op)) {
+                return error.OutOfMemory;
+            }
             for (b.body) |op| {
                 if (op != .handle) continue;
                 const range = op.handle.successors orelse continue;
                 if (range.count > remaining) return error.TooLarge;
                 remaining -= range.count;
             }
-            count += b.body.len;
             _ = std.math.add(usize, b.first(), b.body.len) catch return error.TooLarge;
         }
         const root = source.blocks[source.entry];
@@ -255,7 +260,8 @@ pub const CheckedProgram = opaque {
         },
     ) !*const CheckedProgram {
         const layout = try validate(source, limits, mode != .plain);
-        if (mode != .plain and layout.replies > std.math.maxInt(usize) / 4) {
+        const overhead = if (mode == .bound) @sizeOf(Storage) else 0;
+        if (mode != .plain and layout.replies > max_reservation - overhead) {
             return error.OutOfMemory;
         }
         // Binding alone reserves the expanded count before hashing. When issuing,
@@ -265,7 +271,12 @@ pub const CheckedProgram = opaque {
             try literal.runtimeSize(source, options.contract, options.max_bytes)
         else
             0;
-        const source_len = if (mode == .plain) 0 else try literal.sourceSize(source);
+        const contract = switch (mode) {
+            .plain => {},
+            .bound => options,
+            .issued => options.contract,
+        };
+        const source_len = if (mode == .plain) 0 else try literal.sourceSize(source, contract);
         var image: []u8 = undefined;
         var owner: []Storage = undefined;
         var blocks: []d.Block = undefined;
@@ -298,7 +309,6 @@ pub const CheckedProgram = opaque {
             .evidence = .none,
         };
         if (mode != .plain) {
-            const contract = if (mode == .bound) options else options.contract;
             const id = try literal.bind(source, contract, source_len);
             owner[0].evidence = if (mode == .bound)
                 .{ .bound = id }

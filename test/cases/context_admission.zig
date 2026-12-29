@@ -564,3 +564,25 @@ test "literal slots include the last u32 destination with or without a capture" 
         try fails(error.IndexTooLarge, slots(last + 1, 0));
     }
 }
+
+test "literal admission checks the entire encoded length before reserving storage" {
+    if (@bitSizeOf(usize) < 64) return;
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    const a = fixed.allocator();
+    const prefix = try a.alloc(u8, 1);
+    prefix[0] = 91;
+    const max = std.math.maxInt(usize);
+    const limits = p.check.context.Limits{ .imports = max };
+    var input = source;
+    // Two bytes per import. The imports alone fit the digest length field,
+    // but adding even the surrounding record's length prefixes crosses it.
+    input.operations = std.math.maxInt(u64) / 16;
+    try fails(error.TooLarge, Checked.admitBound(a, input, limits, contract));
+    try fails(error.TooLarge, Checked.issueRuntime(a, input, limits, contract, max));
+    try equal(1, fixed.end_index);
+    input.operations = 1;
+    (try Checked.issueRuntime(a, input, limits, contract, buffer.len)).deinit();
+    try equal(1, fixed.end_index);
+    try equal(91, prefix[0]);
+}
