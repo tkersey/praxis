@@ -8,8 +8,8 @@ const fails = std.testing.expectError;
 fn identity(comptime binding: *const [64]u8, comptime digest: *const [64]u8) check.Identity {
     @setEvalBranchQuota(2000);
     var id: check.Identity = undefined;
-    _ = std.fmt.hexToBytes(&id.binding, binding) catch unreachable;
-    _ = std.fmt.hexToBytes(&id.digest, digest) catch unreachable;
+    _ = std.fmt.hexToBytes(&id.binding, binding) catch @compileError("invalid digest hex");
+    _ = std.fmt.hexToBytes(&id.digest, digest) catch @compileError("invalid digest hex");
     return id;
 }
 
