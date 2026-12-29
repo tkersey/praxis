@@ -18,6 +18,33 @@ const fails = std.testing.expectError;
 const identity = l.Converter{ .values = .{ 0, 1 } };
 const complement = l.Converter{ .values = .{ 1, 0 } };
 
+test "an ordinary guest caller needs no encoding errors" {
+    const Errors = error{
+        InvalidCapture,
+        InvalidEntry,
+        InvalidImports,
+        InvalidNested,
+        InvalidSignature,
+        InvalidSite,
+        InvalidSlot,
+        InvalidTarget,
+        OneShot,
+        OutOfMemory,
+        TooLarge,
+        UndeclaredEffect,
+        WrongSort,
+    };
+    const Program = p.check.context.CheckedProgram;
+    const result: Errors!*const Program = Program.admit(std.testing.allocator, .{
+        .signatures = &.{.{ .input = .bit, .output = .bit }},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    }, .{});
+    const program = try result;
+    defer program.deinit();
+    try equal(null, program.binding());
+    try equal(null, program.runtime());
+}
+
 test "an independent author fills either slot across a checkpoint" {
     const open = try l.Residual.enter(l.Term.xor(), 10);
     try equal(l.Status.missing_both, try open.status());
