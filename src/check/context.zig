@@ -245,6 +245,7 @@ const Slots = struct {
     block: d.Block,
     len: usize = 0,
     distant_offers: bool = false,
+    walk_left: usize = 0,
     recent: [192]Sort = undefined,
     older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
 
@@ -263,11 +264,12 @@ const Slots = struct {
         return if (hit.slot == i) hit.sort else null;
     }
 
-    fn earlier(self: *const Slots, slot: usize) Sort {
+    fn earlier(self: *Slots, slot: usize) Sort {
         var i = slot;
         var calls: usize = 0;
         var location: ?bool = null;
         var sort: Sort = while (i != 0) {
+            self.walk_left -|= 1;
             if (self.cached(i)) |known| break known;
             if (i == 1 and self.block.capture != null) break self.block.capture.?;
             const op = self.block.body[i - self.block.first()];
@@ -424,27 +426,47 @@ fn handle(
     return body.output;
 }
 
-// All offers in a block use the same enclosing signature. Visit the union
-// in slot order, resolving each distant slot once even for overlapping lists.
-// Each scan advances to a distinct end, so scans and slot walks together
-// cost at most quadratic work without reserving scratch before admission.
+// Check lists directly until following references costs a block scan.
+// Each scan then certifies a new part of the union for all lists at once.
+// Ordinary closure lists stay linear. At most one scan per distinct end
+// and one scan-driven walk per covered slot bound total work by O(n²).
 fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
     var cursor: usize = 0;
-    while (cursor < slots.len) {
-        var first = slots.len;
-        var end = cursor;
-        for (slots.block.body, slots.block.first()..) |op, position| {
-            if (op != .handle) continue;
-            const range = op.handle.successors orelse continue;
-            if (!slots.distant(position, range.first, range.count)) continue;
-            const limit = range.first + range.count; // bounds checked at the handle
-            if (limit <= cursor or range.first > first) continue;
-            if (range.first == first and limit <= end) continue;
-            first = range.first;
-            end = limit;
+    slots.walk_left = slots.len;
+    for (slots.block.body, slots.block.first()..) |op, position| {
+        if (op != .handle) continue;
+        const range = op.handle.successors orelse continue;
+        if (!slots.distant(position, range.first, range.count)) continue;
+        var i = @max(cursor, range.first);
+        while (i < range.first + range.count) {
+            if (slots.walk_left == 0) {
+                cursor = try checkNext(source, slots, caller, cursor);
+                slots.walk_left = slots.len;
+                i = @max(i, cursor);
+                continue;
+            }
+            try checkBitFunction(source, slots, i, caller);
+            i += 1;
         }
-        if (end == cursor) return;
-        for (@max(first, cursor)..end) |i| try checkBitFunction(source, slots, i, caller);
-        cursor = end;
     }
+}
+
+// Every offered slot below cursor is valid under this block's signature.
+// The caller has an uncovered slot, so at least one list extends past it.
+fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usize) !usize {
+    var first = slots.len;
+    var end = cursor;
+    for (slots.block.body, slots.block.first()..) |op, position| {
+        if (op != .handle) continue;
+        const range = op.handle.successors orelse continue;
+        if (!slots.distant(position, range.first, range.count)) continue;
+        const limit = range.first + range.count; // bounds checked at the handle
+        if (limit <= cursor or range.first > first) continue;
+        if (range.first == first and limit <= end) continue;
+        first = range.first;
+        end = limit;
+    }
+    std.debug.assert(end > cursor and end <= slots.len);
+    for (@max(first, cursor)..end) |i| try checkBitFunction(source, slots, i, caller);
+    return end;
 }

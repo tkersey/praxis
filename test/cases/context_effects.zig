@@ -159,3 +159,41 @@ test "§6.3 overlapping offers share distant checks and pay for every occurrence
         try fails(error.UndeclaredEffect, Checked.admit(alloc, program, .{}));
     }
 }
+
+test "§6.3 direct pairs stay checked after a shared distant list" {
+    const n = 512;
+    const body = try alloc.alloc(d.Op, 1 + 4 * n);
+    defer alloc.free(body);
+    const closure = d.Op{ .close = .{ .block = 1 } };
+    body[0] = closure;
+    for (1..n + 1) |i| body[i] = .{ .copy = i };
+    @memset(body[n + 1 ..][0..n], .{ .copy = n + 1 });
+    const pairs = body[2 * n + 1 ..][0..n];
+    @memset(pairs, closure);
+    const lists = body[3 * n + 1 ..];
+    @memset(lists, .{ .handle = .{
+        .body = 1,
+        .argument = 0,
+        .clause = 1,
+        .successors = .{ .first = n + 2, .count = n },
+    } });
+    const program = d.Program{
+        .signatures = source.signatures,
+        .blocks = &.{
+            .{ .signature = 0, .body = body, .result = body.len },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+        },
+    };
+    for ([_]bool{ false, true }) |reverse| {
+        for (lists[n / 2 ..], 0..) |*op, i| {
+            const offset = if (reverse) n - 2 - 2 * i else 2 * i;
+            op.handle.successors = .{ .first = 2 * n + 2 + offset, .count = 2 };
+        }
+        (try Checked.admit(alloc, program, .{})).deinit();
+        for ([_]usize{ 0, n / 2, n - 1 }) |index| {
+            pairs[index] = .{ .literal = false };
+            try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+            pairs[index] = closure;
+        }
+    }
+}
