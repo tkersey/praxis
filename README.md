@@ -304,6 +304,8 @@ A program can declare an ordered set of bit-to-bit imports and mark the signatur
 
 Use one caller per dialog. `pump(&fuel)` pauses, presents a request or returns the final bit. The guest chooses the site and evaluates the payload once. While waiting, another pump returns the same request for free. `reply(request, bit, &fuel)` spends one unit to accept a matching reply. With zero fuel it returns false and the reply remains open. A stale or changed request leaves the current choice intact. Keep the admitted program and allocator alive through `deinit`.
 
+Starting a dialog with imports reserves one generation. Discarding it before its first request releases that reservation, including after `NoSpace`. The first request spends the generation permanently so that old replies stay stale. Each loaded runner has `maxInt(usize) - 1` generations. A start that needs a generation returns `CounterExhausted` when all are reserved or spent.
+
 These are inert exchanges. The occurrence is local to the loaded runner and grants no permission to send. There is no external dispatch, provider refusal protocol, rebinding or durable recovery on this path. Discarding a private run is always allowed.
 
 ## Write a consumer

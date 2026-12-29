@@ -17,6 +17,34 @@ pub const Capacity = struct {
     cells: usize = 64,
 };
 
+const Generation = enum(usize) {
+    none = 0,
+    reserved = std.math.maxInt(usize),
+    _,
+
+    var next = std.atomic.Value(usize).init(1);
+    var claims = std.atomic.Value(usize).init(0);
+
+    fn claim() !Generation {
+        var count = claims.load(.monotonic);
+        while (count != std.math.maxInt(usize) - 1) {
+            count = claims.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse
+                return .reserved;
+        }
+        return error.CounterExhausted;
+    }
+
+    fn prefix(self: *Generation) u128 {
+        std.debug.assert(self.* != .none);
+        if (self.* == .reserved) self.* = @fromBackingInt(next.fetchAdd(1, .monotonic));
+        return @as(u128, @backingInt(self.*)) << 64;
+    }
+
+    fn release(self: Generation) void {
+        if (self == .reserved) _ = claims.fetchSub(1, .monotonic);
+    }
+};
+
 const Run = struct {
     alloc: Allocator,
     memory: []u8,
@@ -26,7 +54,7 @@ const Run = struct {
     closures: []Closure,
     cells: []Value,
     names: []Dialog.Name,
-    generation: usize,
+    generation: Generation,
     ordinal: u64 = 0,
     pending: ?Dialog.Request = null,
     depth: usize = 0,
@@ -100,9 +128,7 @@ const Run = struct {
                 const request = op.request;
                 self.ordinal = try std.math.add(u64, self.ordinal, 1);
                 self.pending = .{
-                    .occurrence = @fromBackingInt(
-                        (@as(u128, self.generation) << 64) | self.ordinal,
-                    ),
+                    .occurrence = @fromBackingInt(self.generation.prefix() | self.ordinal),
                     .name = self.names[request.site],
                     .payload = slots[request.payload].bit,
                 };
@@ -150,18 +176,13 @@ const Run = struct {
         if (bindings.len != program.imports()) return error.WrongBindings;
         const entry = program.block(program.entry()).?;
         try checkSpace(entry, capacity.frames, capacity.values);
-        if (bindings.len != 0) try Dialog.claim();
-        errdefer if (bindings.len != 0) {
-            _ = Dialog.claims.fetchSub(1, .monotonic);
-        };
-        const run = try reserve(alloc, program, capacity);
+        const run = try reserve(alloc, program, capacity, bindings.len != 0);
         @memcpy(run.names, bindings);
         run.install(0, 0, entry, .unit, .{ .bit = bit });
-        if (bindings.len != 0) run.generation = Dialog.next.fetchAdd(1, .monotonic);
         return run;
     }
 
-    fn reserve(alloc: Allocator, program: *const Program, capacity: Capacity) !*Run {
+    fn reserve(alloc: Allocator, program: *const Program, capacity: Capacity, dialog: bool) !*Run {
         var owner: []Run = undefined;
         var run: Run = .{
             .alloc = alloc,
@@ -172,8 +193,9 @@ const Run = struct {
             .closures = undefined,
             .cells = undefined,
             .names = undefined,
-            .generation = 0,
+            .generation = if (dialog) try Generation.claim() else .none,
         };
+        errdefer run.generation.release();
         run.memory = try @import("check").context.reserve(alloc, .{
             .{ &owner, 1 },
             .{ &run.frames, capacity.frames },
@@ -196,6 +218,7 @@ const Run = struct {
     }
 
     fn destroy(run: *Run) void {
+        run.generation.release();
         run.alloc.free(run.memory);
     }
 };
@@ -222,17 +245,6 @@ pub const Dialog = opaque {
     pub const Name = [16]u8;
     pub const Request = struct { occurrence: enum(u128) { _ }, name: Name, payload: bool };
     pub const Progress = union(enum) { paused, request: Request, returned: bool };
-
-    var next = std.atomic.Value(usize).init(1);
-    var claims = std.atomic.Value(usize).init(0);
-
-    fn claim() !void {
-        var count = claims.load(.monotonic);
-        while (count != std.math.maxInt(usize) - 1) {
-            count = claims.cmpxchgWeak(count, count + 1, .monotonic, .monotonic) orelse return;
-        }
-        return error.CounterExhausted;
-    }
 
     fn state(self: *Dialog) *Run {
         return @ptrCast(@alignCast(self));

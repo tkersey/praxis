@@ -130,6 +130,38 @@ test "§6.2 allocation failure and abandonment leave the immutable program usabl
     try abandon(alloc, program);
 }
 
+test "§6.2 only a presented request spends the dialog generation" {
+    var input = source;
+    input.blocks = &.{.{ .signature = 0, .body = &.{
+        .{ .fresh = 0 }, .{ .request = .{ .site = 0, .payload = 0 } },
+    }, .result = 2 }};
+    const program = try Checked.admit(alloc, input, .{});
+    defer program.deinit();
+    var prior: ?Dialog.Request = null;
+    for (0..2) |_| {
+        const guest = try Dialog.start(alloc, program, true, &names, .{ .cells = 1 });
+        defer guest.deinit();
+        for (0..3) |stop| {
+            const run = try Dialog.start(alloc, program, true, &names, .{
+                .cells = @intFromBool(stop != 2),
+            });
+            defer run.deinit();
+            var fuel = stop;
+            if (stop == 2) {
+                try fails(error.NoSpace, run.pump(&fuel));
+            } else try expect(try run.pump(&fuel) == .paused);
+        }
+        var fuel: usize = 2;
+        const current = (try guest.pump(&fuel)).request;
+        if (prior) |old| {
+            try refuse(guest, old, current);
+            const previous = @backingInt(old.occurrence) >> 64;
+            try equal(previous + 1, @backingInt(current.occurrence) >> 64);
+        }
+        prior = current;
+    }
+}
+
 test "§5 discard and recreate a paused dialog in the same fixed storage" {
     const program = try Checked.admit(alloc, source, .{});
     defer program.deinit();
