@@ -110,3 +110,52 @@ test "§6.2 one slot or frame short leaves perform pending and a full run succee
         }
     }
 }
+
+test "§6.3 overlapping offers share distant checks and pay for every occurrence" {
+    const n = 384;
+    const body = try alloc.alloc(d.Op, 1 + 3 * n + 192);
+    defer alloc.free(body);
+    body[0] = .{ .close = .{ .block = 1 } };
+    for (1..1 + n) |i| body[i] = .{ .copy = i };
+    const aliases = body[1 + n ..][0..n];
+    @memset(aliases, .{ .copy = n + 1 });
+    @memset(body[1 + 2 * n ..][0..192], .{ .literal = false });
+    const handles = body[body.len - n ..];
+    @memset(handles, .{ .handle = .{
+        .body = 1,
+        .argument = 0,
+        .clause = 1,
+        .successors = .{ .first = n + 2, .count = n },
+    } });
+    const program = d.Program{
+        .signatures = source.signatures,
+        .blocks = &.{
+            .{ .signature = 0, .body = body, .result = body.len },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 2, .body = &.{}, .result = 0 },
+        },
+    };
+    const cost = body.len + n * n;
+    try fails(error.TooLarge, Checked.admit(alloc, program, .{ .operations = cost - 1 }));
+    (try Checked.admit(alloc, program, .{ .operations = cost })).deinit();
+
+    // Reorder, overlap and leave a hole. Only the hole may contain a bit.
+    for (handles, 0..) |*op, i| {
+        const offset: usize = switch (i % 4) {
+            0 => 256,
+            1 => 64,
+            else => 0,
+        };
+        op.handle.successors = .{ .first = n + 2 + offset, .count = if (i % 4 == 2) 65 else 128 };
+    }
+    @memset(aliases[192..256], .{ .literal = true });
+    (try Checked.admit(alloc, program, .{})).deinit();
+    for ([_]usize{ 0, 64, 127, 128, 191, 256, n - 1 }) |i| {
+        const prior = aliases[i];
+        defer aliases[i] = prior;
+        aliases[i] = .{ .literal = true };
+        try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+        aliases[i] = .{ .close = .{ .block = 2 } };
+        try fails(error.UndeclaredEffect, Checked.admit(alloc, program, .{}));
+    }
+}

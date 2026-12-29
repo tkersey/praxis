@@ -206,6 +206,7 @@ pub const CheckedProgram = opaque {
             slots.append(signature.input);
             if (b.capture) |sort| slots.append(sort);
             for (b.body) |op| slots.append(try infer(source, &slots, op, signature));
+            if (slots.distant_offers) try checkOffers(source, &slots, signature);
             try require(&slots, b.result, signature.output);
             if (b.branch) |edge| {
                 try require(&slots, edge.when, .bit);
@@ -243,8 +244,13 @@ const Slots = struct {
     program: d.Program,
     block: d.Block,
     len: usize = 0,
+    distant_offers: bool = false,
     recent: [192]Sort = undefined,
     older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
+
+    fn distant(self: *const Slots, position: usize, first: usize, count: usize) bool {
+        return count > 1 and position - first > self.recent.len;
+    }
 
     fn append(self: *Slots, sort: Sort) void {
         self.recent[self.len % self.recent.len] = sort;
@@ -405,16 +411,40 @@ fn handle(
         if (range.first > slots.len or range.count > slots.len - range.first) {
             return error.InvalidSlot;
         }
-        for (0..range.count) |i| try checkBitFunction(
-            source,
-            slots,
-            range.first + i,
-            caller,
-        );
+        if (slots.distant(slots.len, range.first, range.count)) {
+            slots.distant_offers = true;
+        } else {
+            for (0..range.count) |i| try checkBitFunction(source, slots, range.first + i, caller);
+        }
     }
     var inside = caller;
     inside.performs = true;
     const body = try callable(source, slots, h.body, inside);
     try require(slots, h.argument, body.input);
     return body.output;
+}
+
+// All offers in a block use the same enclosing signature. Visit the union
+// in slot order, resolving each distant slot once even for overlapping lists.
+// Each scan advances to a distinct end, so scans and slot walks together
+// cost at most quadratic work without reserving scratch before admission.
+fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
+    var cursor: usize = 0;
+    while (cursor < slots.len) {
+        var first = slots.len;
+        var end = cursor;
+        for (slots.block.body, slots.block.first()..) |op, position| {
+            if (op != .handle) continue;
+            const range = op.handle.successors orelse continue;
+            if (!slots.distant(position, range.first, range.count)) continue;
+            const limit = range.first + range.count; // bounds checked at the handle
+            if (limit <= cursor or range.first > first) continue;
+            if (range.first == first and limit <= end) continue;
+            first = range.first;
+            end = limit;
+        }
+        if (end == cursor) return;
+        for (@max(first, cursor)..end) |i| try checkBitFunction(source, slots, i, caller);
+        cursor = end;
+    }
 }
