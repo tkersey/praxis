@@ -63,6 +63,22 @@ fn finish(guest: *Dialog, bit: bool) !void {
     try equal(Dialog.Event{ .returned = bit }, try guest.pumpObserved(&fuel));
 }
 
+const start_request = p.data.context.calls.Block{
+    .signature = 0,
+    .capture = .cell,
+    .body = &.{
+        .{ .literal = false },
+        .{ .write = .{ 1, 2 } },
+        .{ .request = .{
+            .site = 1,
+            .payload = 0,
+            .repeatable = true,
+            .successor_target = .performer,
+        } },
+    },
+    .result = 4,
+};
+
 fn example() !*const p.check.context.CheckedProgram {
     return p.check.context.CheckedProgram.admit(alloc, .{
         .operations = names.len,
@@ -128,21 +144,7 @@ fn example() !*const p.check.context.CheckedProgram {
                 },
                 .result = 4,
             },
-            .{
-                .signature = 0,
-                .capture = .cell,
-                .body = &.{
-                    .{ .literal = false },
-                    .{ .write = .{ 1, 2 } },
-                    .{ .request = .{
-                        .site = 1,
-                        .payload = 0,
-                        .repeatable = true,
-                        .successor_target = .performer,
-                    } },
-                },
-                .result = 4,
-            },
+            start_request,
         },
     }, .{});
 }
