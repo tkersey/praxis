@@ -276,7 +276,7 @@ pub const CheckedProgram = opaque {
             .bound => options,
             .issued => options.contract,
         };
-        const source_len = if (mode == .plain) 0 else try literal.sourceSize(source, contract);
+        if (mode != .plain) _ = try literal.sourceSize(source, contract);
         var image: []u8 = undefined;
         var owner: []Storage = undefined;
         var blocks: []d.Block = undefined;
@@ -309,7 +309,7 @@ pub const CheckedProgram = opaque {
             .evidence = .none,
         };
         if (mode != .plain) {
-            const id = try literal.bind(source, contract, source_len);
+            const id = try literal.bind(source, contract);
             owner[0].evidence = if (mode == .bound)
                 .{ .bound = id }
             else

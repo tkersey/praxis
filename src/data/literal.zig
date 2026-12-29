@@ -1,7 +1,7 @@
 //! Canonical literal field writers. These check representation, not guest semantics.
 //! Keep inputs stable and disjoint from output. Use a writer with room for the
-//! total count and a buffer of at most half the address space. Discard partial
-//! output on error.
+//! total count and a buffer of at most half the address space. Representation
+//! errors precede output. Discard partial output on writer failure.
 const envelope = @import("envelope.zig");
 const std = @import("std");
 const catalog = @import("catalog.zig");
@@ -65,7 +65,6 @@ fn sort(out: *Writer, value: d.Sort) !void {
 
 fn interfaces(out: *Writer, program: d.Program) !void {
     if (program.operations != 0 and program.replies.len != 0) return error.InvalidImports;
-    if (program.operations > std.math.maxInt(usize) / 4) return error.TooLarge;
     try out.writeInt(u64, program.signatures.len, .little);
     for (program.signatures) |sig| {
         try sort(out, sig.input);
@@ -75,15 +74,21 @@ fn interfaces(out: *Writer, program: d.Program) !void {
         try tag(out, catalog.CallReply, sig.perform_result);
     }
     try out.writeInt(u64, @max(program.operations, program.replies.len), .little);
-    // The counting writer handles a repeated tag in one step. Expand it only
-    // after the caller can store the admitted imports.
+    // Bound each write, including any buffered prefix. Even a full usize
+    // count takes at most five drains on a zero-buffer counting writer.
     const bit = std.mem.nativeToLittle(u16, @backingInt(catalog.CallReply.bit));
-    try out.splatBytesAll(&std.mem.toBytes(bit), program.operations);
+    var remaining = program.operations;
+    while (remaining != 0) {
+        const n = @min(remaining, std.math.maxInt(usize) / 4);
+        try out.splatBytesAll(&std.mem.toBytes(bit), n);
+        remaining -= n;
+    }
     for (program.replies) |r| try tag(out, catalog.CallReply, r);
 }
 
 fn operation(out: *Writer, op: d.Op) !void {
     if (op == .request and op.request.successor_target == .performer) {
+        if (!op.request.repeatable) return error.OneShot;
         try tag(out, catalog.CallOp, catalog.CallOp.request_performer);
     } else {
         try tag(out, catalog.CallOp, std.meta.activeTag(op));
@@ -121,17 +126,42 @@ fn blocks(out: *Writer, program: d.Program) !void {
     }
 }
 
-pub fn source(out: *Writer, program: d.Program) !void {
+// Count every use of a shared block body. Even before admission, there are
+// at most u64 blocks, each with at most u32 results of fixed-width operations.
+const Counter = struct {
+    bytes: u128 = 0,
+    writer: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain } },
+
+    fn drain(w: *Writer, slices: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *Counter = @alignCast(@fieldParentPtr("writer", w));
+        const n = Writer.countSplat(slices, splat);
+        self.bytes += n;
+        return n;
+    }
+};
+
+fn writeSource(out: *Writer, program: d.Program) !void {
     try out.writeInt(u16, catalog.open_profile, .little);
     try interfaces(out, program);
     try blocks(out, program);
     try operand(out, catalog.BlockId, program.entry);
 }
 
-pub const domain = "Praxis/Open/1\x00";
+fn sourceLength(program: d.Program) !u64 {
+    var count = Counter{};
+    try writeSource(&count.writer, program);
+    return std.math.cast(u64, count.bytes) orelse error.TooLarge;
+}
+
+pub fn source(out: *Writer, program: d.Program) !void {
+    _ = try sourceLength(program);
+    try writeSource(out, program);
+}
+
+const domain = "Praxis/Open/1\x00";
 pub const max_digest_bytes = std.math.maxInt(u64) / 8;
 
-pub fn fields(contract: Contract) [4][]const u8 {
+fn fields(contract: Contract) [4][]const u8 {
     return .{ contract.promise, contract.rules, contract.observations, contract.dependencies };
 }
 
@@ -142,11 +172,20 @@ fn parts(bytes: []const u8) [2][]const u8 {
     return .{ bytes[0..split], bytes[split..] };
 }
 
-/// Write the binding preimage. source_len is the length of source for this program.
-pub fn preimage(out: *Writer, program: d.Program, contract: Contract, source_len: u64) !void {
+/// Return the source length only if the entire binding input fits.
+pub fn sourceSize(program: d.Program, contract: Contract) !u64 {
+    const len = try sourceLength(program);
+    var total = domain.len + @sizeOf(u64) + @as(u128, len);
+    for (fields(contract)) |field| total += @sizeOf(u64) + @as(u128, field.len);
+    if (total > max_digest_bytes) return error.TooLarge;
+    return len;
+}
+
+pub fn preimage(out: *Writer, program: d.Program, contract: Contract) !void {
+    const source_len = try sourceSize(program, contract);
     try out.writeAll(domain);
     try out.writeInt(u64, source_len, .little);
-    try source(out, program);
+    try writeSource(out, program);
     for (fields(contract)) |field| {
         try out.writeInt(u64, field.len, .little);
         for (parts(field)) |part| try out.writeAll(part);
@@ -155,7 +194,7 @@ pub fn preimage(out: *Writer, program: d.Program, contract: Contract, source_len
 
 pub fn ruleDigest(rules: []const u8) ![32]u8 {
     const size = std.math.add(usize, 2, rules.len) catch return error.TooLarge;
-    if (size > max_digest_bytes - 16) return error.TooLarge;
+    try checkBodySize(size);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(&envelope.prefix(.catalog, size));
     hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u16, catalog.open_profile)));
@@ -163,8 +202,29 @@ pub fn ruleDigest(rules: []const u8) ![32]u8 {
     return hash.finalResult();
 }
 
-/// Write a runtime body with the supplied identities and dependency support.
+/// Measure before applying either the caller's storage limit or the format limit.
+pub fn bodySize(program: d.Program, support: []const u8) !u128 {
+    var count = Counter{};
+    try writeBody(&count.writer, program, @splat(0), @splat(0), support);
+    return count.bytes;
+}
+
+pub fn checkBodySize(size: u128) error{TooLarge}!void {
+    if (size > max_digest_bytes - 16) return error.TooLarge;
+}
+
 pub fn body(
+    out: *Writer,
+    program: d.Program,
+    binding: [32]u8,
+    rules: [32]u8,
+    support: []const u8,
+) !void {
+    try checkBodySize(try bodySize(program, support));
+    try writeBody(out, program, binding, rules, support);
+}
+
+fn writeBody(
     out: *Writer,
     program: d.Program,
     binding: [32]u8,

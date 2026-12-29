@@ -213,6 +213,72 @@ test "literal operands retain their table types and the data writer reproduces t
     try testing.expectEqualSlices(u8, expected, out.buffered());
 }
 
+test "§10.2 literal writers stream shorthand independently of storage limits" {
+    const wire = p.data.literal;
+    var input = d.Program{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    };
+    for ([_]usize{ 1 << 30, std.math.maxInt(u32) }) |n| {
+        input.operations = n;
+        var dest = std.Io.Writer.Discarding.init(&.{});
+        const tags = 2 * @as(u64, n);
+        try wire.source(&dest.writer, input);
+        try equal(56 + tags, dest.fullCount());
+        dest.count = 0;
+        try wire.preimage(&dest.writer, input, contract);
+        try equal(116 + tags, dest.fullCount());
+        dest.count = 0;
+        try wire.body(&dest.writer, input, @splat(0), @splat(0), "e");
+        try equal(197 + tags, dest.fullCount());
+    }
+}
+
+test "§10.2 literal writers refuse an unrepresentable length before output" {
+    if (@bitSizeOf(usize) < 64) return;
+    const wire = p.data.literal;
+    const max = std.math.maxInt(u64) / 8;
+    var input = d.Program{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    };
+    var dest = std.Io.Writer.Discarding.init(&.{});
+    var opts = contract;
+    opts.dependencies = "ef";
+    input.operations = (max - 117) / 2;
+    try wire.preimage(&dest.writer, input, opts);
+    try equal(max, dest.fullCount());
+    dest.count = 0;
+    opts.dependencies = "efg";
+    try fails(error.TooLarge, wire.preimage(&dest.writer, input, opts));
+    try equal(0, dest.fullCount());
+
+    // The digest covers a 16-byte prefix, 197 fixed bytes and two bytes per import.
+    input.operations = (max - 213) / 2;
+    try wire.body(&dest.writer, input, @splat(0), @splat(0), "e");
+    try equal(max - 16, dest.fullCount());
+    dest.count = 0;
+    try fails(error.TooLarge, wire.body(&dest.writer, input, @splat(0), @splat(0), "ef"));
+    input.operations = std.math.maxInt(usize);
+    try fails(error.TooLarge, wire.source(&dest.writer, input));
+    try equal(0, dest.fullCount());
+}
+
+test "§10.2 performer tags require repeatability even for a standalone writer" {
+    const wire = p.data.literal;
+    const op = d.Op{ .request = .{ .site = 0, .payload = 0, .successor_target = .performer } };
+    const input = d.Program{
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{.{ .signature = 0, .body = &.{op}, .result = 1 }},
+        .operations = 1,
+    };
+    var dest = std.Io.Writer.Discarding.init(&.{});
+    try fails(error.OneShot, wire.source(&dest.writer, input));
+    try fails(error.OneShot, wire.preimage(&dest.writer, input, contract));
+    try fails(error.OneShot, wire.body(&dest.writer, input, @splat(0), @splat(0), "e"));
+    try equal(0, dest.fullCount());
+}
+
 test "§10.2 literal runtime matches bytes and rejects rehashed code with the old binding" {
     const input: d.Program = .{
         .signatures = &.{unary},
