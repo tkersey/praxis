@@ -623,3 +623,26 @@ test "§10.3 fixed reservations can be released on the last page" {
         try checkPage(memory, program, seed, !wasm);
     }
 }
+
+test "count-only bit imports occupy constant admission space" {
+    var storage: [4096]u8 align(16) = undefined;
+    var space = std.heap.FixedBufferAllocator.init(&storage);
+    const a = space.allocator();
+    const prefix = try a.alloc(u8, 1);
+    prefix[0] = 17;
+    var program = source;
+    var used: ?usize = null;
+    for ([_]usize{ 1, 4096, std.math.maxInt(usize) }) |count| {
+        program.operations = count;
+        try fails(error.TooLarge, Checked.admit(a, program, .{ .imports = count - 1 }));
+        const checked = try Checked.admit(a, program, .{ .imports = count });
+        try equal(count, checked.imports());
+        try equal(d.ReplyKind.bit, checked.replyKind(count - 1).?);
+        try equal(null, checked.replyKind(count));
+        if (used) |size| try equal(size, space.end_index);
+        used = space.end_index;
+        checked.deinit();
+        try equal(1, space.end_index);
+        try equal(17, prefix[0]);
+    }
+}

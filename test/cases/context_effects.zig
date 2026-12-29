@@ -329,3 +329,48 @@ test "distant pairs sharing a copy chain still match every clause" {
         handles[n - 1].handle.clause = 1;
     }
 }
+
+test "distant pairs match alternating clauses through shared aliases" {
+    const n = 1024;
+    const c = n + 1;
+    const code = try alloc.alloc(d.Op, 5 * n + 196);
+    defer alloc.free(code);
+    const bit = d.Op{ .close = .{ .block = 1 } };
+    const byte = d.Op{ .close = .{ .block = 2 } };
+    code[0] = bit;
+    for (1..c) |i| code[i] = .{ .copy = i };
+    code[c] = byte;
+    @memset(code[c + 1 ..][0..n], .{ .copy = c });
+    code[c + 63] = bit;
+    const first = 2 * n + 3;
+    const members = code[first - 1 ..][0 .. 2 * n];
+    for (members, 0..) |*op, i| op.* = if (i % 4 < 2) bit else byte;
+    @memset(code[4 * n + 2 ..][0..193], .{ .literal = false });
+    const handles = code[4 * n + 195 ..][0..n];
+    code[code.len - 1] = .{ .copy = c + 64 };
+    const program = d.Program{
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit },
+            .{ .input = .bit, .output = .byte },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = code, .result = 0 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 1, .body = &.{.{ .byte = 0 }}, .result = 1 },
+        },
+    };
+    for ([_]bool{ false, true }) |alias| {
+        for (handles, 0..) |*op, i| {
+            const owner = if (alias) c + 3 + i else c;
+            op.* = .{ .handle = .{
+                .body = c,
+                .argument = 0,
+                .clause = if (i % 2 == 0) owner else c + 1,
+                .successors = .{ .first = first + 2 * i, .count = 2 },
+            } };
+        }
+        (try Checked.admit(alloc, program, .{})).deinit();
+        handles[n - 1].handle.clause = c;
+        try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+    }
+}

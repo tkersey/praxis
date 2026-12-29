@@ -107,7 +107,8 @@ const Storage = struct {
     alloc: Allocator,
     memory: []u8,
     entry: usize,
-    replies: []d.ReplyKind,
+    import_count: usize,
+    replies: ?[*]const d.ReplyKind,
     blocks: []d.Block,
 };
 
@@ -133,12 +134,13 @@ pub const CheckedProgram = opaque {
     }
 
     pub fn imports(self: *const CheckedProgram) usize {
-        return self.storage().replies.len;
+        return self.storage().import_count;
     }
 
     pub fn replyKind(self: *const CheckedProgram, site: usize) ?d.ReplyKind {
-        const replies = self.storage().replies;
-        return if (site < replies.len) replies[site] else null;
+        const s = self.storage();
+        if (site >= s.import_count) return null;
+        return if (s.replies) |kinds| kinds[site] else .bit;
     }
 
     pub fn block(self: *const CheckedProgram, index: usize) ?d.Block {
@@ -190,9 +192,9 @@ pub const CheckedProgram = opaque {
             .{ &owner, 1 },
             .{ &blocks, source.blocks.len },
             .{ &ops, count },
-            .{ &replies, import_count },
+            .{ &replies, source.replies.len },
         });
-        if (source.replies.len != 0) @memcpy(replies, source.replies) else @memset(replies, .bit);
+        @memcpy(replies, source.replies);
         var pos: usize = 0;
         for (blocks, source.blocks) |*dest, b| {
             const body = ops[pos..][0..b.body.len];
@@ -205,7 +207,8 @@ pub const CheckedProgram = opaque {
             .alloc = alloc,
             .memory = memory,
             .entry = source.entry,
-            .replies = replies,
+            .import_count = import_count,
+            .replies = if (replies.len == 0) null else replies.ptr,
             .blocks = blocks,
         };
         return @ptrCast(&owner[0]);
@@ -214,11 +217,9 @@ pub const CheckedProgram = opaque {
     fn checkBlocks(source: d.Program) !void {
         for (source.blocks) |b| {
             const signature = source.signatures[b.signature];
-            var slots: Slots = .{ .program = source, .block = b };
-            slots.append(signature.input);
-            if (b.capture) |sort| slots.append(sort);
+            var slots = Slots.init(source, b);
             for (b.body) |op| slots.append(try infer(source, &slots, op, signature));
-            if (slots.distant_offers) try checkOffers(source, &slots, signature);
+            if (slots.distant_kind != null) try checkOffers(source, &slots, signature);
             try require(&slots, b.result, signature.output);
             if (b.branch) |edge| {
                 try require(&slots, edge.when, .bit);
@@ -257,10 +258,17 @@ const Slots = struct {
     program: d.Program,
     block: d.Block,
     len: usize = 0,
-    distant_offers: bool = false,
-    walk_left: usize = 0,
+    distant_kind: ?d.ReplyKind = null,
+    walk_left: usize = std.math.maxInt(usize),
     recent: [192]Sort = undefined,
     older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
+
+    fn init(source: d.Program, block: d.Block) Slots {
+        var slots: Slots = .{ .program = source, .block = block };
+        slots.append(source.signatures[block.signature].input);
+        if (block.capture) |sort| slots.append(sort);
+        return slots;
+    }
 
     fn distant(self: *const Slots, position: usize, first: usize, count: usize) bool {
         return count > 1 and position - first > self.recent.len;
@@ -460,7 +468,7 @@ fn handle(
             return error.InvalidSlot;
         }
         if (slots.distant(slots.len, range.first, range.count)) {
-            slots.distant_offers = true;
+            slots.distant_kind = kind;
         } else {
             for (0..range.count) |i| {
                 if (try replyKindOf(source, slots, range.first + i, caller) != kind) {
@@ -514,23 +522,21 @@ fn requestResult(
 
 fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
     var cursor: usize = 0;
-    var clause: ?usize = null;
-    var kind: d.ReplyKind = undefined;
+    const replay_cost = std.math.maxInt(usize) - slots.walk_left;
+    var owners = Slots.init(source, slots.block);
     slots.walk_left = slots.len;
     for (slots.block.body, slots.block.first()..) |op, position| {
+        owners.append(try infer(source, &owners, op, caller));
         if (op != .handle) continue;
         const range = op.handle.successors orelse continue;
         if (!slots.distant(position, range.first, range.count)) continue;
         const end = range.first + range.count;
         if (cursor >= end) continue;
-        if (clause != op.handle.clause) {
-            clause = op.handle.clause;
-            kind = try replyKindOf(source, slots, op.handle.clause, caller);
-        }
+        const kind = owners.distant_kind.?;
         var i = @max(cursor, range.first);
         while (i < end) {
             if (slots.walk_left == 0) {
-                cursor = try checkNext(source, slots, caller, cursor);
+                cursor = try checkNext(source, slots, caller, cursor, replay_cost);
                 slots.walk_left = slots.len;
                 i = @max(i, cursor);
                 continue;
@@ -543,7 +549,13 @@ fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
 
 // Every offered slot below cursor is valid under this block's signature.
 // The caller has an uncovered slot, so at least one list extends past it.
-fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usize) !usize {
+fn checkNext(
+    source: d.Program,
+    slots: *Slots,
+    caller: d.Signature,
+    cursor: usize,
+    replay_cost: usize,
+) !usize {
     var first = slots.len;
     var end = cursor;
     for (slots.block.body, slots.block.first()..) |op, position| {
@@ -561,14 +573,35 @@ fn checkNext(source: d.Program, slots: *Slots, caller: d.Signature, cursor: usiz
     for (@max(first, cursor)..end) |i| {
         if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
     }
-    for (slots.block.body, slots.block.first()..) |op, position| {
-        if (op != .handle) continue;
-        const range = op.handle.successors orelse continue;
-        if (range.first < cursor or range.first >= end) continue;
-        if (!slots.distant(position, range.first, range.count)) continue;
-        if (try replyKindOf(source, slots, op.handle.clause, caller) != kind) {
-            return error.WrongSort;
-        }
-    }
+    try checkOwners(slots, caller, cursor, end, kind, replay_cost);
     return end;
+}
+
+fn checkOwners(
+    slots: *const Slots,
+    caller: d.Signature,
+    cursor: usize,
+    end: usize,
+    kind: d.ReplyKind,
+    replay_cost: usize,
+) !void {
+    const source = slots.program;
+    for ([_]bool{ false, true }) |replay| {
+        var owners = if (replay) Slots.init(source, slots.block) else slots.*;
+        owners.walk_left = replay_cost;
+        for (slots.block.body, slots.block.first()..) |op, position| {
+            if (replay) owners.append(try infer(source, &owners, op, caller));
+            if (op != .handle) continue;
+            const range = op.handle.successors orelse continue;
+            if (range.first < cursor or range.first >= end) continue;
+            if (!slots.distant(position, range.first, range.count)) continue;
+            if (!replay and owners.walk_left == 0 and replay_cost != std.math.maxInt(usize)) break;
+            const expected = if (replay)
+                owners.distant_kind.?
+            else
+                try replyKindOf(source, &owners, op.handle.clause, caller);
+            if (expected != kind) return error.WrongSort;
+        } else return;
+    }
+    unreachable;
 }

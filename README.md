@@ -300,7 +300,7 @@ Other allocators, including wrappers and arena backing allocators, must handle t
 
 ### Let the guest choose an operation
 
-Declare imports with `Program.replies`, one `.bit` or `.byte` per site. For all-bit programs, `operations` supplies the count instead. Admission checks the request site, bit payload, reply type and permission on calls and transfers. `run.context.Dialog.start` copies one 16-byte name per import. Two sites can use the same name. The [guest example](test/cases/context_requests.zig) changes its second request according to a captured bit and the first reply.
+Declare imports with `Program.replies`, one `.bit` or `.byte` per site. For all-bit programs, `operations` supplies the count. Admission stores that count without expanding it into per-site reply types. Admission checks the request site, bit payload, reply type and permission on calls and transfers. `run.context.Dialog.start` copies one 16-byte name per import. Two sites can use the same name. The [guest example](test/cases/context_requests.zig) changes its second request according to a captured bit and the first reply.
 
 Use one caller per dialog. `pump(&fuel)` pauses, presents a request or returns the final bit. The guest chooses the site and evaluates the payload once. While waiting, another pump returns the same request for free. `reply(request, bit, &fuel)` spends one unit to accept a matching reply. With zero fuel it returns false and the reply remains open. A stale or changed request leaves the current choice intact. Keep the admitted program and allocator alive through `deinit`.
 
