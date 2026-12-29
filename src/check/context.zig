@@ -259,6 +259,7 @@ const Slots = struct {
     block: d.Block,
     len: usize = 0,
     distant_kind: ?d.ReplyKind = null,
+    mixed: bool = false,
     walk_left: usize = std.math.maxInt(usize),
     recent: [192]Sort = undefined,
     older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
@@ -468,6 +469,7 @@ fn handle(
             return error.InvalidSlot;
         }
         if (slots.distant(slots.len, range.first, range.count)) {
+            if (slots.distant_kind) |prior| slots.mixed = slots.mixed or prior != kind;
             slots.distant_kind = kind;
         } else {
             for (0..range.count) |i| {
@@ -520,25 +522,27 @@ fn requestResult(
     return replySort(reply);
 }
 
+const Prefix = struct { end: usize = 0, kind: ?d.ReplyKind = null };
+
 fn checkOffers(source: d.Program, slots: *Slots, caller: d.Signature) !void {
-    var cursor: usize = 0;
+    var prefix: Prefix = .{};
     const replay_cost = std.math.maxInt(usize) - slots.walk_left;
     var owners = Slots.init(source, slots.block);
     slots.walk_left = slots.len;
     for (slots.block.body, slots.block.first()..) |op, position| {
-        owners.append(try infer(source, &owners, op, caller));
+        if (slots.mixed) owners.append(try infer(source, &owners, op, caller));
         if (op != .handle) continue;
         const range = op.handle.successors orelse continue;
         if (!slots.distant(position, range.first, range.count)) continue;
         const end = range.first + range.count;
-        if (cursor >= end) continue;
-        const kind = owners.distant_kind.?;
-        var i = @max(cursor, range.first);
+        if (prefix.end >= end) continue;
+        const kind = if (slots.mixed) owners.distant_kind.? else slots.distant_kind.?;
+        var i = @max(prefix.end, range.first);
         while (i < end) {
             if (slots.walk_left == 0) {
-                cursor = try checkNext(source, slots, caller, cursor, replay_cost);
+                prefix = try checkNext(source, slots, caller, prefix, replay_cost);
                 slots.walk_left = slots.len;
-                i = @max(i, cursor);
+                i = @max(i, prefix.end);
                 continue;
             }
             if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
@@ -553,9 +557,10 @@ fn checkNext(
     source: d.Program,
     slots: *Slots,
     caller: d.Signature,
-    cursor: usize,
+    prefix: Prefix,
     replay_cost: usize,
-) !usize {
+) !Prefix {
+    const cursor = prefix.end;
     var first = slots.len;
     var end = cursor;
     for (slots.block.body, slots.block.first()..) |op, position| {
@@ -569,12 +574,15 @@ fn checkNext(
         end = limit;
     }
     std.debug.assert(end > cursor and end <= slots.len);
-    const kind = try replyKindOf(source, slots, first, caller);
-    for (@max(first, cursor)..end) |i| {
+    const start = @max(first, cursor);
+    const kind = try replyKindOf(source, slots, start, caller);
+    if (first < cursor and kind != prefix.kind) return error.WrongSort;
+    if (!slots.mixed and kind != slots.distant_kind.?) return error.WrongSort;
+    for (start + 1..end) |i| {
         if (try replyKindOf(source, slots, i, caller) != kind) return error.WrongSort;
     }
-    try checkOwners(slots, caller, cursor, end, kind, replay_cost);
-    return end;
+    if (slots.mixed) try checkOwners(slots, caller, cursor, end, kind, replay_cost);
+    return .{ .end = end, .kind = kind };
 }
 
 fn checkOwners(

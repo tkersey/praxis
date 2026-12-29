@@ -251,6 +251,14 @@ test "overlap shares a reply kind but adjacent offers can differ" {
     b.successors.?.count = 80;
     @memset(code[80..140], byte);
     try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+    const tail = &code[477].handle;
+    tail.clause = 141;
+    tail.successors = .{ .first = 81, .count = 60 };
+    (try Checked.admit(alloc, program, .{})).deinit();
+    tail.successors = .{ .first = 80, .count = 61 };
+    try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
+    tail.clause = 1;
+    tail.successors = .{ .first = 61, .count = 80 };
     @memset(code[80..140], bit);
     code[21] = byte;
     try fails(error.WrongSort, Checked.admit(alloc, program, .{}));
