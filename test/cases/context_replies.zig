@@ -322,3 +322,119 @@ test "§10.3 failed admission and startup preserve the last available arena tail
         try expect(std.mem.allEqual(u8, rest, 0x52));
     }
 }
+
+const identity: d.Program = .{
+    .signatures = &.{pure},
+    .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+};
+
+fn runIdentity(a: std.mem.Allocator, program: *const Checked) !void {
+    const guest = try p.run.context.Guest.start(a, program, true, .{
+        .frames = 1,
+        .values = 128,
+        .cells = 0,
+        .closures = 0,
+    });
+    defer guest.deinit();
+    var budget: usize = 1;
+    try equal(@as(?bool, true), try guest.pump(&budget));
+}
+
+test "§10.3 checking a program uses only its final reservation" {
+    const program = try Checked.admit(alloc, identity, .{});
+    defer program.deinit();
+    const copies: [64]d.Op = @splat(.{ .copy = 0 });
+    var block: d.Block = .{ .signature = 0, .body = &copies, .result = copies.len };
+    const large: d.Program = .{ .signatures = &.{pure}, .blocks = (&block)[0..1] };
+    var once = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    const image = try Checked.admit(once.allocator(), large, .{});
+    image.deinit();
+    try expect(!once.has_induced_failure);
+
+    for ([_]bool{ false, true }) |thread_safe| {
+        var buf: [5000]u8 align(16) = undefined;
+        var space = std.heap.FixedBufferAllocator.init(&buf);
+        const child = if (thread_safe) space.threadSafeAllocator() else space.allocator();
+        var arena = std.heap.ArenaAllocator.init(child);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const prefix = try a.alloc(u8, 1);
+        prefix[0] = 37;
+        for (0..4) |_| {
+            block.result = copies.len + 1;
+            try fails(error.InvalidSlot, Checked.admit(a, large, .{}));
+            try equal(1, arena.state.used_list.?.end_index);
+            block.result = copies.len;
+            const valid = try Checked.admit(a, large, .{});
+            valid.deinit();
+            try equal(1, arena.state.used_list.?.end_index);
+            try runIdentity(a, program);
+            try equal(37, prefix[0]);
+        }
+    }
+}
+
+test "§10.3 in-place arena growth does not require a representable fallback" {
+    const program = try Checked.admit(alloc, identity, .{});
+    defer program.deinit();
+    const wasm = @import("builtin").cpu.arch == .wasm32;
+    const unit = if (wasm) 1 << 20 else 64;
+    const bytes = 1920 * unit;
+    var local: [if (wasm) 0 else bytes]u8 align(16) = undefined;
+    const memory = if (wasm) blk: {
+        const start = @wasmMemoryGrow(0, bytes >> 16);
+        if (start == -1) return error.OutOfMemory;
+        const ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(start)) << 16);
+        break :blk ptr[0..bytes];
+    } else &local;
+    var space = std.heap.FixedBufferAllocator.init(memory);
+    var arena = std.heap.ArenaAllocator.init(space.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = a.rawAlloc(768 * unit, .@"1", @returnAddress()) orelse return error.OutOfMemory;
+    const second = a.rawAlloc(512 * unit, .@"1", @returnAddress()) orelse return error.OutOfMemory;
+    first[0] = 37;
+    second[0] = 72;
+    const before = space.end_index;
+    var large = small;
+    large.values = 64 * unit;
+    try fails(error.OutOfMemory, Dialog.start(a, program, true, &.{}, large));
+    try equal(before, space.end_index);
+    try runIdentity(a, program);
+    try expect(space.end_index > before);
+    try equal(37, first[0]);
+    try equal(72, second[0]);
+}
+
+test "§10.3 a nonlast arena node can reuse spare storage after a rejected start" {
+    const program = try Checked.admit(alloc, identity, .{});
+    defer program.deinit();
+    var buf: [8192]u8 align(16) = undefined;
+    var space = std.heap.FixedBufferAllocator.init(&buf);
+    const child = space.allocator();
+    var arena = std.heap.ArenaAllocator.init(child);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix = try a.alloc(u8, 1);
+    prefix[0] = 45;
+    var spare = std.heap.ArenaAllocator.init(child);
+    spare.allocator().free(try spare.allocator().alloc(u8, 4096));
+    arena.state.free_list = spare.state.used_list;
+    spare.state = .init;
+    const stop = try child.alloc(u8, buf.len - space.end_index);
+    defer child.free(stop);
+    @memset(stop, 0x71);
+    const capacity = arena.queryCapacity();
+    for (0..4) |_| {
+        try fails(error.NoSpace, p.run.context.Guest.start(a, program, true, .{
+            .frames = 0,
+            .values = 128,
+            .cells = 0,
+            .closures = 0,
+        }));
+        try runIdentity(a, program);
+        try equal(capacity, arena.queryCapacity());
+        try equal(45, prefix[0]);
+        try expect(std.mem.allEqual(u8, stop, 0x71));
+    }
+}

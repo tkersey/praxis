@@ -290,11 +290,11 @@ Use `run.context.Guest.start` with the admitted program, a Boolean input and cap
 
 This path executes the literal blocks in memory. It has no external effects, portable encoding, host callbacks or specialization. Discarding a suspended run needs no outside cleanup.
 
-The checked program and each guest need one contiguous allocation apiece. Admission also uses temporary storage to check the slots. Each reservation, including padding, is limited to `maxInt(usize) / 4` bytes to leave room for allocator growth. Larger requests return `OutOfMemory`. For a thread-safe fixed buffer, the reservation plus the buffer length must also fit in `usize` because another allocation can advance the cursor.
+The checked program and each guest need one contiguous allocation apiece. Admission uses the program’s reserved bytes to check slot types before copying the instructions. Each reservation, including padding, is limited to `maxInt(usize) / 4` bytes to leave room for allocator growth. Larger requests return `OutOfMemory`. For a thread-safe fixed buffer, the reservation plus the buffer length must also fit in `usize` because another allocation can advance the cursor.
 
 When sharing a fixed buffer, serialize allocations and release guests in reverse order before releasing the program. Each release restores the previous buffer position, including any padding. A failed admission or start leaves the buffer at its original position.
 
-Give Praxis exclusive access to a direct Zig 0.17.1 `ArenaAllocator` during admission and startup, including through any allocator callbacks. Zig advances the current node’s cursor before trying to grow it. Praxis checks the arithmetic for resizing and adding a node, and restores that cursor if allocation fails. A smaller request can still use the remaining space. Successful allocations follow the arena’s usual release rules. Keep the arena alive until all programs and runs using it are released.
+Give Praxis exclusive access to a direct Zig 0.17.1 `ArenaAllocator` during admission and startup, including through any allocator callbacks. Praxis first checks for room in the current node and tries to grow it in place. If needed, it reuses a spare node or asks the backing allocator for a new one. Only then does it advance the cursor. A failed reservation leaves the space available for a smaller request. Successful allocations follow the arena’s usual release rules. Keep the arena alive until all programs and runs using it are released.
 
 Other allocators, including wrappers and arena backing allocators, must handle the sizes passed to them and remain usable after `OutOfMemory`. A wrapper that hides an arena must provide its own recovery guarantee.
 

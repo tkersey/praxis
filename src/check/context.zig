@@ -13,31 +13,60 @@ fn fixedCursor(alloc: Allocator) usize {
     return if (request == Fixed.alloc) space.end_index else space.buffer.len;
 }
 
+const Node = std.meta.Child(std.meta.Child(@FieldType(Arena.State, "used_list")));
+
+fn extend(child: Allocator, node: *Node, mark: usize, bytes: usize) bool {
+    const old: usize = @bitCast(node.size);
+    const end = @sizeOf(Node) + @as(u128, mark) + bytes;
+    if (end <= old) return true;
+    const size = std.math.cast(usize, std.mem.alignForward(u128, end, 2)) orelse return false;
+    if (child.vtable.alloc == Fixed.alloc) {
+        if (size - old > std.math.maxInt(usize) - fixedCursor(child)) return false;
+    }
+    const memory: [*]u8 = @ptrCast(node);
+    if (!child.rawResize(memory[0..old], .of(Node), size, @returnAddress())) return false;
+    node.size = @bitCast(size);
+    return true;
+}
+
+fn acquire(arena: *Arena, bytes: usize) Allocator.Error!*Node {
+    const child = arena.child_allocator;
+    var link = &arena.state.free_list;
+    while (link.*) |node| : (link = &node.next) {
+        if (extend(child, node, 0, bytes)) {
+            link.* = node.next;
+            return node;
+        }
+    }
+    const size = std.mem.alignForward(usize, @sizeOf(Node) + bytes, 2);
+    const cursor = fixedCursor(child);
+    const padding = if (child.vtable.alloc == Fixed.alloc) blk: {
+        const fixed: *Fixed = @ptrCast(@alignCast(child.ptr));
+        if (size > fixed.buffer.len - cursor) return error.OutOfMemory;
+        break :blk std.mem.alignPointerOffset(fixed.buffer.ptr + cursor, @alignOf(Node)) orelse
+            return error.OutOfMemory;
+    } else @alignOf(Node) - 1;
+    if (size + padding > std.math.maxInt(usize) - cursor) return error.OutOfMemory;
+    const ptr = child.rawAlloc(size, .of(Node), @returnAddress()) orelse return error.OutOfMemory;
+    const node: *Node = @ptrCast(@alignCast(ptr));
+    node.size = @bitCast(size);
+    return node;
+}
+
 fn arenaBytes(arena: *Arena, bytes: usize) Allocator.Error![]u8 {
-    const first = arena.state.used_list;
-    const Node = @TypeOf(first.?.*);
-    const header = @sizeOf(Node);
-    const mark = if (first) |node| node.end_index else 0;
-    const capacity = if (first) |node| @as(usize, @bitCast(node.size)) - header else 0;
-    const alloc = arena.allocator();
-    if (bytes <= capacity -| mark) return alloc.alloc(u8, bytes);
-
-    const max = std.math.maxInt(usize);
-    const cursor: u128 = fixedCursor(arena.child_allocator);
-    const resized = std.mem.alignForward(u128, header + @as(u128, mark) + 2 * bytes, 2);
-    const minimum = @as(u128, capacity) + header + 1 + bytes + 16;
-    const fresh = std.mem.alignForward(u128, minimum + minimum / 2, 2);
-    if (resized > max or cursor + (resized -| (capacity + header)) > max or
-        cursor + @alignOf(Node) - 1 + fresh > max) return error.OutOfMemory;
-
-    errdefer if (first) |node| {
-        node.end_index = mark;
-    };
-    return alloc.alloc(u8, bytes);
+    const head = arena.state.used_list;
+    if (head == null or !extend(arena.child_allocator, head.?, head.?.end_index, bytes)) {
+        const node = try acquire(arena, bytes);
+        node.end_index = 0;
+        node.next = head;
+        arena.state.used_list = node;
+    }
+    return arena.allocator().alloc(u8, bytes);
 }
 
 fn allocate(alloc: Allocator, bytes: usize) Allocator.Error![]u8 {
     const max = std.math.maxInt(usize);
+    if (bytes == 0) return alloc.alloc(u8, 0);
     if (bytes > max / 4) return error.OutOfMemory;
     var empty = Arena.init(alloc);
     if (alloc.vtable.alloc == empty.allocator().vtable.alloc) {
@@ -140,8 +169,15 @@ pub const CheckedProgram = opaque {
             .{ &owner, 1 }, .{ &blocks, source.blocks.len }, .{ &ops, count },
         });
         errdefer alloc.free(memory);
-        @memcpy(blocks, source.blocks);
-        try checkBlocks(alloc, source, width, blocks, ops);
+        try checkBlocks(memory, source, width);
+        var pos: usize = 0;
+        for (blocks, source.blocks) |*dest, b| {
+            const body = ops[pos..][0..b.body.len];
+            @memcpy(body, b.body);
+            dest.* = b;
+            dest.body = body;
+            pos += body.len;
+        }
         owner[0] = .{
             .alloc = alloc,
             .memory = memory,
@@ -152,18 +188,15 @@ pub const CheckedProgram = opaque {
         return @ptrCast(&owner[0]);
     }
 
-    fn checkBlocks(
-        alloc: Allocator,
-        source: d.Program,
-        width: usize,
-        blocks: []d.Block,
-        ops: []d.Op,
-    ) !void {
-        var slots: []Sort = undefined;
-        const scratch = try reserve(alloc, .{.{ &slots, width }});
-        defer alloc.free(scratch);
-        var pos: usize = 0;
-        for (blocks) |*b| {
+    fn checkBlocks(memory: []u8, source: d.Program, width: usize) !void {
+        comptime {
+            std.debug.assert(@alignOf(Storage) >= @alignOf(Sort));
+            std.debug.assert(@sizeOf(Storage) >= 2 * @sizeOf(Sort));
+            std.debug.assert(@sizeOf(d.Op) >= @sizeOf(Sort));
+        }
+        var scratch = Fixed.init(memory);
+        const slots = try scratch.allocator().alloc(Sort, width);
+        for (source.blocks) |b| {
             const signature = source.signatures[b.signature];
             slots[0] = signature.input;
             if (b.capture) |sort| slots[1] = sort;
@@ -184,10 +217,6 @@ pub const CheckedProgram = opaque {
                     return error.WrongSort;
                 }
             }
-            const body = ops[pos..][0..b.body.len];
-            @memcpy(body, b.body);
-            pos += body.len;
-            b.body = body;
         }
     }
 };
