@@ -826,6 +826,7 @@ pub const Dialog = opaque {
 
     pub fn terminal(self: *const Dialog) !Terminal {
         const active: *const Run = @ptrCast(@alignCast(self));
+        if (active.origin != null) return error.ParentRequired;
         if (active.phase != .finished) return error.Unfinished;
         const image = active.program.runtime() orelse return error.NoRuntime;
         return .{ .program = image.identity, .answer = active.phase.finished };

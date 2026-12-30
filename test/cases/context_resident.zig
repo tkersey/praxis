@@ -99,6 +99,43 @@ test "E2 terminal resident requires an issued runtime image" {
     try reject(error.NoRuntime, resident.openTerminal(dialog));
 }
 
+test "E2 nested child dialogs cannot mint root terminals or resident receipts" {
+    const program = try Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .request = .{ .site = 0, .payload = 0, .nested = 1 } },
+                .{ .negate = 1 },
+            }, .result = 2 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+        },
+    }, .{}, .{
+        .promise = "nested",
+        .observations = "root",
+        .rules = "",
+        .dependencies = "",
+    }, 4096);
+    defer program.deinit();
+    const names = [_]Dialog.Name{@splat('n')};
+    const parent = try Dialog.start(alloc, program, true, &names, .{});
+    defer parent.deinit();
+    var fuel: usize = 8;
+    const req = (try parent.pump(&fuel)).request;
+    const child = try parent.beginNested(req, alloc, .{});
+    defer child.deinit();
+    var resident: host.Resident = .{};
+    try reject(error.ParentRequired, child.terminal());
+    try reject(error.ParentRequired, resident.openTerminal(child));
+    try equal(Dialog.Progress{ .returned = true }, try child.pump(&fuel));
+    try reject(error.ParentRequired, child.terminal());
+    try reject(error.ParentRequired, resident.openTerminal(child));
+    try expect(try parent.join(req, child, &fuel));
+    try equal(Dialog.Progress{ .returned = false }, try parent.pump(&fuel));
+    const opened = try resident.openTerminal(parent);
+    try equal(false, (try opened.session.observe(opened.handle, opened.receipt)).answer);
+}
+
 test "E2 inspecting a token separates every renewal of one terminal" {
     const program = try Checked.issueRuntime(alloc, .{
         .signatures = &.{.{ .input = .bit, .output = .bit }},
