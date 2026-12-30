@@ -66,7 +66,7 @@ pub const Limits = struct {
     max_bytes: usize = 64 << 20,
     max_imports: usize = 1 << 20,
     max_frames: usize = 64,
-    max_nodes: usize = 320,
+    max_nodes: usize = 576,
     max_values: usize = 1024,
 };
 

@@ -55,7 +55,7 @@ pub const Capacity = struct {
     values: usize = 1024,
     closures: usize = 256,
     cells: usize = 64,
-    records: usize = 0,
+    records: usize = 256,
 };
 
 pub const ExpectedPoint = struct {

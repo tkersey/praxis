@@ -51,6 +51,7 @@ pub const Run = struct {
     pending_records: []usize,
     records: []Datum,
     stored: usize = 0,
+    live_records: usize = 0,
     names: []Dialog.Name,
     generation: Generation,
     ordinal: u64 = 0,
@@ -373,21 +374,22 @@ pub const Run = struct {
             .generation = if (active) try Generation.claim() else .none,
         };
         errdefer run.generation.release();
+        const record_slots = if (program.usesRecords()) capacity.records else 0;
         const trace = needs_forwarding and program.imports() != 0;
         const nodes = if (!trace) 0 else blk: {
             const sum = std.math.add(usize, capacity.cells, capacity.closures) catch
                 return error.OutOfMemory;
-            break :blk std.math.add(usize, sum, capacity.records) catch return error.OutOfMemory;
+            break :blk std.math.add(usize, sum, record_slots) catch return error.OutOfMemory;
         };
         run.memory = try check_context.reserve(alloc, .{
             .{ &owner, 1 },
-            .{ &run.records, capacity.records },
+            .{ &run.records, record_slots },
             .{ &run.frames, capacity.frames },
             .{ &run.values, capacity.values },
             .{ &run.closures, capacity.closures },
             .{ &run.cells, capacity.cells },
             .{ &run.forwarding, nodes },
-            .{ &run.pending_records, if (trace) capacity.records else 0 },
+            .{ &run.pending_records, if (trace) record_slots else 0 },
         } ++ scratch ++ .{
             .{ &run.names, program.imports() },
         });
@@ -445,9 +447,35 @@ pub const Run = struct {
         return index;
     }
 
+    pub fn liveDatum(self: *const Run, id: usize) Datum {
+        std.debug.assert(id < self.live_records);
+        if (self.pending_records.len == 0) return self.records[id];
+        const raw = self.records[self.pending_records[id]];
+        return switch (raw) {
+            .name, .names => raw,
+            .record => |row| .{ .record = .{
+                .owner = row.owner,
+                .product = row.product,
+                .left = self.remapRecord(row.left),
+                .right = self.remapRecord(row.right),
+            } },
+        };
+    }
+
+    fn remapRecord(self: *const Run, v: Value) Value {
+        return switch (v) {
+            inline .name, .names, .record => |old, kind| @unionInit(
+                Value,
+                @tagName(kind),
+                self.forwarding[old] - 1,
+            ),
+            else => v,
+        };
+    }
+
     const Capture = struct {
         request: Dialog.Request,
-        stage: enum { clear, trace, cells, functions, records } = .clear,
+        stage: enum { clear, trace, cells, functions } = .clear,
         cursor: usize = 0,
         frame: usize = 0,
         next: ?*Value = null,
@@ -455,13 +483,29 @@ pub const Run = struct {
         functions: usize = 0,
         records: usize = 0,
         pending: usize = 0,
+        pending_right: bool = false,
+
+        fn discoverRecord(self: *Capture, run: *Run, v: Value) ?usize {
+            const id = switch (v) {
+                .name, .names, .record => |index| index,
+                else => return null,
+            };
+            const dest = &run.forwarding[id];
+            if (dest.* == 0) {
+                run.pending_records[self.records] = id;
+                self.records += 1;
+                dest.* = self.records;
+            }
+            return dest.* - 1;
+        }
 
         fn visit(self: *Capture, run: *Run, value: *Value) void {
             self.next = null;
             switch (value.*) {
                 inline .cell, .function => |id, kind| {
                     const cell = kind == .cell;
-                    const dest = &run.forwarding[if (cell) id else run.locations + id];
+                    const offset = run.stored + if (cell) id else run.locations + id;
+                    const dest = &run.forwarding[offset];
                     if (dest.* == 0) {
                         const count = if (cell) &self.cells else &self.functions;
                         count.* += 1;
@@ -470,18 +514,9 @@ pub const Run = struct {
                     }
                     value.* = @unionInit(Value, @tagName(kind), dest.* - 1);
                 },
-                inline .name, .names, .record => |id, kind| {
-                    const dest = &run.forwarding[run.locations + run.functions + id];
-                    if (dest.* == 0) {
-                        self.records += 1;
-                        dest.* = self.records;
-                        if (kind == .record) {
-                            run.pending_records[self.pending] = id;
-                            self.pending += 1;
-                            self.next = &run.records[id].record.left;
-                        }
-                    }
-                    value.* = @unionInit(Value, @tagName(kind), dest.* - 1);
+                inline .name, .names, .record => |_, kind| {
+                    const id = self.discoverRecord(run, value.*).?;
+                    value.* = @unionInit(Value, @tagName(kind), id);
                 },
                 .unit, .bit, .byte => {},
             }
@@ -501,10 +536,26 @@ pub const Run = struct {
             return self.cursor == items.len;
         }
 
+        fn traceRecordChild(self: *Capture, run: *Run) void {
+            const item = run.records[run.pending_records[self.pending]];
+            if (item != .record) {
+                self.pending += 1;
+                return;
+            }
+            if (!self.pending_right) {
+                self.pending_right = true;
+                _ = self.discoverRecord(run, item.record.left);
+                return;
+            }
+            self.pending_right = false;
+            self.pending += 1;
+            _ = self.discoverRecord(run, item.record.right);
+        }
+
         fn advance(self: *Capture, run: *Run) void {
             switch (self.stage) {
                 .clear => {
-                    if (self.cursor < run.locations + run.functions + run.stored) {
+                    if (self.cursor < run.stored + run.locations + run.functions) {
                         run.forwarding[self.cursor] = 0;
                         self.cursor += 1;
                         return;
@@ -514,11 +565,7 @@ pub const Run = struct {
                 },
                 .trace => {
                     if (self.next) |edge| return self.visit(run, edge);
-                    if (self.pending > 0) {
-                        self.pending -= 1;
-                        const id = run.pending_records[self.pending];
-                        return self.visit(run, &run.records[id].record.right);
-                    }
+                    if (self.pending < self.records) return self.traceRecordChild(run);
                     const frame = run.frames[self.frame];
                     if (self.cursor < frame.block.first() + frame.pc) {
                         const root = &run.values[frame.base + self.cursor];
@@ -530,20 +577,15 @@ pub const Run = struct {
                     if (self.frame == run.depth) self.stage = .cells;
                 },
                 .cells => {
-                    if (!self.relocate(run.cells[0..run.locations], run.forwarding)) return;
+                    const map = run.forwarding[run.stored..];
+                    if (!self.relocate(run.cells[0..run.locations], map)) return;
                     self.cursor = 0;
                     self.stage = .functions;
                 },
                 .functions => {
-                    const map = run.forwarding[run.locations..];
+                    const map = run.forwarding[run.stored + run.locations ..];
                     if (!self.relocate(run.closures[0..run.functions], map)) return;
-                    self.cursor = 0;
-                    self.stage = .records;
-                },
-                .records => {
-                    const map = run.forwarding[run.locations + run.functions ..];
-                    if (!self.relocate(run.records[0..run.stored], map)) return;
-                    run.stored = self.records;
+                    run.live_records = self.records;
                     run.locations = self.cells;
                     run.functions = self.functions;
                     run.phase = .captured;
@@ -565,10 +607,10 @@ pub const Run = struct {
             if (self.name < from.names.len) {
                 to.names[self.name] = from.names[self.name];
                 self.name += 1;
-            } else if (to.stored < from.stored) {
-                const dest = &to.records[to.stored];
-                dest.* = from.records[to.stored];
-                if (dest.* == .record) dest.record.owner = to;
+            } else if (to.stored < from.live_records) {
+                var item = from.liveDatum(to.stored);
+                if (item == .record) item.record.owner = to;
+                to.records[to.stored] = item;
                 to.stored += 1;
             } else if (to.locations < from.locations) {
                 to.cells[to.locations] = from.cells[to.locations];
@@ -875,7 +917,7 @@ pub const Dialog = opaque {
             try run.match(request);
             const frame = run.frames[run.depth - 1];
             if (run.linear or !frame.block.body[frame.pc].request.repeatable) return error.OneShot;
-            std.debug.assert(run.forwarding.len >= run.locations + run.functions + run.stored);
+            std.debug.assert(run.forwarding.len >= run.stored + run.locations + run.functions);
             std.debug.assert(run.pending_records.len >= run.stored);
             if (fuel.* == 0) return null;
             run.phase = .{ .capturing = .{ .request = request } };
@@ -998,7 +1040,8 @@ pub const Dialog = opaque {
             const frame = source.frames[source.depth - 1];
             const width = frame.base + frame.block.first() + frame.block.body.len;
             const extra: usize = @intFromBool(answer == .names);
-            if (capacity.records < source.stored or capacity.records - source.stored < extra)
+            if (capacity.records < source.live_records or
+                capacity.records - source.live_records < extra)
                 return error.NoSpace;
             if (capacity.frames < source.depth or capacity.values < width or
                 capacity.closures < source.functions or capacity.cells < source.locations)

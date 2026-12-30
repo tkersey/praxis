@@ -144,3 +144,112 @@ test "E2 capture drops a dead product and preserves a shared descendant after re
         try std.testing.expectEqualSlices(u8, cut.bytes, copy.bytes);
     }
 }
+
+fn checkObservedRecord(rec: *const Dialog.Record, first: Dialog.Atom, second: Dialog.Atom) !void {
+    try equal(@as(usize, 0), rec.product());
+    try equal(Dialog.Observation{ .name = first }, rec.left());
+    try equal(Dialog.Observation{ .name = second }, rec.right());
+}
+
+fn issueObserveProgram() !*const Checked {
+    const observe_factory = d.Block{ .signature = 1, .body = &.{
+        .{ .project = .{ .value = 0, .right = false } },
+        .{ .project = .{ .value = 0, .right = true } },
+        .{ .pair = .{ .product = 0, .left = 2, .right = 1 } },
+        .{ .observe = 3 },
+        .{ .pair = .{ .product = 0, .left = 1, .right = 2 } },
+        .{ .observe = 5 },
+    }, .result = 5 };
+    const observe_root = d.Block{ .signature = 0, .body = &.{
+        .{ .close = .{ .block = 1 } },
+        .{ .call = .{ 1, 0 } },
+        .{ .literal = true },
+        .{ .request = .{ .site = 0, .payload = 3, .repeatable = true } },
+        .{ .observe = 2 },
+    }, .result = 4 };
+    return Checked.issueRuntime(alloc, .{
+        .products = &.{.{ .left = .name, .right = .name }},
+        .signatures = &.{
+            .{ .input = .names, .output = .bit, .requests = true },
+            .{ .input = .names, .output = .{ .record = 0 } },
+        },
+        .blocks = &.{ observe_root, observe_factory },
+        .replies = &.{.bit},
+    }, .{}, .{
+        .promise = "observed records stay valid",
+        .rules = "literal",
+        .observations = "pre-capture dead and live records",
+        .dependencies = "",
+    }, 4096);
+}
+
+test "E2 observed records remain valid and immutable across captureStep and capture" {
+    const prog = try issueObserveProgram();
+    defer prog.deinit();
+    const guest = try Dialog.startNames(alloc, prog, input, &names, .{
+        .frames = 2,
+        .values = 16,
+        .closures = 1,
+        .cells = 0,
+        .records = 5,
+    });
+    defer guest.deinit();
+    var fuel: usize = 32;
+    const dead_rec = (try guest.pumpObserved(&fuel)).observed.record;
+    const live_rec = (try guest.pumpObserved(&fuel)).observed.record;
+    const stop = (try guest.pumpObserved(&fuel)).request;
+    try checkObservedRecord(dead_rec, input.y, input.x);
+    try checkObservedRecord(live_rec, input.x, input.y);
+
+    var done: ?*const Trial = null;
+    for (0..64) |_| {
+        fuel = 1;
+        done = try guest.captureStep(stop, &fuel);
+        try checkObservedRecord(dead_rec, input.y, input.x);
+        try checkObservedRecord(live_rec, input.x, input.y);
+        if (done != null) break;
+    }
+    const warm = done orelse return error.CaptureStalled;
+    const cut = try warm.checkpoint(alloc, 4096);
+    defer cut.deinit();
+    try checkObservedRecord(dead_rec, input.y, input.x);
+    try checkObservedRecord(live_rec, input.x, input.y);
+    const branch = try warm.fork(alloc, true, .{
+        .frames = 1,
+        .values = 6,
+        .closures = 1,
+        .cells = 0,
+        .records = 4,
+    });
+    defer branch.deinit();
+    fuel = 16;
+    const post_rec = (try branch.pumpObserved(&fuel)).observed.record;
+    try checkObservedRecord(post_rec, input.x, input.y);
+    try expect(post_rec != live_rec);
+    try checkObservedRecord(dead_rec, input.y, input.x);
+    try checkObservedRecord(live_rec, input.x, input.y);
+}
+
+test "E2 default Capacity and Trial.Limits run, decodeInert, restore, and fork" {
+    const program = try Checked.issueRuntime(alloc, source, .{}, .{
+        .promise = "default E2 capacities",
+        .rules = "literal",
+        .observations = "graph, selected name equality",
+        .dependencies = "",
+    }, 4096);
+    defer program.deinit();
+    const guest = try Dialog.startNames(alloc, program, input, &names, .{});
+    defer guest.deinit();
+    const warm = try capture(guest);
+    const cut = try warm.checkpoint(alloc, 4096);
+    defer cut.deinit();
+    try Trial.decodeInert(alloc, program, cut.bytes, .{});
+    const cold = try Trial.restore(alloc, program, cut.bytes, cut.point, .{});
+    defer cold.deinit();
+    for ([_]*const Trial{ warm, cold.trial() }) |trial| {
+        const branch = try trial.fork(alloc, true, .{});
+        defer branch.deinit();
+        _ = try checkGraph(branch);
+        try checkAnswer(branch, true);
+    }
+}

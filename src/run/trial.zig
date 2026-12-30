@@ -73,7 +73,7 @@ const Encoder = struct {
         const rest = k - self.run.locations;
         if (rest < self.run.functions) return .{ .function = rest };
         const i = rest - self.run.functions;
-        return switch (self.run.records[i]) {
+        return switch (self.run.liveDatum(i)) {
             inline else => |_, kind| @unionInit(g.Value, @tagName(kind), i),
         };
     }
@@ -82,7 +82,7 @@ const Encoder = struct {
         return switch (ref) {
             .name, .names => .{ .unit, .unit },
             .record => |i| blk: {
-                const row = self.run.records[i].record;
+                const row = self.run.liveDatum(i).record;
                 break :blk .{ row.left, row.right };
             },
             .cell => |i| .{ self.run.cells[i], .unit },
@@ -194,13 +194,13 @@ const Encoder = struct {
 
     fn record(self: *Encoder, ref: g.Value) !void {
         switch (ref) {
-            .name => |i| try self.wireWriter().nameNode(@backingInt(self.run.records[i].name)),
+            .name => |i| try self.wireWriter().nameNode(@backingInt(self.run.liveDatum(i).name)),
             .names => |i| {
-                const pair = self.run.records[i].names;
+                const pair = self.run.liveDatum(i).names;
                 try self.wireWriter().namesNode(@backingInt(pair.x), @backingInt(pair.y));
             },
             .record => |i| {
-                const row = self.run.records[i].record;
+                const row = self.run.liveDatum(i).record;
                 try self.wireWriter().recordHeader(row.product);
                 try self.value(row.left);
                 try self.value(row.right);
@@ -256,7 +256,7 @@ pub fn checkpoint(self: *const Trial, alloc: Allocator, max_bytes: usize) !Cut {
     std.debug.assert(run.phase == .captured and run.depth >= 1);
     if (run.origin != null) return error.ParentRequired;
     const runtime = (run.program.runtime() orelse return error.NoRuntime).identity;
-    const count = run.locations + run.functions + run.stored;
+    const count = run.locations + run.functions + run.live_records;
     if (count > std.math.maxInt(u32)) return error.TooLarge;
     var size = IoWriter.Discarding.init(&.{});
     var measure: Encoder = .{ .run = run, .out = &size.writer, .phase = .measure };
@@ -332,6 +332,7 @@ pub fn restore(
     run.functions = graph.functions;
     run.locations = graph.locations;
     run.stored = graph.stored;
+    run.live_records = graph.stored;
     run.installations = graph.installations;
     run.phase = .captured;
     const imports = prepared.parsed.imports;

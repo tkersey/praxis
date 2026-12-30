@@ -119,6 +119,7 @@ const Storage = struct {
     import_count: usize,
     replies: ?[*]const d.ReplyKind,
     blocks: []d.Block,
+    has_records: bool,
     evidence: union(enum) { none, bound: [32]u8, issued: []const u8 },
 
     fn create(
@@ -147,10 +148,14 @@ const Storage = struct {
         var source = input;
         for (products) |*product| product.* = source.products.take();
         for (signatures) |*sig| sig.* = source.signatures.take();
+        var has_names_reply = false;
         if (source.operations != 0) {
             @memset(replies, .bit);
         } else {
-            for (replies) |*reply| reply.* = source.replies.take();
+            for (replies) |*reply| {
+                reply.* = source.replies.take();
+                if (reply.* == .names) has_names_reply = true;
+            }
         }
         var pos: usize = 0;
         for (blocks) |*dest| {
@@ -166,6 +171,7 @@ const Storage = struct {
             };
             pos += body.len;
         }
+        const entry_input = signatures[blocks[source.entry].signature].input;
         owner[0] = .{
             .alloc = alloc,
             .memory = memory,
@@ -175,6 +181,7 @@ const Storage = struct {
             .import_count = layout.replies,
             .replies = if (replies.len == 0) null else replies.ptr,
             .blocks = blocks,
+            .has_records = products.len != 0 or entry_input == .names or has_names_reply,
             .evidence = .none,
         };
         return .{ .owner = &owner[0], .image = image };
@@ -249,6 +256,10 @@ pub const CheckedProgram = opaque {
     pub fn product(self: *const CheckedProgram, index: usize) ?d.Product {
         const products = self.storage().products;
         return if (index < products.len) products[index] else null;
+    }
+
+    pub fn usesRecords(self: *const CheckedProgram) bool {
+        return self.storage().has_records;
     }
 
     pub fn signature(self: *const CheckedProgram, index: usize) ?d.Signature {
