@@ -494,6 +494,7 @@ fn registerCaseSuites(
         .{ context, "context_successors" },
         .{ context, "context_computed" },
         .{ context, "context_trial_routes" },
+        .{ context, "context_trial_cut" },
         .{ context, "context_return" },
         .{ context, "context_shallow" },
         .{ context, "context_byte" },
@@ -633,14 +634,9 @@ fn addDemosAndWasm(
 
     const late_demo = b.step(
         "demo-context",
-        "Recover classifier streams and a guest that calls a late-bound operation",
+        "Recover classifier streams, a guest and a captured trial",
     );
-    const late_driver = createModule(b, "apps/late.zig", target, optimize);
-    late_driver.addImport("praxis", mods.lib);
-    const late_produce = b.addRunArtifact(
-        b.addExecutable(.{ .name = "praxis-late", .root_module = late_driver }),
-    );
-    late_produce.has_side_effects = true;
+    const late_produce = producerRun(b, target, optimize, mods, "praxis-late", "apps/late.zig");
     const prefixes = Input.output(late_produce, "prefixes", null);
     steps.audit_step.dependOn(late_demo);
     steps.context.dependOn(late_demo);
@@ -655,6 +651,12 @@ const RecoveryFixture = struct {
     inputs: []const Input,
     native_step: *Build.Step,
     wasi_step: *Build.Step,
+    phases: []const ?Phase = &.{null},
+
+    const Phase = struct {
+        name: []const u8,
+        expected: []const u8,
+    };
 };
 
 fn addRecoveryFixture(
@@ -674,24 +676,65 @@ fn addRecoveryFixture(
         isolated.addImport("check", mods.check);
         isolated.addImport("run", mods.run);
     }
-    const recover = b.addRunArtifact(
-        b.addExecutable(.{ .name = fixture.name, .root_module = native }),
-    );
-    for (fixture.inputs) |input| recover.addFileArg(input.file);
-    fixture.native_step.dependOn(&recover.step);
+    const local = b.addExecutable(.{ .name = fixture.name, .root_module = native });
     const wasi = b.addExecutable(.{ .name = fixture.name, .root_module = guest });
     const artifact = b.addInstallArtifact(wasi, .{});
     wasm.dependOn(&artifact.step);
-    const replay = Build.Step.Run.create(b, "run wasmtime");
-    replay.addFileArg2(wasmtime, .{ .make_absolute = true });
-    replay.addArgs(&.{ "run", "--dir", "." });
-    replay.setCwd(fixture.inputs[0].file.dirname());
-    replay.addFileArg2(wasi.getEmittedBin(), .{ .make_absolute = true });
-    for (fixture.inputs) |input| {
-        replay.addFileInput(input.file);
-        replay.addArg(input.name);
+    var previous: ?[2]*Build.Step = null;
+    for (fixture.phases) |phase| {
+        const recover = b.addRunArtifact(local);
+        const replay = Build.Step.Run.create(b, "run wasmtime");
+        replay.addFileArg2(wasmtime, .{ .make_absolute = true });
+        replay.addArgs(&.{ "run", "--dir", "." });
+        replay.setCwd(fixture.inputs[0].file.dirname());
+        replay.addFileArg2(wasi.getEmittedBin(), .{ .make_absolute = true });
+        for (fixture.inputs) |input| {
+            recover.addFileArg(input.file);
+            replay.addFileInput(input.file);
+            replay.addArg(input.name);
+        }
+        for ([_]*Build.Step.Run{ recover, replay }, 0..) |run, i| {
+            if (previous) |prior| run.step.dependOn(prior[i]);
+            if (phase) |part| {
+                run.has_side_effects = true;
+                run.addArg(part.name);
+                run.expectStdOutEqual(part.expected);
+            }
+        }
+        previous = .{ &recover.step, &replay.step };
     }
-    fixture.wasi_step.dependOn(&replay.step);
+    fixture.native_step.dependOn(previous.?[0]);
+    fixture.wasi_step.dependOn(previous.?[1]);
+}
+
+fn producerRun(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    name: []const u8,
+    path: []const u8,
+) *Build.Step.Run {
+    const issue = createModule(b, path, target, optimize);
+    issue.addImport("praxis", mods.lib);
+    const run = b.addRunArtifact(b.addExecutable(.{ .name = name, .root_module = issue }));
+    run.has_side_effects = true;
+    return run;
+}
+
+fn replayCase(
+    name: []const u8,
+    path: []const u8,
+    inputs: []const Input,
+    steps: [2]*Build.Step,
+) RecoveryFixture {
+    return .{
+        .name = name,
+        .path = path,
+        .inputs = inputs,
+        .native_step = steps[0],
+        .wasi_step = steps[1],
+    };
 }
 
 fn addWasmRecovery(
@@ -707,49 +750,39 @@ fn addWasmRecovery(
 ) void {
     const wasm = b.step("wasm", "Build the standalone recovery programs for WASI");
     const test_wasm = b.step("test-wasm", "Replay the native fixtures with Wasmtime");
-    const late_wasm = b.step("test-context-wasm", "Replay classifiers and a guest with Wasmtime");
+    const late_wasm = b.step("test-context-wasm", "Replay classifiers and guests in WASI");
     test_wasm.dependOn(late_wasm);
     const wasi_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const wasmtime = b.findProgramLazy(.{ .names = &.{"wasmtime"} });
-    const issue = createModule(b, "apps/guest.zig", target, optimize);
-    issue.addImport("praxis", mods.lib);
-    const guest = b.addRunArtifact(
-        b.addExecutable(.{ .name = "praxis-guest-issue", .root_module = issue }),
-    );
-    guest.has_side_effects = true;
+    const guest = producerRun(b, target, optimize, mods, "praxis-guest-issue", "apps/guest.zig");
+    const routes = "test/cases/context_trial_routes.zig";
+    const capture = producerRun(b, target, optimize, mods, "praxis-trial-issue", routes);
+    const oracle = @import("test/oracle/trial.zig");
+    const steps = [2]*Build.Step{ late_demo, late_wasm };
     const fixtures = [_]RecoveryFixture{
+        replayCase("praxis-recover", "test/consumer/recover.zig", &.{saved}, .{ demo, test_wasm }),
+        replayCase(
+            "praxis-suffix-recover",
+            "test/consumer/suffix_recover.zig",
+            &.{suffixInput(b, target, optimize, mods)},
+            steps,
+        ),
+        replayCase("praxis-late-recover", "test/consumer/late_recover.zig", &.{prefixes}, steps),
+        replayCase("praxis-join", "test/consumer/join_recover.zig", chunks, steps),
+        replayCase(
+            "praxis-guest-recover",
+            "test/consumer/guest_recover.zig",
+            &.{Input.output(guest, "guest.runtime", null)},
+            steps,
+        ),
         .{
-            .name = "praxis-recover",
-            .path = "test/consumer/recover.zig",
-            .inputs = &.{saved},
-            .native_step = demo,
-            .wasi_step = test_wasm,
-        },
-        .{
-            .name = "praxis-suffix-recover",
-            .path = "test/consumer/suffix_recover.zig",
-            .inputs = &.{suffixInput(b, target, optimize, mods)},
-            .native_step = late_demo,
-            .wasi_step = late_wasm,
-        },
-        .{
-            .name = "praxis-late-recover",
-            .path = "test/consumer/late_recover.zig",
-            .inputs = &.{prefixes},
-            .native_step = late_demo,
-            .wasi_step = late_wasm,
-        },
-        .{
-            .name = "praxis-join",
-            .path = "test/consumer/join_recover.zig",
-            .inputs = chunks,
-            .native_step = late_demo,
-            .wasi_step = late_wasm,
-        },
-        .{
-            .name = "praxis-guest-recover",
-            .path = "test/consumer/guest_recover.zig",
-            .inputs = &.{Input.output(guest, "guest.runtime", null)},
+            .name = "praxis-open-recover",
+            .path = "test/consumer/open_recover.zig",
+            .inputs = &.{Input.output(capture, "trial", null)},
+            .phases = &.{
+                .{ .name = "initial", .expected = &oracle.transcript(false) },
+                .{ .name = "resume", .expected = &oracle.transcript(true) },
+            },
             .native_step = late_demo,
             .wasi_step = late_wasm,
         },
