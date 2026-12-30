@@ -290,3 +290,45 @@ test "§8.1 external Port adapters and failing callbacks keep counter invariants
         try expect(try open_svc.port().toggle());
     }
 }
+
+test "§8.1 re-entrant parked begin and finish are rejected during visit and down" {
+    inline for (.{ c.Full, c.Compact }) |Body| {
+        const VisitGuard = struct {
+            svc: *Body,
+            calls: usize = 0,
+
+            pub fn call(self: *@This(), _: *Body.Port) !void {
+                try fails(error.Busy, self.svc.begin());
+                try fails(error.Busy, self.svc.finish());
+                self.calls += 1;
+            }
+        };
+        const DownGuard = struct {
+            svc: *Body,
+            sealed_mode: bool,
+
+            pub fn call(self: @This(), _: *Body.Port) !void {
+                const expected_begin = if (self.sealed_mode) error.Masked else error.Busy;
+                try fails(expected_begin, self.svc.begin());
+                try fails(error.Busy, self.svc.finish());
+            }
+        };
+        var sealed_svc = Body.init(.{ .sealed = .unlimited, .open = finite(0) });
+        var vg = VisitGuard{ .svc = &sealed_svc };
+        try sealed_svc.port().visit(&vg);
+        try equal(1, vg.calls);
+        try sealed_svc.port().down(DownGuard{ .svc = &sealed_svc, .sealed_mode = true });
+        try equal(0, sealed_svc.depth);
+
+        var open_svc = Body.init(.{ .phase = .open, .sealed = finite(0), .open = finite(3) });
+        try open_svc.begin();
+        try open_svc.port().up();
+        try open_svc.port().down(DownGuard{ .svc = &open_svc, .sealed_mode = false });
+        try equal(1, open_svc.depth);
+        try equal(1, open_svc.owed);
+        try open_svc.finish();
+        try equal(0, open_svc.depth);
+        try equal(0, open_svc.owed);
+        try expect(!try open_svc.port().toggle());
+    }
+}

@@ -115,6 +115,7 @@ fn Service(comptime Cell: type) type {
         depth: usize = 0,
         owed: usize = 0,
         visitors: usize = 0,
+        scoped: usize = 0,
 
         pub fn init(terms: Terms) Self {
             return .{
@@ -131,7 +132,7 @@ fn Service(comptime Cell: type) type {
             if (self.terms.phase == .sealed and self.depth != 0) return error.Masked;
         }
 
-        pub fn begin(self: *Self) !void {
+        fn enterFrame(self: *Self) !void {
             try self.access();
             if (self.depth == self.pending.len) return error.NoSpace;
             switch (self.terms.phase) {
@@ -142,6 +143,12 @@ fn Service(comptime Cell: type) type {
             self.pending[self.depth] = owe;
             self.depth += 1;
             if (owe) self.owed += 1;
+        }
+
+        pub fn begin(self: *Self) !void {
+            try self.access();
+            if (self.visitors != 0 or self.scoped != 0) return error.Busy;
+            return self.enterFrame();
         }
 
         fn unwind(self: *Self) void {
@@ -155,6 +162,7 @@ fn Service(comptime Cell: type) type {
         }
 
         pub fn finish(self: *Self) !void {
+            if (self.visitors != 0 or self.scoped != 0) return error.Busy;
             if (self.depth == 0) return error.NoCallback;
             self.unwind();
         }
@@ -200,8 +208,12 @@ fn Service(comptime Cell: type) type {
 
             pub fn down(self: *Port, k: anytype) !void {
                 const s = self.owner();
-                try s.begin();
-                defer s.unwind();
+                try s.enterFrame();
+                s.scoped += 1;
+                defer {
+                    s.scoped -= 1;
+                    s.unwind();
+                }
                 try k.call(self);
             }
 
