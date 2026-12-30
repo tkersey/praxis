@@ -173,11 +173,11 @@ const Decoder = struct {
         }
         const graph = self.graph;
         if (sort == .function) {
-            if (graph.functions == graph.closures.len) return error.Malformed;
+            if (graph.functions >= graph.closures.len) return error.Malformed;
             shell.value = .{ .function = graph.functions };
             graph.functions += 1;
         } else {
-            if (graph.locations == graph.cells.len) return error.Malformed;
+            if (graph.locations >= graph.cells.len) return error.Malformed;
             shell.value = .{ .cell = graph.locations };
             graph.locations += 1;
         }
@@ -294,6 +294,9 @@ fn closureAt(graph: *const Graph, f: Frame, slot: usize) Closure {
 
 fn follows(graph: *const Graph, f: Frame, first: Closure, remaining: *usize) !bool {
     var code = first.block;
+    var anchor = code;
+    var power: usize = 1;
+    var steps: usize = 0;
     var unseen = graph.program.blockCount();
     while (code != f.code) {
         if (unseen == 1) return false;
@@ -302,7 +305,13 @@ fn follows(graph: *const Graph, f: Frame, first: Closure, remaining: *usize) !bo
         remaining.* -= 1;
         const branch = graph.program.block(code).?.branch orelse return false;
         code = branch.target;
-        if (code == first.block) return false;
+        if (code == anchor) return false;
+        steps += 1;
+        if (steps == power) {
+            anchor = code;
+            power *|= 2;
+            steps = 0;
+        }
     }
     return f.block.capture == null or std.meta.eql(first.capture, graph.values[f.base + 1]);
 }
@@ -317,6 +326,39 @@ fn hasChoice(ops: []const d.Op, removed: bool, remaining: *usize) !bool {
     return false;
 }
 
+fn loopSelect(
+    graph: *const Graph,
+    target: usize,
+    start: usize,
+    removed: bool,
+    initial: bool,
+    remaining: *usize,
+) !bool {
+    var code = start;
+    var anchor = target;
+    var power: usize = 1;
+    var steps: usize = 1;
+    var selected = initial;
+    var unseen = graph.program.blockCount();
+    while (code != target) {
+        if (code == anchor or unseen == 1) return false;
+        unseen -= 1;
+        if (steps == power) {
+            anchor = code;
+            power *|= 2;
+            steps = 0;
+        }
+        const block = graph.program.block(code).?;
+        if (!selected) selected = try hasChoice(block.body, removed, remaining);
+        const edge = block.branch orelse return false;
+        if (remaining.* == 0) return error.TooLarge;
+        remaining.* -= 1;
+        code = edge.target;
+        steps += 1;
+    }
+    return selected;
+}
+
 fn couldSelect(graph: *const Graph, i: usize, first: usize, remaining: *usize) !bool {
     const f = graph.frames[i];
     const performer = graph.frames[i - 1];
@@ -324,26 +366,52 @@ fn couldSelect(graph: *const Graph, i: usize, first: usize, remaining: *usize) !
     const injected = i + 1 < graph.depth and
         graph.frames[i + 1].installation == performer.installation;
     var code = first;
-    var reached = false;
-    var selected = false;
-    var left = graph.program.blockCount();
-    while (left != 0) : (left -= 1) {
+    var unseen = graph.program.blockCount();
+    while (code != f.code) {
+        std.debug.assert(unseen > 1);
+        unseen -= 1;
         const block = graph.program.block(code).?;
-        var start: usize = 0;
-        if (code == f.code) {
-            if (selected or reached) return selected;
-            reached = true;
-            left = graph.program.blockCount();
-            start = f.pc + @as(usize, @intFromBool(injected));
-            if (try hasChoice(block.body[0..start], removed, remaining)) return true;
-        }
-        const edge = block.branch orelse return false;
+        if (try hasChoice(block.body, removed, remaining)) return true;
         if (remaining.* == 0) return error.TooLarge;
         remaining.* -= 1;
-        selected = selected or try hasChoice(block.body[start..], removed, remaining);
-        code = edge.target;
+        code = block.branch.?.target;
     }
-    return reached and selected and code == f.code;
+    const start = f.pc + @as(usize, @intFromBool(injected));
+    if (try hasChoice(f.block.body[0..start], removed, remaining)) return true;
+    const first_edge = f.block.branch orelse return false;
+    if (remaining.* == 0) return error.TooLarge;
+    remaining.* -= 1;
+    const selected = try hasChoice(f.block.body[start..], removed, remaining);
+    return loopSelect(graph, f.code, first_edge.target, removed, selected, remaining);
+}
+
+fn inRemovedScope(graph: *const Graph, origin: usize, start: usize) bool {
+    var j = start;
+    while (j > origin + 1) {
+        const caller = graph.frames[j - 1];
+        switch (caller.block.body[caller.pc]) {
+            .call => j -= 1,
+            .handle => {
+                if (graph.frames[j].installation == j - 1) return false;
+                j -= 1;
+            },
+            .perform => {
+                const p_owner = caller.dispatch.owner;
+                if (p_owner <= origin) return false;
+                j = p_owner;
+            },
+            .request => |req| {
+                if (req.successor_target == .performer and req.computation != null and j >= 2) {
+                    const prev = graph.frames[j - 2];
+                    if (prev.block.body[prev.pc] == .perform and prev.dispatch.owner == origin)
+                        return true;
+                }
+                j -= 1;
+            },
+            else => return false,
+        }
+    }
+    return j == origin + 1;
 }
 
 fn linked(graph: *const Graph, i: usize, remaining: *usize) !bool {
@@ -372,9 +440,12 @@ fn linked(graph: *const Graph, i: usize, remaining: *usize) !bool {
             const body = graph.frames[origin + 1];
             if (live != (body.installation == origin)) return false;
             const h = owner.block.body[owner.pc].handle;
-            if (!live and h.on_return != null and
-                !try follows(graph, body, closureAt(graph, owner, h.body), remaining))
-                return false;
+            if (!live) {
+                if (h.on_return != null and
+                    !try follows(graph, body, closureAt(graph, owner, h.body), remaining))
+                    return false;
+                if (!inRemovedScope(graph, origin, i - 1)) return false;
+            }
             if (f.installation != owner.installation) return false;
             const entered = closureAt(graph, owner, caller.clause);
             if (!try follows(graph, f, entered, remaining)) return false;
@@ -420,6 +491,9 @@ pub fn materialize(prepared: Prepared, graph: *Graph, shells: []Shell) !void {
     std.debug.assert(graph.closures.len == prepared.exact.closures);
     std.debug.assert(graph.cells.len == prepared.exact.cells);
     std.debug.assert(shells.len == prepared.heap_nodes);
+    graph.depth = 0;
+    graph.functions = 0;
+    graph.locations = 0;
     graph.installations = prepared.parsed.installations;
     var dec: Decoder = .{ .graph = graph, .shells = shells };
     var frames_in = prepared.parsed.frames.reader;

@@ -845,3 +845,346 @@ test "E1 a cold injected reply can remove its handler without redirecting the ol
     }
     try equal(claims.requests.len, claims.seen);
 }
+
+fn issueWideBlock() !*const Checked {
+    var body: [197]p.data.context.calls.Op = undefined;
+    body[0] = .{ .literal = true };
+    body[1] = .{ .byte = 42 };
+    for (body[2..194]) |*op| op.* = .{ .literal = false };
+    body[194] = .{ .copy = 2 };
+    body[195] = .{ .bit_at = .{ .value = 195, .index = 1 } };
+    body[196] = .{ .request = .{ .site = 0, .payload = 196, .repeatable = true } };
+    return Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{.{ .signature = 0, .body = &body, .result = 197 }},
+    }, .{}, .{
+        .promise = "distant slots past 192",
+        .rules = "literal",
+        .observations = "byte copy and bit",
+        .dependencies = "",
+    }, 4096);
+}
+
+test "SlotCursor preserves distant slot sorts past 192 ops during trial cut decode and restore" {
+    const program = try issueWideBlock();
+    defer program.deinit();
+    const guest = try Dialog.start(alloc, program, true, &names, .{});
+    defer guest.deinit();
+    var fuel: usize = 256;
+    const trial = try guest.capture((try guest.pump(&fuel)).request);
+    const cut = try trial.checkpoint(alloc, 4096);
+    defer cut.deinit();
+
+    try Trial.decodeInert(alloc, program, cut.bytes, .{});
+    const restored = try Trial.restore(alloc, program, cut.bytes, cut.point, .{});
+    defer restored.deinit();
+    const copy = try restored.trial().checkpoint(alloc, cut.bytes.len);
+    defer copy.deinit();
+    try std.testing.expectEqualSlices(u8, cut.bytes, copy.bytes);
+
+    var bad = try alloc.dupe(u8, cut.bytes);
+    defer alloc.free(bad);
+    const last_byte_slot = bad.len - 29 - 6;
+    try equal(@as(u16, 3), std.mem.readInt(u16, bad[last_byte_slot..][0..2], .little));
+    std.mem.writeInt(u16, bad[last_byte_slot..][0..2], 2, .little);
+    bad[last_byte_slot + 2] = 1;
+    seal(bad);
+    try fails(error.Malformed, Trial.decodeInert(alloc, program, bad, .{}));
+}
+
+test "materialize resets Graph counters on reuse and rejects forged removed-scope perform" {
+    const program = try closureGraph(true);
+    defer program.deinit();
+    const guest = try Dialog.start(alloc, program, true, &names, .{});
+    defer guest.deinit();
+    var fuel: usize = 129;
+    const trial = try guest.capture((try guest.pump(&fuel)).request);
+    const cut = try trial.checkpoint(alloc, 4096);
+    defer cut.deinit();
+
+    const tc = p.check.context.trial_cut;
+    const prepared = try tc.prepare(program, cut.bytes, cut.point, .{});
+    var frames: [1]tc.Frame = undefined;
+    var values: [130]tc.Value = undefined;
+    var closures: [128]tc.Closure = undefined;
+    var shells: [128]tc.Shell = undefined;
+    var graph: tc.Graph = .{
+        .program = program,
+        .frames = &frames,
+        .values = &values,
+        .closures = &closures,
+        .cells = &.{},
+        .depth = 99,
+        .functions = 200,
+        .locations = 50,
+    };
+    try tc.materialize(prepared, &graph, &shells);
+    try equal(@as(usize, 1), graph.depth);
+    try equal(@as(usize, 128), graph.functions);
+    try equal(@as(usize, 0), graph.locations);
+}
+
+fn issueLasso() !*const Checked {
+    const self_loop = p.data.context.calls.Block{
+        .signature = 0,
+        .body = &.{},
+        .result = 0,
+        .branch = .{ .when = 0, .target = 4 },
+    };
+    var blocks: [32]p.data.context.calls.Block = undefined;
+    blocks[0] = .{ .signature = 0, .body = &.{
+        .{ .close = .{ .block = 1 } },
+        .{ .close = .{ .block = 2 } },
+        .{ .close = .{ .block = 3 } },
+        .{ .handle = .{
+            .body = 1,
+            .argument = 0,
+            .clause = 2,
+            .on_return = 3,
+            .allow_shallow = true,
+        } },
+    }, .result = 4 };
+    blocks[1] = .{ .signature = 0, .body = &.{
+        .{ .request = .{ .site = 0, .payload = 0 } },
+        .{ .request = .{ .site = 0, .payload = 1, .repeatable = true } },
+    }, .result = 2 };
+    blocks[2] = .{ .signature = 0, .body = &.{}, .result = 0 };
+    blocks[3] = self_loop;
+    blocks[4] = self_loop;
+    for (blocks[5..]) |*b| b.* = .{ .signature = 0, .body = &.{}, .result = 0 };
+    return Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &blocks,
+    }, .{}, .{
+        .promise = "lasso cycle detection",
+        .rules = "literal",
+        .observations = "bounded link steps",
+        .dependencies = "",
+    }, 8192);
+}
+
+test "follows detects lasso cycles in reachable steps independent of total block count" {
+    const program = try issueLasso();
+    defer program.deinit();
+    const guest = try Dialog.start(alloc, program, false, &names, .{});
+    defer guest.deinit();
+    var fuel: usize = 64;
+    const first = (try guest.pump(&fuel)).request;
+    try std.testing.expect(try guest.replyShallow(first, .{ .value = true }, &fuel));
+    const trial = try guest.capture((try guest.pump(&fuel)).request);
+    const cut = try trial.checkpoint(alloc, 4096);
+    defer cut.deinit();
+
+    // on_return path 3 -> 4 -> 4 has 2 reachable blocks while program has 32 blocks.
+    try Trial.decodeInert(alloc, program, cut.bytes, .{ .max_link_steps = 2 });
+    const over = Trial.decodeInert(alloc, program, cut.bytes, .{ .max_link_steps = 1 });
+    try fails(error.TooLarge, over);
+}
+
+fn issueForgedRemovedScope() !*const Checked {
+    return Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit, .requests = true },
+            .{ .input = .bit, .output = .bit, .requests = true, .performs = true },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .close = .{ .block = 5 } },
+                .{ .handle = .{ .body = 1, .argument = 0, .clause = 2 } },
+            }, .result = 3 },
+            .{ .signature = 1, .body = &.{
+                .{ .close = .{ .block = 2 } },
+                .{ .close = .{ .block = 3 } },
+                .{ .close = .{ .block = 4 } },
+                .{ .handle = .{
+                    .body = 1,
+                    .argument = 0,
+                    .clause = 2,
+                    .successors = .{ .first = 3, .count = 1 },
+                    .allow_shallow = true,
+                } },
+            }, .result = 4 },
+            .{ .signature = 1, .body = &.{.{ .perform = 0 }}, .result = 1 },
+            .{ .signature = 1, .body = &.{
+                .{ .close = .{ .block = 6 } },
+                .{ .request = .{
+                    .site = 0,
+                    .payload = 0,
+                    .repeatable = true,
+                    .successor_target = .performer,
+                    .computation = 1,
+                } },
+                .{ .perform = 0 },
+                .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+            }, .result = 4 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 1, .body = &.{}, .result = 0 },
+        },
+    }, .{}, .{
+        .promise = "removed shallow handler scope",
+        .rules = "literal",
+        .observations = "outer dispatch isolation",
+        .dependencies = "",
+    }, 4096);
+}
+
+fn forgeRemovedScopeCut(program: *const Checked) ![]u8 {
+    const rt = program.runtime().?.identity;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+    var w: wire.Writer = .{ .out = &buf.writer };
+    try buf.writer.splatByteAll(0, wire.header_size);
+    try w.prefix(rt.binding, rt.digest, 0, &names, 7, 0, 2, 5);
+    // Frame 0: entry at H0 (handle, owner=null, clause=2, att=1)
+    try w.frameHeader(0, 2, .{ .handle = .{
+        .owner = null,
+        .clause = @fromBackingInt(2),
+        .attachment = 1,
+    } }, 3);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 1 });
+    try w.value(.{ .function = 2 });
+    // Frame 1: B0 at H1 (handle, owner=0, clause=3 (S1), att=2)
+    try w.frameHeader(1, 3, .{ .handle = .{
+        .owner = 0,
+        .clause = @fromBackingInt(3),
+        .attachment = 2,
+    } }, 4);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 3 });
+    try w.value(.{ .function = 4 });
+    try w.value(.{ .function = 5 });
+    // Frame 2: B1 at perform(0) (live=false, owner=1, entered=C1 (slot 2))
+    try w.frameHeader(2, 0, .{ .perform = .{
+        .live = false,
+        .owner = 1,
+        .entered = @fromBackingInt(2),
+    } }, 1);
+    try w.value(.{ .bit = true });
+    // Frame 3: C1 at pc=2 (perform) FORGED live=false, owner=1, entered=C1 (slot 2)
+    try w.frameHeader(3, 2, .{ .perform = .{
+        .live = false,
+        .owner = 1,
+        .entered = @fromBackingInt(2),
+    } }, 3);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 6 });
+    try w.value(.{ .bit = true });
+    // Frame 4: C1 at pc=3 (repeatable request)
+    try w.frameHeader(3, 3, .{ .plain = .{ .owner = 0 } }, 4);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 6 });
+    try w.value(.{ .bit = true });
+    try w.value(.{ .bit = true });
+    for ([_]struct { sig: usize, blk: usize }{
+        .{ .sig = 1, .blk = 1 },
+        .{ .sig = 0, .blk = 5 },
+        .{ .sig = 1, .blk = 2 },
+        .{ .sig = 1, .blk = 3 },
+        .{ .sig = 0, .blk = 4 },
+        .{ .sig = 1, .blk = 6 },
+    }) |c| try w.closureHeader(c.sig, c.blk, false);
+    try w.tail(0, true);
+    const out = try buf.toOwnedSlice();
+    out[0..16].* = p.data.envelope.prefix(.guest_cut, out.len - wire.header_size);
+    seal(out);
+    return out;
+}
+
+test "linked rejects forged !live perform outside a removed shallow handler scope" {
+    const program = try issueForgedRemovedScope();
+    defer program.deinit();
+    const forged = try forgeRemovedScopeCut(program);
+    defer alloc.free(forged);
+    try fails(error.Malformed, Trial.decodeInert(alloc, program, forged, .{}));
+}
+
+fn issueCouldSelectLasso() !*const Checked {
+    var filler_body: [64]p.data.context.calls.Op = @splat(.{ .literal = false });
+    var blocks: [32]p.data.context.calls.Block = undefined;
+    blocks[0] = .{ .signature = 0, .body = &.{
+        .{ .close = .{ .block = 1 } },
+        .{ .close = .{ .block = 2 } },
+        .{ .close = .{ .block = 3 } },
+        .{ .handle = .{
+            .body = 1,
+            .argument = 0,
+            .clause = 2,
+            .successors = .{ .first = 3, .count = 1 },
+        } },
+    }, .result = 4 };
+    blocks[1] = .{ .signature = 1, .body = &.{.{ .perform = 0 }}, .result = 1 };
+    blocks[2] = .{
+        .signature = 0,
+        .body = &.{.{ .request = .{ .site = 0, .payload = 0, .repeatable = true } }},
+        .result = 1,
+        .branch = .{ .when = 0, .target = 4 },
+    };
+    blocks[3] = .{ .signature = 0, .body = &.{}, .result = 0 };
+    blocks[4] = .{
+        .signature = 0,
+        .body = &filler_body,
+        .result = 0,
+        .branch = .{ .when = 0, .target = 4 },
+    };
+    for (blocks[5..]) |*b| b.* = .{ .signature = 0, .body = &.{}, .result = 0 };
+    return Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit, .requests = true },
+            .{ .input = .bit, .output = .bit, .performs = true },
+        },
+        .blocks = &blocks,
+    }, .{}, .{
+        .promise = "couldSelect lasso cycle",
+        .rules = "literal",
+        .observations = "malformed before link limit",
+        .dependencies = "",
+    }, 8192);
+}
+
+test "couldSelect detects non-returning lasso cycles as Malformed within reachable steps" {
+    const program = try issueCouldSelectLasso();
+    defer program.deinit();
+    const rt = program.runtime().?.identity;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+    var w: wire.Writer = .{ .out = &buf.writer };
+    try buf.writer.splatByteAll(0, wire.header_size);
+    try w.prefix(rt.binding, rt.digest, 0, &names, 4, 0, 1, 3);
+    try w.frameHeader(0, 3, .{ .handle = .{
+        .owner = null,
+        .clause = @fromBackingInt(3),
+        .attachment = 1,
+    } }, 4);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 1 });
+    try w.value(.{ .function = 2 });
+    try w.value(.{ .function = 3 });
+    try w.frameHeader(1, 0, .{ .perform = .{
+        .live = true,
+        .owner = 0,
+        .entered = @fromBackingInt(2),
+    } }, 1);
+    try w.value(.{ .bit = true });
+    try w.frameHeader(2, 0, .{ .plain = .{ .owner = null } }, 1);
+    try w.value(.{ .bit = true });
+    for ([_]struct { sig: usize, blk: usize }{
+        .{ .sig = 1, .blk = 1 },
+        .{ .sig = 0, .blk = 2 },
+        .{ .sig = 0, .blk = 3 },
+    }) |c| try w.closureHeader(c.sig, c.blk, false);
+    try w.tail(0, true);
+    const bytes = try buf.toOwnedSlice();
+    defer alloc.free(bytes);
+    bytes[0..16].* = p.data.envelope.prefix(.guest_cut, bytes.len - wire.header_size);
+    seal(bytes);
+
+    // Block 4 has 64 ops and self-loops; 32 * 65 = 2080 without Brent, <= 70 with Brent.
+    try fails(error.Malformed, Trial.decodeInert(alloc, program, bytes, .{ .max_link_steps = 80 }));
+}

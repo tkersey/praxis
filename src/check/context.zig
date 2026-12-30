@@ -243,6 +243,7 @@ pub const CheckedProgram = opaque {
 
     pub const SlotCursor = struct {
         slots: Slots,
+        body: @FieldType(decode.Block, "body"),
         sig: d.Signature,
         next_slot: usize = 0,
 
@@ -253,7 +254,7 @@ pub const CheckedProgram = opaque {
             if (i < first) {
                 return if (i == 0) self.sig.input else self.slots.block.capture.?;
             }
-            const op = self.slots.block.body.take();
+            const op = self.body.take();
             const sort = try infer(self.slots.program, &self.slots, op, self.sig);
             self.slots.append(sort);
             return sort;
@@ -275,7 +276,12 @@ pub const CheckedProgram = opaque {
         const b = self.block(block_index) orelse return null;
         const input = self.asDecodeProgram();
         const sig = input.signatures.at(b.signature);
-        return .{ .slots = Slots.init(input, .from(b), sig.input, null), .sig = sig };
+        const decoded = decode.Block.from(b);
+        return .{
+            .slots = Slots.init(input, decoded, sig.input, null),
+            .body = decoded.body,
+            .sig = sig,
+        };
     }
 
     pub fn slotSorts(self: *const CheckedProgram, block_index: usize, dest: []Sort) !void {
@@ -283,8 +289,10 @@ pub const CheckedProgram = opaque {
         if (dest.len != b.first() + b.body.len) return error.WrongWidth;
         const input = self.asDecodeProgram();
         const sig = input.signatures.at(b.signature);
+        const decoded = decode.Block.from(b);
         var cursor: SlotCursor = .{
-            .slots = Slots.init(input, .from(b), sig.input, dest),
+            .slots = Slots.init(input, decoded, sig.input, dest),
+            .body = decoded.body,
             .sig = sig,
             .next_slot = b.first(),
         };
