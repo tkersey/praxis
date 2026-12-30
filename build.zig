@@ -499,6 +499,9 @@ fn registerCaseSuites(
         .{ context, "context_resident" },
         .{ context, "context_records" },
         .{ context, "context_record_capture" },
+        .{ context, "context_returns" },
+        .{ context, "context_joint" },
+        .{ context, "context_counter" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {

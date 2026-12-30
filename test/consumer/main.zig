@@ -400,3 +400,69 @@ test "a computed reply observes its receiver before the suspended caller resumes
 test {
     _ = @import("boolean_link.zig");
 }
+
+test "an external caller recovers a pending name and checks the resident receipt" {
+    const alloc = std.testing.allocator;
+    const run = p.run.context;
+    const check_guest = p.check.context;
+    const Dialog = run.Dialog;
+    const capacity = run.Capacity{ .records = 4 };
+    const program: d.context.calls.Program = .{
+        .signatures = &.{.{ .input = .names, .output = .bit, .requests = true }},
+        .replies = &.{.names},
+        .blocks = &.{.{
+            .signature = 0,
+            .body = &.{
+                .{ .literal = false },
+                .{ .project = .{ .value = 0, .right = true } },
+                .{ .request = .{ .site = 0, .payload = 1, .repeatable = true } },
+                .{ .project = .{ .value = 3, .right = false } },
+                .{ .same_name = .{ 2, 4 } },
+            },
+            .result = 5,
+        }},
+    };
+    const a: Dialog.Atom = @fromBackingInt(17);
+    const b: Dialog.Atom = @fromBackingInt(91);
+    const producer = try check_guest.CheckedProgram.issueRuntime(alloc, program, .{}, .{
+        .promise = "match",
+        .rules = "names",
+        .observations = "answer",
+        .dependencies = "",
+    }, 4096);
+    const image = producer.runtime().?;
+    const loaded = blk: {
+        defer producer.deinit();
+        break :blk try check_guest.admit(alloc, image.bytes, image.identity, .{});
+    };
+    defer loaded.deinit();
+    try equal(null, loaded.blockRef(1));
+    try equal(5, loaded.blockRef(0).?.result);
+    var fuel: usize = 128;
+    const cut = blk: {
+        const input = Dialog.Names{ .x = a, .y = b };
+        const guest = try Dialog.startNames(alloc, loaded, input, &.{@splat('a')}, capacity);
+        defer guest.deinit();
+        const held = try guest.capture((try guest.pump(&fuel)).request);
+        break :blk try held.checkpoint(alloc, 4096);
+    };
+    defer cut.deinit();
+    const restored = try Dialog.Trial.restore(alloc, loaded, cut.bytes, cut.point, .{
+        .capacity = capacity,
+    });
+    defer restored.deinit();
+    const trial = restored.trial();
+    try fails(error.WrongSort, trial.fork(alloc, false, capacity));
+    for ([_]Dialog.Atom{ a, b }) |late| {
+        const reply = Dialog.Reply{ .names = .{ .x = late, .y = a } };
+        const guest = try trial.forkReply(alloc, reply, null, capacity);
+        defer guest.deinit();
+        try equal(late == b, (try guest.pump(&fuel)).returned);
+        var resident: p.host.context.Resident = .{};
+        const opened = try resident.openTerminal(guest);
+        const owner = opened.session;
+        const next = try owner.reobserve(opened.handle, opened.receipt, 0);
+        try fails(error.StaleReceipt, owner.observe(opened.handle, opened.receipt));
+        try equal(try guest.terminal(), try owner.observe(opened.handle, next));
+    }
+}

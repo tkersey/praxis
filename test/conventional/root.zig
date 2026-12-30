@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const names = @import("names.zig");
+pub const returns = @import("returns.zig");
 
 fn bit(atom: u8) u8 {
     return @as(u8, 1) << @intCast(atom);
@@ -202,4 +203,8 @@ test "P1.5 C manual checker and dispatch on the §3.7 trace" {
     try equal(3, try history.dispatch(18, 4));
     try equal(4, try history.dispatch(18, 15));
     try equal(done, history);
+}
+
+test {
+    _ = returns;
 }
