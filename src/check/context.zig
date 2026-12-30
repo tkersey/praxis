@@ -114,6 +114,7 @@ const Storage = struct {
     alloc: Allocator,
     memory: []u8,
     entry: usize,
+    products: []d.Product,
     signatures: []d.Signature,
     import_count: usize,
     replies: ?[*]const d.ReplyKind,
@@ -128,6 +129,7 @@ const Storage = struct {
         image_len: usize,
     ) !struct { owner: *Storage, image: []u8 } {
         var owner: []Storage = undefined;
+        var products: []d.Product = undefined;
         var signatures: []d.Signature = undefined;
         var blocks: []d.Block = undefined;
         var ops: []d.Op = undefined;
@@ -135,6 +137,7 @@ const Storage = struct {
         var replies: []d.ReplyKind = undefined;
         const memory = try reserve(alloc, .{
             .{ &owner, 1 },
+            .{ &products, input.products.len },
             .{ &signatures, input.signatures.len },
             .{ &blocks, input.blocks.len },
             .{ &ops, layout.ops },
@@ -142,6 +145,7 @@ const Storage = struct {
             .{ &replies, stored },
         });
         var source = input;
+        for (products) |*product| product.* = source.products.take();
         for (signatures) |*sig| sig.* = source.signatures.take();
         if (source.operations != 0) {
             @memset(replies, .bit);
@@ -166,6 +170,7 @@ const Storage = struct {
             .alloc = alloc,
             .memory = memory,
             .entry = source.entry,
+            .products = products,
             .signatures = signatures,
             .import_count = layout.replies,
             .replies = if (replies.len == 0) null else replies.ptr,
@@ -194,6 +199,7 @@ pub fn admit(
 }
 
 pub const Limits = struct {
+    products: usize = 1 << 20,
     signatures: usize = 1 << 20,
     blocks: usize = 1 << 20,
     operations: usize = 1 << 22,
@@ -228,12 +234,21 @@ pub const CheckedProgram = opaque {
     }
 
     pub fn block(self: *const CheckedProgram, index: usize) ?d.Block {
+        return (self.blockRef(index) orelse return null).*;
+    }
+
+    pub fn blockRef(self: *const CheckedProgram, index: usize) ?*const d.Block {
         const blocks = self.storage().blocks;
-        return if (index < blocks.len) blocks[index] else null;
+        return if (index < blocks.len) &blocks[index] else null;
     }
 
     pub fn blockCount(self: *const CheckedProgram) usize {
         return self.storage().blocks.len;
+    }
+
+    pub fn product(self: *const CheckedProgram, index: usize) ?d.Product {
+        const products = self.storage().products;
+        return if (index < products.len) products[index] else null;
     }
 
     pub fn signature(self: *const CheckedProgram, index: usize) ?d.Signature {
@@ -270,6 +285,7 @@ pub const CheckedProgram = opaque {
             .entry = owner.entry,
             .operations = if (owner.replies == null) owner.import_count else 0,
             .replies = if (owner.replies) |p| p[0..owner.import_count] else &.{},
+            .products = owner.products,
             .signatures = owner.signatures,
         });
     }
@@ -354,6 +370,9 @@ pub const CheckedProgram = opaque {
         if (source.signatures.len > limits.signatures or source.blocks.len > limits.blocks) {
             return error.TooLarge;
         }
+        if (source.products.len > limits.products) return error.TooLarge;
+        var products = source.products;
+        for (0..products.len) |i| try validProduct(products.take(), i);
         if (source.operations != 0 and source.replies.len != 0) return error.InvalidImports;
         const import_count = @max(source.operations, source.replies.len);
         if (import_count > limits.imports) return error.TooLarge;
@@ -390,7 +409,9 @@ pub const CheckedProgram = opaque {
         }
         const root = source.blocks.at(source.entry);
         const sig = source.signatures.at(root.signature);
-        if (root.capture != null or sig.input != .bit or sig.output != .bit) {
+        if (root.capture != null or (sig.input != .bit and sig.input != .names) or
+            sig.output != .bit)
+        {
             return error.InvalidEntry;
         }
         if (sig.performs) return error.UndeclaredEffect;
@@ -473,8 +494,19 @@ pub const CheckedProgram = opaque {
 
 fn valid(source: decode.Program, sort: Sort) !void {
     switch (sort) {
+        .record => |i| if (i >= source.products.len) return error.InvalidProduct,
         .function, .binding => |i| if (i >= source.signatures.len) return error.InvalidSignature,
-        .unit, .bit, .byte, .cell, .byte_cell => {},
+        .unit, .bit, .byte, .cell, .byte_cell, .name, .names => {},
+    }
+}
+
+fn validProduct(fields: d.Product, index: usize) !void {
+    for ([_]Sort{ fields.left, fields.right }) |field| {
+        switch (field) {
+            .unit, .bit, .byte, .name, .names => {},
+            .record => |i| if (i >= index) return error.InvalidProduct,
+            .function, .binding, .cell, .byte_cell => return error.InvalidProduct,
+        }
     }
 }
 
@@ -486,6 +518,50 @@ fn contents(location: Sort) !Sort {
         else => error.WrongSort,
     };
 }
+
+const Projections = struct {
+    outer: usize = 0,
+    depth: usize = 0,
+    path: u64 = 0,
+
+    fn push(self: *Projections, i: usize, right: bool) void {
+        if (self.depth == 0) self.outer = i;
+        self.depth += 1;
+        self.path = (self.path << 1) | @intFromBool(right);
+    }
+
+    fn prefix(self: Projections, slots: *const Slots, count: usize) !u64 {
+        var i = self.outer;
+        var steps: Projections = .{};
+        while (steps.depth < count) {
+            switch (slots.block.body.at(i - slots.block.first())) {
+                .copy => |s| i = s,
+                .project => |p| {
+                    steps.push(i, p.right);
+                    i = p.value;
+                },
+                else => unreachable,
+            }
+        }
+        return steps.path;
+    }
+
+    fn apply(self: Projections, slots: *const Slots, input: Sort) !Sort {
+        var value = input;
+        var remaining = self.depth;
+        var path = self.path;
+        while (remaining > 0) {
+            const count = @min(remaining, @bitSizeOf(@TypeOf(path)));
+            for (0..count) |_| {
+                value = try project(slots.program, value, path & 1 != 0);
+                path >>= 1;
+            }
+            remaining -= count;
+            if (remaining > 0) path = try self.prefix(slots, remaining);
+        }
+        return value;
+    }
+};
 
 const Slots = struct {
     program: decode.Program,
@@ -528,13 +604,14 @@ const Slots = struct {
         var i = slot;
         var calls: usize = 0;
         var location: ?bool = null;
+        var projections: Projections = .{};
         var sort: Sort = while (i != 0) {
             self.walk_left -|= 1;
             if (self.cached(i)) |known| break known;
             if (i == 1 and self.block.capture != null) break self.block.capture.?;
             const op = self.block.body.at(i - self.block.first());
             switch (op) {
-                .literal, .negate, .both, .xor_bits, .bit_at => break .bit,
+                .literal, .negate, .both, .xor_bits, .bit_at, .same_name => break .bit,
                 .byte, .add_bytes => break .byte,
                 .perform => {
                     const sig = self.program.signatures.at(self.block.signature);
@@ -544,7 +621,17 @@ const Slots = struct {
                     const kind = try declaredReply(self.program, r.site);
                     break replySort(kind);
                 },
-                .write => break .unit,
+                .write, .observe, .require_true => break .unit,
+                .pick_name => break .name,
+                .pair => |pair| break .{ .record = pair.product },
+                .project => |p| {
+                    projections.push(i, p.right);
+                    i = p.value;
+                },
+                .interpret => |h| {
+                    calls += 1;
+                    i = h.on_return;
+                },
                 .close => |c| {
                     const target = self.program.blocks.at(c.block);
                     break .{ .function = target.signature };
@@ -573,12 +660,17 @@ const Slots = struct {
             };
             sort = self.program.signatures.at(sig).output;
         }
+        sort = try projections.apply(self, sort);
         const cell = location orelse return sort;
+        return indirect(sort, cell);
+    }
+
+    fn indirect(sort: Sort, cell: bool) Sort {
         return switch (sort) {
             .bit, .cell => if (cell) .cell else .bit,
             .byte, .byte_cell => if (cell) .byte_cell else .byte,
             .function, .binding => |sig| if (cell) .{ .binding = sig } else .{ .function = sig },
-            .unit => unreachable,
+            .unit, .name, .names, .record => unreachable,
         };
     }
 };
@@ -622,6 +714,7 @@ fn replySort(kind: d.ReplyKind) Sort {
     return switch (kind) {
         .bit => .bit,
         .byte => .byte,
+        .names => .names,
     };
 }
 
@@ -639,6 +732,7 @@ fn replyKind(clause: d.Signature) !d.ReplyKind {
     return switch (clause.output) {
         .bit => .bit,
         .byte => .byte,
+        .names => .names,
         else => error.WrongSort,
     };
 }
@@ -696,6 +790,10 @@ fn infer(source: decode.Program, slots: *Slots, op: d.Op, caller: d.Signature) !
             return signature.output;
         },
         .handle => |h| return handle(source, slots, h, caller),
+        .interpret => |h| return interpret(source, slots, h, caller),
+        .same_name, .pick_name, .pair, .project, .observe, .require_true => {
+            return inferRecord(source, slots, op);
+        },
         .perform => |i| {
             if (!caller.performs) return error.UndeclaredEffect;
             try require(slots, i, .bit);
@@ -703,6 +801,69 @@ fn infer(source: decode.Program, slots: *Slots, op: d.Op, caller: d.Signature) !
         },
         .request => |r| return requestResult(source, slots, r, caller),
     }
+}
+
+fn project(source: decode.Program, value: Sort, right: bool) !Sort {
+    if (value == .names) return .name;
+    if (value != .record) return error.WrongSort;
+    const fields = source.products.at(value.record);
+    return if (right) fields.right else fields.left;
+}
+
+fn inferRecord(source: decode.Program, slots: *Slots, op: d.Op) !Sort {
+    switch (op) {
+        .same_name => |pair| {
+            try require(slots, pair[0], .name);
+            try require(slots, pair[1], .name);
+            return .bit;
+        },
+        .pick_name => |pick| {
+            try require(slots, pick.condition, .bit);
+            try require(slots, pick.yes, .name);
+            try require(slots, pick.no, .name);
+            return .name;
+        },
+        .pair => |pair| {
+            if (pair.product >= source.products.len) return error.InvalidProduct;
+            const fields = source.products.at(pair.product);
+            try require(slots, pair.left, fields.left);
+            try require(slots, pair.right, fields.right);
+            return .{ .record = pair.product };
+        },
+        .project => |p| return project(source, try at(slots, p.value), p.right),
+        .observe => |i| {
+            if (try at(slots, i) != .record) return error.WrongSort;
+            return .unit;
+        },
+        .require_true => |i| {
+            try require(slots, i, .bit);
+            return .unit;
+        },
+        else => unreachable,
+    }
+}
+
+fn interpret(
+    source: decode.Program,
+    slots: *Slots,
+    h: @FieldType(d.Op, "interpret"),
+    caller: d.Signature,
+) !Sort {
+    const body = try handle(source, slots, .{
+        .body = h.body,
+        .argument = h.argument,
+        .clause = h.clause,
+        .allow_shallow = true,
+        .successors = .{ .first = h.successor, .count = 1 },
+    }, caller);
+    const deep = try callable(source, slots, h.on_return, caller);
+    if (!std.meta.eql(body, deep.input)) return error.WrongSort;
+    for ([_]usize{ h.on_bare, h.on_successor }) |index| {
+        const path = try callable(source, slots, index, caller);
+        if (!std.meta.eql(path.input, body)) return error.WrongSort;
+        if (!std.meta.eql(path.output, deep.output)) return error.WrongSort;
+    }
+    return deep.output;
 }
 
 fn handle(

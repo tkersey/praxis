@@ -12,16 +12,42 @@ const context = @import("context.zig");
 const Program = context.CheckedProgram;
 const Allocator = std.mem.Allocator;
 
-pub const Value = union(enum) { unit, bit: bool, byte: u8, cell: usize, function: usize };
+pub const Atom = enum(u64) { _ };
+pub const Names = struct { x: Atom, y: Atom };
+pub const Route = enum { deep, bare, successor };
+
+pub const Value = union(enum) {
+    unit,
+    bit: bool,
+    byte: u8,
+    cell: usize,
+    function: usize,
+    name: usize,
+    names: usize,
+    record: usize,
+};
+pub const Row = struct {
+    owner: ?*const anyopaque = null,
+    product: usize,
+    left: Value,
+    right: Value,
+};
+pub const Datum = union(enum) {
+    name: Atom,
+    names: Names,
+    record: Row,
+};
 pub const Closure = struct { block: usize, capture: Value };
 pub const Frame = struct {
     code: usize,
-    block: d.Block,
+    block: *const d.Block,
     base: usize,
     installation: ?usize,
     clause: d.Slot = 0,
     dispatch: extern union { attachment: u64, owner: usize } = .{ .attachment = 0 },
     pc: usize = 0,
+    route: Route = .deep,
+    converting: bool = false,
 };
 
 pub const Capacity = struct {
@@ -29,6 +55,7 @@ pub const Capacity = struct {
     values: usize = 1024,
     closures: usize = 256,
     cells: usize = 64,
+    records: usize = 0,
 };
 
 pub const ExpectedPoint = struct {
@@ -50,9 +77,12 @@ pub const Graph = struct {
     values: []Value,
     closures: []Closure,
     cells: []Value,
+    records: []Datum,
+    record_owner: ?*const anyopaque = null,
     depth: usize = 0,
     functions: usize = 0,
     locations: usize = 0,
+    stored: usize = 0,
     installations: u64 = 0,
 };
 
@@ -69,8 +99,51 @@ fn offeredIn(h: @FieldType(d.Op, "handle"), slot: d.Slot) bool {
     return slot >= range.first and slot - range.first < range.count;
 }
 
+fn isOfferedSuccessor(op: d.Op, slot: d.Slot) bool {
+    return switch (op) {
+        .handle => |h| offeredIn(h, slot),
+        .interpret => |h| slot == h.successor,
+        else => unreachable,
+    };
+}
+
 fn offered(owner: Frame, slot: d.Slot) bool {
-    return offeredIn(owner.block.body[owner.pc].handle, slot);
+    const op = owner.block.body[owner.pc];
+    return switch (op) {
+        .handle => |h| offeredIn(h, slot),
+        .interpret => |h| owner.route == .successor and slot == h.successor,
+        else => unreachable,
+    };
+}
+
+fn checkFrameDispatch(
+    op: d.Op,
+    dispatch: wire.Dispatch,
+    installations: u64,
+    serial: *u64,
+) !void {
+    switch (op) {
+        .handle => |h| {
+            if (dispatch != .handle) return error.Malformed;
+            const hd = dispatch.handle;
+            if (hd.attachment <= serial.* or hd.attachment > installations)
+                return error.Malformed;
+            serial.* = hd.attachment;
+            const clause: usize = @backingInt(hd.clause);
+            if (clause != h.clause and !offeredIn(h, clause)) return error.Malformed;
+        },
+        .interpret => |h| {
+            if (dispatch != .interpret) return error.Malformed;
+            const hd = dispatch.interpret;
+            if (hd.attachment <= serial.* or hd.attachment > installations)
+                return error.Malformed;
+            serial.* = hd.attachment;
+            const expected: usize = if (hd.route == .successor) h.successor else h.clause;
+            if (@backingInt(hd.clause) != expected) return error.Malformed;
+        },
+        .perform => if (dispatch != .perform) return error.Malformed,
+        else => if (dispatch != .plain) return error.Malformed,
+    }
 }
 
 fn precheckFrames(
@@ -83,26 +156,14 @@ fn precheckFrames(
     var serial: u64 = 0;
     for (0..parsed.frames.len) |i| {
         const fh = try r.frameHeader(std.math.maxInt(usize));
-        const block = program.block(@backingInt(fh.code)) orelse return error.Malformed;
+        const block = program.blockRef(@backingInt(fh.code)) orelse return error.Malformed;
         if (fh.pc >= block.body.len) return error.Malformed;
         if (fh.slot_count != block.first() + fh.pc) return error.Malformed;
         const width = block.first() + block.body.len;
         if (width > value_limit - total) return error.TooLarge;
         total += width;
         const op = block.body[fh.pc];
-        switch (op) {
-            .handle => |h| {
-                if (fh.dispatch != .handle) return error.Malformed;
-                const hd = fh.dispatch.handle;
-                if (hd.attachment <= serial or hd.attachment > parsed.installations)
-                    return error.Malformed;
-                serial = hd.attachment;
-                const clause: usize = @backingInt(hd.clause);
-                if (clause != h.clause and !offeredIn(h, clause)) return error.Malformed;
-            },
-            .perform => if (fh.dispatch != .perform) return error.Malformed,
-            else => if (fh.dispatch != .plain) return error.Malformed,
-        }
+        try checkFrameDispatch(op, fh.dispatch, parsed.installations, &serial);
         for (0..fh.slot_count) |_| _ = try r.value();
         if (i + 1 == parsed.frames.len) {
             if (op != .request or !op.request.repeatable) return error.Malformed;
@@ -130,21 +191,22 @@ pub fn prepare(
     if (!std.mem.eql(u8, &hdr.binding, &runtime.binding) or
         !std.mem.eql(u8, &hdr.runtime_digest, &runtime.digest))
         return error.IdentityMismatch;
-    const max_nodes = @min(limits.capacity.cells +| limits.capacity.closures, std.math.maxInt(u32));
+    const cap = limits.capacity;
+    const max_nodes = @min(cap.cells +| cap.closures +| cap.records, std.math.maxInt(u32));
     const parsed = try wire.parse(hdr.rest, .{
         .max_bytes = limits.max_bytes,
         .max_imports = limits.max_bytes / wire.import_name_bytes,
-        .max_frames = limits.capacity.frames,
+        .max_frames = cap.frames,
         .max_nodes = max_nodes,
-        .max_values = limits.capacity.values,
+        .max_values = cap.values,
     });
-    if (parsed.closures > limits.capacity.closures or parsed.cells > limits.capacity.cells)
+    if (parsed.closures > cap.closures or parsed.cells > cap.cells or parsed.records > cap.records)
         return error.TooLarge;
     if (@backingInt(parsed.entry) != program.entry()) return error.Malformed;
-    const entry_block = program.block(program.entry()).?;
+    const entry_block = program.blockRef(program.entry()).?;
     if (@backingInt(parsed.entry_signature) != entry_block.signature) return error.Malformed;
     if (parsed.import_count != program.imports()) return error.Malformed;
-    const values = try precheckFrames(program, parsed, limits.capacity.values);
+    const values = try precheckFrames(program, parsed, cap.values);
     return .{
         .program = program,
         .parsed = parsed,
@@ -153,6 +215,7 @@ pub fn prepare(
             .values = values,
             .closures = parsed.closures,
             .cells = parsed.cells,
+            .records = parsed.records,
         },
         .heap_nodes = parsed.nodes.len,
         .max_link_steps = limits.max_link_steps,
@@ -172,7 +235,16 @@ const Decoder = struct {
             return shell.value;
         }
         const graph = self.graph;
-        if (sort == .function) {
+        if (sort == .name or sort == .names or sort == .record) {
+            if (graph.stored >= graph.records.len) return error.Malformed;
+            shell.value = switch (sort) {
+                .name => .{ .name = graph.stored },
+                .names => .{ .names = graph.stored },
+                .record => .{ .record = graph.stored },
+                else => unreachable,
+            };
+            graph.stored += 1;
+        } else if (sort == .function) {
             if (graph.functions >= graph.closures.len) return error.Malformed;
             shell.value = .{ .function = graph.functions };
             graph.functions += 1;
@@ -193,6 +265,9 @@ const Decoder = struct {
             .byte => .byte,
             .cell, .byte_cell, .binding => .cell,
             .function => .function,
+            .name => .name,
+            .names => .names,
+            .record => .record,
         };
         const raw = try r.value();
         if (std.meta.activeTag(raw) != expected) return error.Malformed;
@@ -200,20 +275,39 @@ const Decoder = struct {
             .unit => .unit,
             .bit => |b| .{ .bit = b },
             .byte => |b| .{ .byte = b },
-            .cell => |id| self.reference(id, sort),
-            .function => |id| self.reference(id, sort),
+            .cell, .function, .name, .names, .record => |id| self.reference(id, sort),
         };
     }
 
     fn nodeRecord(self: *Decoder, r: *wire.Reader, shell: Shell) !void {
         const hdr = try r.nodeHeader();
         const graph = self.graph;
-        if (shell.sort == .function) {
+        if (shell.sort == .name) {
+            if (hdr.kind != .name or hdr.type_index != @backingInt(catalog.CallSort.name))
+                return error.Malformed;
+            graph.records[shell.value.name] = .{ .name = @fromBackingInt(try r.atom()) };
+        } else if (shell.sort == .names) {
+            if (hdr.kind != .names or hdr.type_index != @backingInt(catalog.CallSort.names))
+                return error.Malformed;
+            graph.records[shell.value.names] = .{ .names = .{
+                .x = @fromBackingInt(try r.atom()),
+                .y = @fromBackingInt(try r.atom()),
+            } };
+        } else if (shell.sort == .record) {
+            if (hdr.kind != .record or hdr.type_index != shell.sort.record) return error.Malformed;
+            const prod = graph.program.product(shell.sort.record) orelse return error.Malformed;
+            graph.records[shell.value.record] = .{ .record = .{
+                .owner = graph.record_owner,
+                .product = shell.sort.record,
+                .left = try self.value(r, prod.left),
+                .right = try self.value(r, prod.right),
+            } };
+        } else if (shell.sort == .function) {
             if (hdr.kind != .closure or hdr.type_index != shell.sort.function)
                 return error.Malformed;
             const ch = try r.closureHeader();
             const code: usize = @backingInt(ch.block);
-            const b = graph.program.block(code) orelse return error.Malformed;
+            const b = graph.program.blockRef(code) orelse return error.Malformed;
             if (b.signature != shell.sort.function) return error.Malformed;
             if (ch.has_capture != (b.capture != null)) return error.Malformed;
             graph.closures[shell.value.function] = .{
@@ -247,7 +341,7 @@ fn buildFrame(program: *const Program, fh: wire.FrameHeader, base: usize) struct
     const code: usize = @backingInt(fh.code);
     var frame: Frame = .{
         .code = code,
-        .block = program.block(code).?,
+        .block = program.blockRef(code).?,
         .base = base,
         .installation = null,
         .pc = fh.pc,
@@ -259,6 +353,17 @@ fn buildFrame(program: *const Program, fh: wire.FrameHeader, base: usize) struct
             frame.installation = if (h.owner) |o| @as(usize, o) else null;
             frame.clause = @backingInt(h.clause);
             frame.dispatch = .{ .attachment = h.attachment };
+        },
+        .interpret => |h| {
+            frame.installation = if (h.owner) |o| @as(usize, o) else null;
+            frame.clause = @backingInt(h.clause);
+            frame.dispatch = .{ .attachment = h.attachment };
+            frame.route = switch (h.route) {
+                .deep => .deep,
+                .bare => .bare,
+                .successor => .successor,
+            };
+            frame.converting = h.converting;
         },
         .perform => |p| {
             frame.installation = if (p.live) @as(usize, p.owner) else null;
@@ -275,20 +380,27 @@ fn bindFrame(parents: []const Frame, f: *Frame, entered: ?d.Slot) !void {
     if (origin >= parents.len) return error.Malformed;
     const owner = parents[origin];
     const op = owner.block.body[owner.pc];
-    if (op != .handle) return error.Malformed;
+    if (op != .handle and op != .interpret) return error.Malformed;
     if (!performs) return;
-    if (f.installation == null) {
-        if (!op.handle.allow_shallow or !offered(owner, owner.clause)) return error.Malformed;
-        f.installation = owner.installation;
-    }
+    const removed = f.installation == null;
     f.clause = entered orelse owner.clause;
-    if (entered) |slot| {
-        if (slot == owner.clause or !offered(owner, owner.clause)) return error.Malformed;
-        if (slot != op.handle.clause and !offered(owner, slot)) return error.Malformed;
+    if (entered != null and f.clause == owner.clause) return error.Malformed;
+    if (op == .interpret) {
+        if (owner.converting or removed != (owner.route == .bare)) return error.Malformed;
+        if (entered) |slot| {
+            if (owner.route == .deep) return error.Malformed;
+            const prior = if (removed) op.interpret.successor else op.interpret.clause;
+            if (slot != prior) return error.Malformed;
+        }
+    } else {
+        if (removed and !op.handle.allow_shallow) return error.Malformed;
+        if ((removed or entered != null) and !offered(owner, owner.clause)) return error.Malformed;
+        if (f.clause != op.handle.clause and !offered(owner, f.clause)) return error.Malformed;
     }
+    if (removed) f.installation = owner.installation;
     for (parents[origin + 1 ..]) |prior| {
         if (prior.block.body[prior.pc] == .perform and prior.dispatch.owner == origin) {
-            if (!offered(owner, f.clause)) return error.Malformed;
+            if (!isOfferedSuccessor(op, f.clause)) return error.Malformed;
             break;
         }
     }
@@ -430,7 +542,7 @@ fn inRemovedScope(graph: *const Graph, origin: usize, start: usize) bool {
         const caller = graph.frames[j - 1];
         switch (caller.block.body[caller.pc]) {
             .call => j -= 1,
-            .handle => {
+            .handle, .interpret => {
                 if (graph.frames[j].installation == j - 1) return false;
                 j -= 1;
             },
@@ -453,6 +565,26 @@ fn inRemovedScope(graph: *const Graph, origin: usize, start: usize) bool {
     return j == origin + 1;
 }
 
+fn linkedPerform(graph: *const Graph, i: usize, caller: Frame, f: Frame, remaining: *usize) !bool {
+    const origin = caller.dispatch.owner;
+    const owner = graph.frames[origin];
+    const live = caller.installation == origin;
+    const body = graph.frames[origin + 1];
+    if (live != (body.installation == origin)) return false;
+    const handler = owner.block.body[owner.pc];
+    if (!live) {
+        if (handler == .handle and handler.handle.on_return != null and
+            !try follows(graph, body, closureAt(graph, owner, handler.handle.body), remaining))
+            return false;
+        if (!inRemovedScope(graph, origin, i - 1)) return false;
+    }
+    if (f.installation != owner.installation) return false;
+    const entered = closureAt(graph, owner, caller.clause);
+    if (!try follows(graph, f, entered, remaining)) return false;
+    if (live and caller.clause == owner.clause) return true;
+    return couldSelect(graph, i, entered.block, remaining);
+}
+
 fn linked(graph: *const Graph, i: usize, remaining: *usize) !bool {
     const f = graph.frames[i];
     if (i == 0) {
@@ -462,6 +594,19 @@ fn linked(graph: *const Graph, i: usize, remaining: *usize) !bool {
     const caller = graph.frames[i - 1];
     const op = caller.block.body[caller.pc];
     switch (op) {
+        .interpret => |h| {
+            const install = if (!caller.converting and caller.route != .bare)
+                i - 1
+            else
+                caller.installation;
+            if (f.installation != install) return false;
+            const slot = if (caller.converting) switch (caller.route) {
+                .deep => h.on_return,
+                .bare => h.on_bare,
+                .successor => h.on_successor,
+            } else h.body;
+            return follows(graph, f, closureAt(graph, caller, slot), remaining);
+        },
         .handle => |h| {
             if (f.installation == i - 1)
                 return follows(graph, f, closureAt(graph, caller, h.body), remaining);
@@ -472,25 +617,7 @@ fn linked(graph: *const Graph, i: usize, remaining: *usize) !bool {
             if (!h.allow_shallow) return false;
             return follows(graph, f, closureAt(graph, caller, h.body), remaining);
         },
-        .perform => {
-            const origin = caller.dispatch.owner;
-            const owner = graph.frames[origin];
-            const live = caller.installation == origin;
-            const body = graph.frames[origin + 1];
-            if (live != (body.installation == origin)) return false;
-            const h = owner.block.body[owner.pc].handle;
-            if (!live) {
-                if (h.on_return != null and
-                    !try follows(graph, body, closureAt(graph, owner, h.body), remaining))
-                    return false;
-                if (!inRemovedScope(graph, origin, i - 1)) return false;
-            }
-            if (f.installation != owner.installation) return false;
-            const entered = closureAt(graph, owner, caller.clause);
-            if (!try follows(graph, f, entered, remaining)) return false;
-            if (live and caller.clause == owner.clause) return true;
-            return couldSelect(graph, i, entered.block, remaining);
-        },
+        .perform => return linkedPerform(graph, i, caller, f, remaining),
         .call => |pair| {
             if (f.installation != caller.installation) return false;
             return follows(graph, f, closureAt(graph, caller, pair[0]), remaining);
@@ -529,10 +656,12 @@ pub fn materialize(prepared: Prepared, graph: *Graph, shells: []Shell) !void {
     std.debug.assert(graph.values.len == prepared.exact.values);
     std.debug.assert(graph.closures.len == prepared.exact.closures);
     std.debug.assert(graph.cells.len == prepared.exact.cells);
+    std.debug.assert(graph.records.len == prepared.exact.records);
     std.debug.assert(shells.len == prepared.heap_nodes);
     graph.depth = 0;
     graph.functions = 0;
     graph.locations = 0;
+    graph.stored = 0;
     graph.installations = prepared.parsed.installations;
     var dec: Decoder = .{ .graph = graph, .shells = shells };
     var frames_in = prepared.parsed.frames.reader;
@@ -557,7 +686,8 @@ pub fn materialize(prepared: Prepared, graph: *Graph, shells: []Shell) !void {
         try dec.nodeRecord(&nodes_in, shell.*);
     }
     std.debug.assert(nodes_in.rest.len == 0);
-    std.debug.assert(graph.functions == graph.closures.len and graph.locations == graph.cells.len);
+    std.debug.assert(graph.functions == graph.closures.len and
+        graph.locations == graph.cells.len and graph.stored == graph.records.len);
     try checkAcyclicClosures(graph.closures, std.mem.sliceAsBytes(shells));
     try validateLinks(graph, prepared.max_link_steps);
     const last = graph.frames[graph.depth - 1];
@@ -575,12 +705,14 @@ pub fn decodeInert(
     limits: Limits,
 ) !void {
     const prepared = try prepare(program, bytes, null, limits);
+    var records: []Datum = undefined;
     var frames: []Frame = undefined;
     var values: []Value = undefined;
     var closures: []Closure = undefined;
     var cells: []Value = undefined;
     var shells: []Shell = undefined;
     const memory = try context.reserve(alloc, .{
+        .{ &records, prepared.exact.records },
         .{ &frames, prepared.exact.frames },
         .{ &values, prepared.exact.values },
         .{ &closures, prepared.exact.closures },
@@ -594,6 +726,7 @@ pub fn decodeInert(
         .values = values,
         .closures = closures,
         .cells = cells,
+        .records = records,
     };
     try materialize(prepared, &graph, shells);
 }

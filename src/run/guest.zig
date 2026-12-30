@@ -5,6 +5,8 @@ const cut_types = check_context.trial_cut;
 const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 pub const Value = cut_types.Value;
+pub const Datum = cut_types.Datum;
+pub const Row = cut_types.Row;
 pub const Closure = cut_types.Closure;
 pub const Frame = cut_types.Frame;
 pub const Capacity = cut_types.Capacity;
@@ -46,6 +48,9 @@ pub const Run = struct {
     closures: []Closure,
     cells: []Value,
     forwarding: []usize,
+    pending_records: []usize,
+    records: []Datum,
+    stored: usize = 0,
     names: []Dialog.Name,
     generation: Generation,
     ordinal: u64 = 0,
@@ -66,7 +71,7 @@ pub const Run = struct {
     functions: usize = 0,
     locations: usize = 0,
 
-    fn checkSpace(target: d.Block, frames: usize, slots: usize) !void {
+    fn checkSpace(target: *const d.Block, frames: usize, slots: usize) !void {
         if (frames == 0 or target.first() + target.body.len > slots) return error.NoSpace;
     }
 
@@ -78,7 +83,7 @@ pub const Run = struct {
         arg: Value,
         installation: ?usize,
     ) !void {
-        const target = self.program.block(closure.block).?;
+        const target = self.program.blockRef(closure.block).?;
         try checkSpace(target, self.frames.len - index, self.values.len - base);
         self.install(index, base, target, closure, arg, installation);
     }
@@ -87,7 +92,7 @@ pub const Run = struct {
         self: *Run,
         index: usize,
         base: usize,
-        target: d.Block,
+        target: *const d.Block,
         closure: Closure,
         arg: Value,
         installation: ?usize,
@@ -101,6 +106,69 @@ pub const Run = struct {
         self.values[base] = arg;
         if (target.capture != null) self.values[base + 1] = closure.capture;
         self.depth = index + 1;
+    }
+
+    fn observation(self: *const Run, v: Value) Dialog.Observation {
+        return switch (v) {
+            .unit => .unit,
+            .bit => |b| .{ .bit = b },
+            .byte => |b| .{ .byte = b },
+            .name => |i| .{ .name = self.records[i].name },
+            .names => |i| .{ .names = self.records[i].names },
+            .record => |i| .{ .record = @ptrCast(&self.records[i].record) },
+            .cell, .function => unreachable,
+        };
+    }
+
+    fn store(self: *Run, item: Datum) !Value {
+        const id = self.stored;
+        if (id == self.records.len) return error.NoSpace;
+        self.records[id] = item;
+        self.stored += 1;
+        return switch (item) {
+            .name => .{ .name = id },
+            .names => .{ .names = id },
+            .record => .{ .record = id },
+        };
+    }
+
+    fn project(self: *Run, v: Value, right: bool) !Value {
+        if (v == .record) {
+            const row = self.records[v.record].record;
+            return if (right) row.right else row.left;
+        }
+        const pair = self.records[v.names].names;
+        return self.store(.{ .name = if (right) pair.y else pair.x });
+    }
+
+    fn handle(self: *Run, f: *Frame, slots: []const Value, h: anytype) !void {
+        const body = self.closures[slots[h.body].function];
+        const serial = if (self.generation == .none)
+            0
+        else
+            try std.math.add(u64, self.installations, 1);
+        try self.enter(self.depth, f.base + slots.len, body, slots[h.argument], self.depth - 1);
+        f.clause = h.clause;
+        f.dispatch = .{ .attachment = serial };
+        f.route = .deep;
+        f.converting = false;
+        self.installations = serial;
+    }
+
+    fn finishInterpretation(self: *Run, frame: *Frame, result: Value) !bool {
+        if (self.depth < 2) return false;
+        const caller = &self.frames[self.depth - 2];
+        const op = caller.block.body[caller.pc];
+        if (op != .interpret or caller.converting) return false;
+        const slot = switch (caller.route) {
+            .deep => op.interpret.on_return,
+            .bare => op.interpret.on_bare,
+            .successor => op.interpret.on_successor,
+        };
+        const finish = self.closures[self.values[caller.base + slot].function];
+        try self.enter(self.depth - 1, frame.base, finish, result, caller.installation);
+        caller.converting = true;
+        return true;
     }
 
     fn compute(self: *Run, slots: []const Value, op: d.Op) !Value {
@@ -135,7 +203,18 @@ pub const Run = struct {
                 self.functions += 1;
                 break :blk .{ .function = id };
             },
-            .call, .handle, .perform, .request => unreachable,
+            .same_name => |pair| .{ .bit = self.records[slots[pair[0]].name].name ==
+                self.records[slots[pair[1]].name].name },
+            .pick_name => |pick| slots[if (slots[pick.condition].bit) pick.yes else pick.no],
+            .pair => |pair| self.store(.{ .record = .{
+                .owner = self,
+                .product = pair.product,
+                .left = slots[pair.left],
+                .right = slots[pair.right],
+            } }),
+            .project => |field| self.project(slots[field.value], field.right),
+            .require_true => |i| if (slots[i].bit) .unit else error.RequirementFailed,
+            .call, .handle, .perform, .request, .interpret, .observe => unreachable,
         };
     }
 
@@ -166,22 +245,13 @@ pub const Run = struct {
                     frame.installation,
                 );
             } else if (op == .handle) {
-                const h = op.handle;
-                const body = self.closures[slots[h.body].function];
-                const serial = if (self.generation == .none)
-                    0
-                else
-                    try std.math.add(u64, self.installations, 1);
-                try self.enter(
-                    self.depth,
-                    frame.base + slots.len,
-                    body,
-                    slots[h.argument],
-                    self.depth - 1,
-                );
-                frame.clause = h.clause;
-                frame.dispatch = .{ .attachment = serial };
-                self.installations = serial;
+                try self.handle(frame, slots, op.handle);
+            } else if (op == .interpret) {
+                try self.handle(frame, slots, op.interpret);
+            } else if (op == .observe) {
+                slots[b.first() + frame.pc] = .unit;
+                frame.pc += 1;
+                if (observe) return .{ .observed = self.observation(slots[op.observe]) };
             } else if (op == .perform) {
                 const owner = self.frames[frame.installation.?];
                 const clause = self.closures[self.values[owner.base + owner.clause].function];
@@ -223,9 +293,11 @@ pub const Run = struct {
                 return null;
             }
         }
+        if (try self.finishInterpretation(frame, result)) return null;
         if (frame.installation) |index| {
             if (index + 2 == self.depth) {
                 const owner = self.frames[index];
+                std.debug.assert(owner.block.body[owner.pc] == .handle);
                 if (owner.block.body[owner.pc].handle.on_return) |slot| {
                     const finish = self.closures[self.values[owner.base + slot].function];
                     try self.enter(self.depth - 1, frame.base, finish, result, owner.installation);
@@ -248,18 +320,28 @@ pub const Run = struct {
         alloc: Allocator,
         program: *const Program,
         entry: usize,
-        bit: bool,
+        input: anytype,
         dialog: ?[]const Dialog.Name,
         capacity: Capacity,
     ) !*Run {
+        const target = program.blockRef(entry).?;
+        const sort = program.signature(target.signature).?.input;
+        if (@TypeOf(input) == bool) {
+            if (sort != .bit) return error.WrongSort;
+        } else if (sort != .names) return error.WrongSort;
         const bindings = dialog orelse &.{};
         if (bindings.len != program.imports()) return error.WrongBindings;
-        const target = program.block(entry).?;
+        if (@TypeOf(input) != bool and capacity.records == 0) return error.NoSpace;
         try checkSpace(target, capacity.frames, capacity.values);
         const run = try reserve(alloc, program, capacity, dialog != null);
         @memcpy(run.names, bindings);
+        const arg: Value = if (@TypeOf(input) == bool) .{ .bit = input } else blk: {
+            run.records[0] = .{ .names = input };
+            run.stored = 1;
+            break :blk .{ .names = 0 };
+        };
         const root: Closure = .{ .block = entry, .capture = .unit };
-        run.install(0, 0, target, root, .{ .bit = bit }, null);
+        run.install(0, 0, target, root, arg, null);
         return run;
     }
 
@@ -285,21 +367,27 @@ pub const Run = struct {
             .closures = undefined,
             .cells = undefined,
             .forwarding = undefined,
+            .pending_records = undefined,
+            .records = undefined,
             .names = undefined,
             .generation = if (active) try Generation.claim() else .none,
         };
         errdefer run.generation.release();
-        const nodes = if (!needs_forwarding or program.imports() == 0)
-            0
-        else
-            std.math.add(usize, capacity.cells, capacity.closures) catch return error.OutOfMemory;
+        const trace = needs_forwarding and program.imports() != 0;
+        const nodes = if (!trace) 0 else blk: {
+            const sum = std.math.add(usize, capacity.cells, capacity.closures) catch
+                return error.OutOfMemory;
+            break :blk std.math.add(usize, sum, capacity.records) catch return error.OutOfMemory;
+        };
         run.memory = try check_context.reserve(alloc, .{
             .{ &owner, 1 },
+            .{ &run.records, capacity.records },
             .{ &run.frames, capacity.frames },
             .{ &run.values, capacity.values },
             .{ &run.closures, capacity.closures },
             .{ &run.cells, capacity.cells },
             .{ &run.forwarding, nodes },
+            .{ &run.pending_records, if (trace) capacity.records else 0 },
         } ++ scratch ++ .{
             .{ &run.names, program.imports() },
         });
@@ -338,24 +426,35 @@ pub const Run = struct {
 
     fn retarget(run: *Run, index: usize, owner: usize) void {
         const frame = &run.frames[index];
-        if (frame.installation == owner) frame.installation = run.frames[owner].installation;
+        if (frame.installation == owner) {
+            if (index == owner + 1) {
+                const handler = &run.frames[owner];
+                handler.route = .bare;
+                const op = handler.block.body[handler.pc];
+                if (op == .interpret) handler.clause = op.interpret.clause;
+            }
+            frame.installation = run.frames[owner].installation;
+        }
     }
 
     fn shallowOwner(run: *const Run) !usize {
         const index = run.frames[run.depth - 1].installation orelse return error.NoShallow;
         const owner = run.frames[index];
-        if (!owner.block.body[owner.pc].handle.allow_shallow) return error.NoShallow;
+        const op = owner.block.body[owner.pc];
+        if (op != .interpret and !op.handle.allow_shallow) return error.NoShallow;
         return index;
     }
 
     const Capture = struct {
         request: Dialog.Request,
-        stage: enum { clear, trace, cells, functions } = .clear,
+        stage: enum { clear, trace, cells, functions, records } = .clear,
         cursor: usize = 0,
         frame: usize = 0,
         next: ?*Value = null,
         cells: usize = 0,
         functions: usize = 0,
+        records: usize = 0,
+        pending: usize = 0,
 
         fn visit(self: *Capture, run: *Run, value: *Value) void {
             self.next = null;
@@ -368,6 +467,19 @@ pub const Run = struct {
                         count.* += 1;
                         dest.* = count.*;
                         self.next = if (cell) &run.cells[id] else &run.closures[id].capture;
+                    }
+                    value.* = @unionInit(Value, @tagName(kind), dest.* - 1);
+                },
+                inline .name, .names, .record => |id, kind| {
+                    const dest = &run.forwarding[run.locations + run.functions + id];
+                    if (dest.* == 0) {
+                        self.records += 1;
+                        dest.* = self.records;
+                        if (kind == .record) {
+                            run.pending_records[self.pending] = id;
+                            self.pending += 1;
+                            self.next = &run.records[id].record.left;
+                        }
                     }
                     value.* = @unionInit(Value, @tagName(kind), dest.* - 1);
                 },
@@ -392,7 +504,7 @@ pub const Run = struct {
         fn advance(self: *Capture, run: *Run) void {
             switch (self.stage) {
                 .clear => {
-                    if (self.cursor < run.locations + run.functions) {
+                    if (self.cursor < run.locations + run.functions + run.stored) {
                         run.forwarding[self.cursor] = 0;
                         self.cursor += 1;
                         return;
@@ -402,6 +514,11 @@ pub const Run = struct {
                 },
                 .trace => {
                     if (self.next) |edge| return self.visit(run, edge);
+                    if (self.pending > 0) {
+                        self.pending -= 1;
+                        const id = run.pending_records[self.pending];
+                        return self.visit(run, &run.records[id].record.right);
+                    }
                     const frame = run.frames[self.frame];
                     if (self.cursor < frame.block.first() + frame.pc) {
                         const root = &run.values[frame.base + self.cursor];
@@ -420,6 +537,13 @@ pub const Run = struct {
                 .functions => {
                     const map = run.forwarding[run.locations..];
                     if (!self.relocate(run.closures[0..run.functions], map)) return;
+                    self.cursor = 0;
+                    self.stage = .records;
+                },
+                .records => {
+                    const map = run.forwarding[run.locations + run.functions ..];
+                    if (!self.relocate(run.records[0..run.stored], map)) return;
+                    run.stored = self.records;
                     run.locations = self.cells;
                     run.functions = self.functions;
                     run.phase = .captured;
@@ -441,6 +565,11 @@ pub const Run = struct {
             if (self.name < from.names.len) {
                 to.names[self.name] = from.names[self.name];
                 self.name += 1;
+            } else if (to.stored < from.stored) {
+                const dest = &to.records[to.stored];
+                dest.* = from.records[to.stored];
+                if (dest.* == .record) dest.record.owner = to;
+                to.stored += 1;
             } else if (to.locations < from.locations) {
                 to.cells[to.locations] = from.cells[to.locations];
                 to.locations += 1;
@@ -457,7 +586,10 @@ pub const Run = struct {
                     to.frames[to.depth] = frame;
                     if (self.replacement) |choice| {
                         if (choice.clause) |slot| {
-                            if (choice.owner == to.depth) to.frames[to.depth].clause = slot;
+                            if (choice.owner == to.depth) {
+                                to.frames[to.depth].clause = slot;
+                                to.frames[to.depth].route = .successor;
+                            }
                         } else to.retarget(to.depth, choice.owner);
                     }
                     to.depth += 1;
@@ -481,11 +613,20 @@ pub const Run = struct {
         }
     }
 
-    const Answer = union(enum) { value: Value, call: struct { slot: d.Slot, input: bool } };
+    const Answer = union(enum) {
+        value: Value,
+        names: Dialog.Names,
+        call: struct { slot: d.Slot, input: bool },
+    };
 
     fn resolve(self: *Run, answer: Answer, selected: ?usize) !void {
         const frame = &self.frames[self.depth - 1];
         switch (answer) {
+            .names => |pair| {
+                self.values[frame.base + frame.block.first() + frame.pc] =
+                    try self.store(.{ .names = pair });
+                frame.pc += 1;
+            },
             .value => |value| {
                 self.values[frame.base + frame.block.first() + frame.pc] = value;
                 frame.pc += 1;
@@ -520,7 +661,7 @@ pub const Guest = opaque {
         return switch (try self.state().pump(fuel, false)) {
             .paused => null,
             .returned => |bit| bit,
-            .request, .performed => unreachable,
+            .request, .performed, .observed => unreachable,
         };
     }
 
@@ -542,7 +683,55 @@ pub const Dialog = opaque {
     pub const Progress = union(enum) { paused, request: Request, returned: bool };
     pub const Attachment = enum(u128) { _ };
     pub const Receipt = struct { attachment: Attachment, block: usize, payload: bool };
-    pub const Event = union(enum) { paused, request: Request, returned: bool, performed: Receipt };
+    pub const Event = union(enum) {
+        paused,
+        request: Request,
+        returned: bool,
+        performed: Receipt,
+        observed: Observation,
+    };
+
+    pub const Atom = cut_types.Atom;
+    pub const Names = cut_types.Names;
+    pub const Observation = union(enum) {
+        unit,
+        bit: bool,
+        byte: u8,
+        name: Atom,
+        names: Names,
+        record: *const Record,
+    };
+    pub const Record = opaque {
+        fn row(self: *const Record) *const Row {
+            return @ptrCast(@alignCast(self));
+        }
+
+        fn owner(self: *const Record) *const Run {
+            return @ptrCast(@alignCast(self.row().owner.?));
+        }
+
+        pub fn product(self: *const Record) usize {
+            return self.row().product;
+        }
+
+        pub fn left(self: *const Record) Observation {
+            return self.owner().observation(self.row().left);
+        }
+
+        pub fn right(self: *const Record) Observation {
+            return self.owner().observation(self.row().right);
+        }
+    };
+
+    pub fn startNames(
+        alloc: Allocator,
+        program: *const Program,
+        input: Names,
+        bindings: []const Name,
+        capacity: Capacity,
+    ) !*Dialog {
+        return @ptrCast(try Run.create(alloc, program, program.entry(), input, bindings, capacity));
+    }
 
     fn state(self: *Dialog) *Run {
         return @ptrCast(@alignCast(self));
@@ -579,7 +768,7 @@ pub const Dialog = opaque {
             .paused => .paused,
             .returned => |bit| .{ .returned = bit },
             .request => |request| .{ .request = request },
-            .performed => unreachable,
+            .performed, .observed => unreachable,
         };
     }
 
@@ -633,6 +822,7 @@ pub const Dialog = opaque {
         value: bool,
         byte: u8,
         compute: bool,
+        names: Names,
 
         fn prepare(response: Reply, run: *const Run) !Run.Answer {
             const frame = run.frames[run.depth - 1];
@@ -646,6 +836,7 @@ pub const Dialog = opaque {
                 .byte => |byte| if (kind == .byte) .{
                     .value = .{ .byte = byte },
                 } else error.WrongSort,
+                .names => |pair| if (kind == .names) .{ .names = pair } else error.WrongSort,
                 .compute => |input| .{ .call = .{
                     .slot = request.computation orelse return error.NoComputation,
                     .input = input,
@@ -684,7 +875,8 @@ pub const Dialog = opaque {
             try run.match(request);
             const frame = run.frames[run.depth - 1];
             if (run.linear or !frame.block.body[frame.pc].request.repeatable) return error.OneShot;
-            std.debug.assert(run.forwarding.len >= run.locations + run.functions);
+            std.debug.assert(run.forwarding.len >= run.locations + run.functions + run.stored);
+            std.debug.assert(run.pending_records.len >= run.stored);
             if (fuel.* == 0) return null;
             run.phase = .{ .capturing = .{ .request = request } };
         }
@@ -784,7 +976,12 @@ pub const Dialog = opaque {
             };
             const index = target.installation orelse return error.NoSuccessor;
             const owner = source.frames[index];
-            const range = owner.block.body[owner.pc].handle.successors orelse
+            const op = owner.block.body[owner.pc];
+            if (op == .interpret) {
+                if (successor != 0) return error.NoSuccessor;
+                return .{ .owner = index, .clause = op.interpret.successor };
+            }
+            const range = op.handle.successors orelse
                 return error.NoSuccessor;
             if (successor >= range.count) return error.NoSuccessor;
             return .{ .owner = index, .clause = range.first + successor };
@@ -800,6 +997,9 @@ pub const Dialog = opaque {
             const source: *const Run = @ptrCast(@alignCast(self));
             const frame = source.frames[source.depth - 1];
             const width = frame.base + frame.block.first() + frame.block.body.len;
+            const extra: usize = @intFromBool(answer == .names);
+            if (capacity.records < source.stored or capacity.records - source.stored < extra)
+                return error.NoSpace;
             if (capacity.frames < source.depth or capacity.values < width or
                 capacity.closures < source.functions or capacity.cells < source.locations)
                 return error.NoSpace;

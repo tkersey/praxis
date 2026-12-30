@@ -191,7 +191,7 @@ fn runtimeFixture(binding: [32]u8, comptime substitute: bool) [if (substitute) 2
 
 test "literal operands retain their table types and the data writer reproduces the body" {
     const c = p.data.catalog;
-    const ids = .{ c.SignatureId, c.BlockId, c.ImportId, c.SlotId };
+    const ids = .{ c.SignatureId, c.BlockId, c.ImportId, c.SlotId, c.ProductId };
     inline for (ids, 0..) |Id, i| {
         try equal(32, @bitSizeOf(Id));
         inline for (ids, 0..) |Other, j| try testing.expect((Id == Other) == (i == j));
@@ -200,6 +200,9 @@ test "literal operands retain their table types and the data writer reproduces t
     try equal(c.SlotId, @FieldType(c.CallRequest, "payload"));
     try equal(?c.SlotId, @FieldType(c.CallRequest, "computation"));
     try equal(?c.BlockId, @FieldType(c.CallRequest, "nested"));
+    try equal(c.ProductId, @FieldType(c.CallPair, "product"));
+    try equal(c.SlotId, @FieldType(c.CallPair, "left"));
+    try equal(c.SlotId, @FieldType(c.CallPair, "right"));
     const input: d.Program = .{
         .signatures = &.{unary},
         .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
@@ -760,6 +763,7 @@ test "§10.2 inert table readers stop at their own boundaries and leave admissio
     };
     var rows = try wire.tables(header.rest, limits);
     try equal(c.BlockId, @TypeOf(rows.entry));
+    try fails(error.Malformed, rows.products.reader.product());
     try testing.expectEqualDeep(unary, try rows.signatures.reader.signature());
     try fails(error.Malformed, rows.signatures.reader.signature());
     try fails(error.Malformed, rows.replies.reader.reply());
@@ -889,7 +893,7 @@ test "§10.2 a matching envelope cannot excuse a malformed literal program" {
         .{ .at = 82, .value = 11, .failure = error.Malformed },
         .{ .at = 84, .value = 2, .failure = error.Malformed },
         .{ .at = 86, .value = 1, .failure = error.Malformed },
-        .{ .at = 120, .value = 1, .failure = error.Malformed },
+        .{ .at = 120, .value = 1, .failure = error.Unsupported },
         .{ .at = 136, .value = 0, .failure = error.Unsupported },
         .{ .at = 138, .value = 3, .failure = error.InvalidEntry },
         .{ .at = 140, .value = 2, .failure = error.Malformed },

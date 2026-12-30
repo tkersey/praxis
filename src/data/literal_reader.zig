@@ -88,6 +88,7 @@ pub const Reader = struct {
         return switch (try self.tag(catalog.CallReply)) {
             .bit => .bit,
             .byte => .byte,
+            .names => .names,
         };
     }
 
@@ -100,11 +101,36 @@ pub const Reader = struct {
             .byte_cell => .byte_cell,
             .function => .{ .function = @backingInt(try self.local(catalog.SignatureId)) },
             .binding => .{ .binding = @backingInt(try self.local(catalog.SignatureId)) },
+            .name => .name,
+            .names => .names,
+            .record => .{ .record = @backingInt(try self.local(catalog.ProductId)) },
+        };
+    }
+
+    pub fn product(self: *Reader) !d.Product {
+        return .{
+            .left = try self.sort(),
+            .right = try self.sort(),
         };
     }
 
     fn slot(self: *Reader) !d.Slot {
         return @backingInt(try self.local(catalog.SlotId));
+    }
+
+    // Copy scalar fields by name after the complete typed operand has been read.
+    fn named(self: *Reader, comptime kind: catalog.CallOp, comptime T: type) !d.Op {
+        const row = try self.operand(T);
+        const Payload = @FieldType(d.Op, @tagName(kind));
+        var payload: Payload = undefined;
+        inline for (@typeInfo(Payload).@"struct".field_names) |name| {
+            const value = @field(row, name);
+            @field(payload, name) = if (@typeInfo(@TypeOf(value)) == .@"enum")
+                @backingInt(value)
+            else
+                value;
+        }
+        return @unionInit(d.Op, @tagName(kind), payload);
     }
 
     pub fn op(self: *Reader) !d.Op {
@@ -115,16 +141,21 @@ pub const Reader = struct {
                 .value = try self.slot(),
                 .index = std.math.cast(u3, try self.int(u8)) orelse return error.Malformed,
             } },
-            inline .copy, .negate, .fresh, .read, .perform => |k| @unionInit(
+            inline .copy, .negate, .fresh, .read, .perform, .observe => |k| @unionInit(
                 d.Op,
                 @tagName(k),
                 try self.slot(),
             ),
-            inline .add_bytes, .both, .xor_bits, .write, .call => |k| @unionInit(
+            inline .add_bytes, .both, .xor_bits, .write, .call, .same_name => |k| @unionInit(
                 d.Op,
                 @tagName(k),
                 .{ try self.slot(), try self.slot() },
             ),
+            .require_true => .{ .require_true = try self.slot() },
+            .pick_name => try self.named(.pick_name, catalog.CallPickName),
+            .pair => try self.named(.pair, catalog.CallPair),
+            .project => try self.named(.project, catalog.CallProject),
+            .interpret => try self.named(.interpret, catalog.CallInterpret),
             .close => blk: {
                 const c = try self.operand(catalog.CallClose);
                 break :blk .{ .close = .{
@@ -211,6 +242,7 @@ pub fn header(bytes: []const u8, max_bytes: usize) !Header {
 }
 
 pub const Limits = struct {
+    products: usize = 0,
     signatures: usize,
     imports: usize,
     blocks: usize,
@@ -219,6 +251,7 @@ pub const Limits = struct {
 };
 
 pub const Tables = struct {
+    products: Table,
     signatures: Table,
     replies: Table,
     all_bit_replies: bool,
@@ -234,7 +267,10 @@ pub fn tables(rest: []const u8, limits: Limits) !Tables {
     try r.expect(u16, catalog.version);
     try r.expect(u16, catalog.open_profile);
     _ = try r.take(32);
-    try r.expect(u64, 0);
+    const product_count = try r.count(limits.products);
+    const product_start = r.rest;
+    for (0..product_count) |_| _ = try r.product();
+    const products = r.table(product_start, product_count);
     const sig_count = try r.count(limits.signatures);
     const signature_start = r.rest;
     for (0..sig_count) |_| _ = try r.signature();
@@ -262,6 +298,7 @@ pub fn tables(rest: []const u8, limits: Limits) !Tables {
     try r.expect(u64, 1);
     if (try r.local(catalog.BlockId) != entry or r.rest.len != 0) return error.Malformed;
     return .{
+        .products = products,
         .signatures = signatures,
         .replies = replies,
         .all_bit_replies = all_bits,

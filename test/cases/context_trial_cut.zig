@@ -893,7 +893,7 @@ test "SlotCursor preserves distant slot sorts past 192 ops during trial cut deco
     try fails(error.Malformed, Trial.decodeInert(alloc, program, bad, .{}));
 }
 
-test "materialize resets Graph counters on reuse and rejects forged removed-scope perform" {
+test "materialize resets Graph counters on reuse" {
     const program = try closureGraph(true);
     defer program.deinit();
     const guest = try Dialog.start(alloc, program, true, &names, .{});
@@ -915,14 +915,17 @@ test "materialize resets Graph counters on reuse and rejects forged removed-scop
         .values = &values,
         .closures = &closures,
         .cells = &.{},
+        .records = &.{},
         .depth = 99,
         .functions = 200,
         .locations = 50,
+        .stored = 17,
     };
     try tc.materialize(prepared, &graph, &shells);
     try equal(@as(usize, 1), graph.depth);
     try equal(@as(usize, 128), graph.functions);
     try equal(@as(usize, 0), graph.locations);
+    try equal(@as(usize, 0), graph.stored);
 }
 
 fn issueLasso() !*const Checked {
@@ -1320,4 +1323,275 @@ test "bindFrame rejects nested performs spoofing a retired non-offered initial c
         defer alloc.free(forged);
         try fails(error.Malformed, Trial.decodeInert(alloc, program, forged, .{}));
     }
+}
+
+test "E1 a bare recapture drops the previous successor" {
+    const program = try Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .close = .{ .block = 2 } },
+                .{ .close = .{ .block = 3 } },
+                .{ .interpret = .{
+                    .body = 1,
+                    .argument = 0,
+                    .clause = 2,
+                    .successor = 3,
+                    .on_return = 3,
+                    .on_successor = 3,
+                    .on_bare = 2,
+                } },
+            }, .result = 4 },
+            .{ .signature = 0, .body = &.{
+                .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+                .{ .request = .{ .site = 0, .payload = 1, .repeatable = true } },
+                .{ .request = .{ .site = 0, .payload = 2, .repeatable = true } },
+            }, .result = 3 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 0, .body = &.{.{ .negate = 0 }}, .result = 1 },
+        },
+    }, .{}, .{
+        .promise = "change interpretation twice",
+        .rules = "literal",
+        .observations = "return path",
+        .dependencies = "",
+    }, 4096);
+    defer program.deinit();
+    const original = try Dialog.start(alloc, program, true, &names, .{});
+    defer original.deinit();
+    var claims: Claims = .{};
+    const start = try original.capture(try claims.ask(original, true));
+    const next = try start.forkUnder(alloc, true, 0, .{});
+    defer next.deinit();
+    const selected = try next.capture(try claims.ask(next, true));
+    for ([_]bool{ false, true }) |bare| {
+        const branch = if (bare)
+            try selected.forkShallow(alloc, .{ .value = true }, .{})
+        else
+            try selected.fork(alloc, true, .{});
+        defer branch.deinit();
+        const held = try branch.capture(try claims.ask(branch, true));
+        const cut = try held.checkpoint(alloc, 4096);
+        defer cut.deinit();
+        const cold = try Trial.restore(alloc, program, cut.bytes, cut.point, .{});
+        defer cold.deinit();
+        for ([_]*const Trial{ held, cold.trial() }) |trial| {
+            const end = try trial.fork(alloc, true, .{});
+            defer end.deinit();
+            var fuel: usize = 64;
+            try equal(Dialog.Progress{ .returned = bare }, try end.pump(&fuel));
+        }
+    }
+}
+
+fn issueInterpretNested() !*const Checked {
+    const S = p.data.context.calls.Signature;
+    const req_sig = S{ .input = .bit, .output = .bit, .requests = true };
+    const both_sig = S{ .input = .bit, .output = .bit, .requests = true, .performs = true };
+    return Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{ req_sig, both_sig },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .close = .{ .block = 6 } },
+                .{ .handle = .{ .body = 1, .argument = 0, .clause = 2 } },
+            }, .result = 3 },
+            .{ .signature = 1, .body = &.{
+                .{ .close = .{ .block = 2 } },
+                .{ .close = .{ .block = 3 } },
+                .{ .close = .{ .block = 5 } },
+                .{ .close = .{ .block = 6 } },
+                .{ .interpret = .{
+                    .body = 1,
+                    .argument = 0,
+                    .clause = 2,
+                    .successor = 3,
+                    .on_return = 4,
+                    .on_bare = 4,
+                    .on_successor = 4,
+                } },
+            }, .result = 5 },
+            .{ .signature = 1, .body = &.{.{ .perform = 0 }}, .result = 1 },
+            .{ .signature = 1, .body = &.{
+                .{ .close = .{ .block = 4 } },
+                .{ .request = .{
+                    .site = 0,
+                    .payload = 0,
+                    .repeatable = true,
+                    .successor_target = .performer,
+                    .computation = 1,
+                } },
+            }, .result = 2 },
+            .{ .signature = 1, .body = &.{
+                .{ .perform = 0 },
+                .{ .request = .{ .site = 0, .payload = 1, .repeatable = true } },
+            }, .result = 2 },
+            .{ .signature = 1, .body = &.{
+                .{ .close = .{ .block = 7 } },
+                .{ .request = .{
+                    .site = 0,
+                    .payload = 0,
+                    .repeatable = true,
+                    .successor_target = .performer,
+                    .computation = 1,
+                } },
+            }, .result = 2 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 1, .body = &.{
+                .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+                .{ .request = .{ .site = 0, .payload = 1, .repeatable = true } },
+            }, .result = 2 },
+        },
+    }, .{}, .{
+        .promise = "nested perform under bare interpret",
+        .rules = "literal",
+        .observations = "return",
+        .dependencies = "",
+    }, 4096);
+}
+
+test "interpret allows nested successor perform across bare shallow recapture" {
+    const nested = try issueInterpretNested();
+    defer nested.deinit();
+    var fuel: usize = 64;
+    const g2 = try Dialog.start(alloc, nested, true, &names, .{});
+    defer g2.deinit();
+    try equal(@as(usize, 3), (try g2.pumpObserved(&fuel)).performed.block);
+    const t1 = try g2.capture((try g2.pump(&fuel)).request);
+    const b1 = try t1.forkWith(alloc, true, 0, .{});
+    defer b1.deinit();
+    fuel = 64;
+    try equal(@as(usize, 5), (try b1.pumpObserved(&fuel)).performed.block);
+    const t2 = try b1.capture((try b1.pump(&fuel)).request);
+    const b2 = try t2.forkWith(alloc, true, 0, .{});
+    defer b2.deinit();
+    fuel = 64;
+    const t3 = try b2.capture((try b2.pump(&fuel)).request);
+    const b3 = try t3.forkShallow(alloc, .{ .value = true }, .{});
+    defer b3.deinit();
+    fuel = 64;
+    const t4 = try b3.capture((try b3.pump(&fuel)).request);
+    const cut = try t4.checkpoint(alloc, 4096);
+    defer cut.deinit();
+    const cold = try Trial.restore(alloc, nested, cut.bytes, cut.point, .{});
+    defer cold.deinit();
+    const end = try cold.trial().fork(alloc, true, .{});
+    defer end.deinit();
+    fuel = 64;
+    const next_req = (try end.pump(&fuel)).request;
+    try std.testing.expect(try end.reply(next_req, true, &fuel));
+    try equal(Dialog.Progress{ .returned = true }, try end.pump(&fuel));
+}
+
+fn forgeInterpretConvertingPerform(program: *const Checked) ![]u8 {
+    const runtime = program.runtime().?.identity;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+    try buf.writer.splatByteAll(0, wire.header_size);
+    const w = wire.Writer{ .out = &buf.writer };
+    try w.prefix(runtime.binding, runtime.digest, 0, &names, 7, 0, 2, 4);
+    try w.frameHeader(0, 2, .{ .handle = .{
+        .owner = null,
+        .clause = @fromBackingInt(2),
+        .attachment = 1,
+    } }, 3);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 1 });
+    try w.value(.{ .function = 2 });
+    try w.frameHeader(1, 4, .{ .interpret = .{
+        .owner = 0,
+        .clause = @fromBackingInt(2),
+        .attachment = 2,
+        .route = .deep,
+        .converting = true,
+    } }, 5);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 3 });
+    try w.value(.{ .function = 4 });
+    try w.value(.{ .function = 5 });
+    try w.value(.{ .function = 6 });
+    try w.frameHeader(2, 0, .{ .perform = .{ .live = true, .owner = 1, .entered = null } }, 1);
+    try w.value(.{ .bit = true });
+    try w.frameHeader(3, 1, .{ .plain = .{ .owner = 0 } }, 2);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 6 });
+    for ([_]struct { sig: usize, blk: usize }{
+        .{ .sig = 1, .blk = 1 },
+        .{ .sig = 0, .blk = 6 },
+        .{ .sig = 1, .blk = 2 },
+        .{ .sig = 1, .blk = 3 },
+        .{ .sig = 1, .blk = 5 },
+        .{ .sig = 0, .blk = 6 },
+    }) |c| try w.closureHeader(c.sig, c.blk, false);
+    try w.tail(0, true);
+    const forged = try buf.toOwnedSlice();
+    forged[0..16].* = p.data.envelope.prefix(.guest_cut, forged.len - wire.header_size);
+    seal(forged);
+    return forged;
+}
+
+test "interpret rejects forged converting perform, bad route tag, and missing runtime" {
+    const plain = try Checked.admit(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{.{
+            .signature = 0,
+            .body = &.{.{ .request = .{ .site = 0, .payload = 0, .repeatable = true } }},
+            .result = 1,
+        }},
+    }, .{});
+    defer plain.deinit();
+    const guest = try Dialog.start(alloc, plain, true, &names, .{});
+    defer guest.deinit();
+    var fuel: usize = 8;
+    const trial = try guest.capture((try guest.pump(&fuel)).request);
+    try fails(error.NoRuntime, trial.checkpoint(alloc, 4096));
+
+    const program = try issueInterpretNested();
+    defer program.deinit();
+    const forged = try forgeInterpretConvertingPerform(program);
+    defer alloc.free(forged);
+    try fails(error.Malformed, Trial.decodeInert(alloc, program, forged, .{}));
+    try fails(error.NoRuntime, Trial.decodeInert(alloc, plain, forged, .{}));
+    const route_off = std.mem.indexOf(
+        u8,
+        forged,
+        &.{ 4, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1 },
+    ) orelse return error.MissingInterpretFrame;
+    forged[route_off + 19] = 9;
+    seal(forged);
+    try fails(error.Unsupported, Trial.decodeInert(alloc, program, forged, .{}));
+}
+
+test "nested child trials require their parent before checkpointing" {
+    const program = try Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .request = .{ .site = 0, .payload = 0, .nested = 1 } },
+            }, .result = 1 },
+            .{ .signature = 0, .body = &.{
+                .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+            }, .result = 1 },
+        },
+    }, .{}, .{
+        .promise = "nested child checkpoint guard",
+        .rules = "literal",
+        .observations = "return",
+        .dependencies = "",
+    }, 4096);
+    defer program.deinit();
+    const parent = try Dialog.start(alloc, program, true, &names, .{});
+    defer parent.deinit();
+    var fuel: usize = 8;
+    const req = (try parent.pump(&fuel)).request;
+    const child = try parent.beginNested(req, alloc, .{});
+    defer child.deinit();
+    const child_req = (try child.pump(&fuel)).request;
+    const child_trial = try child.capture(child_req);
+    try fails(error.ParentRequired, child_trial.checkpoint(alloc, 4096));
 }

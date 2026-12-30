@@ -18,6 +18,13 @@ pub const Dispatch = union(catalog.TrialDispatch) {
     plain: struct { owner: ?u32 },
     handle: struct { owner: ?u32, clause: catalog.SlotId, attachment: u64 },
     perform: struct { live: bool, owner: u32, entered: ?catalog.SlotId },
+    interpret: struct {
+        owner: ?u32,
+        clause: catalog.SlotId,
+        attachment: u64,
+        route: catalog.TrialRoute,
+        converting: bool,
+    },
 };
 
 pub const FrameHeader = struct {
@@ -33,6 +40,9 @@ pub const WireValue = union(catalog.TrialValue) {
     byte: u8,
     cell: u32,
     function: u32,
+    name: u32,
+    names: u32,
+    record: u32,
 };
 
 pub const NodeHeader = struct {
@@ -70,6 +80,7 @@ pub const Parsed = struct {
     nodes: Table,
     closures: usize,
     cells: usize,
+    records: usize,
     pending_site: catalog.ImportId,
     pending_payload: bool,
 };
@@ -150,6 +161,14 @@ pub const Writer = struct {
                 try self.out.writeByte(@intFromBool(p.entered != null));
                 if (p.entered) |slot| try self.out.writeInt(u32, @backingInt(slot), .little);
             },
+            .interpret => |h| {
+                try self.out.writeByte(@intFromBool(h.owner != null));
+                if (h.owner) |owner| try self.out.writeInt(u32, owner, .little);
+                try self.out.writeInt(u32, @backingInt(h.clause), .little);
+                try self.out.writeInt(u64, h.attachment, .little);
+                try self.tag(catalog.TrialRoute, h.route);
+                try self.out.writeByte(@intFromBool(h.converting));
+            },
         }
         try self.out.writeInt(u64, slot_count, .little);
     }
@@ -160,7 +179,9 @@ pub const Writer = struct {
             .unit => {},
             .bit => |b| try self.out.writeByte(@intFromBool(b)),
             .byte => |b| try self.out.writeByte(b),
-            .cell, .function => |id| try self.out.writeInt(u32, id, .little),
+            .cell, .function, .name, .names, .record => |id| {
+                try self.out.writeInt(u32, id, .little);
+            },
         }
     }
 
@@ -173,6 +194,21 @@ pub const Writer = struct {
     pub fn cellHeader(self: Writer, sort: catalog.CallSort) !void {
         try self.node(.cell, @backingInt(sort));
         try self.tag(catalog.TrialAccess, .local);
+    }
+
+    pub fn nameNode(self: Writer, atom: u64) !void {
+        try self.node(.name, @backingInt(catalog.CallSort.name));
+        try self.out.writeInt(u64, atom, .little);
+    }
+
+    pub fn namesNode(self: Writer, x: u64, y: u64) !void {
+        try self.node(.names, @backingInt(catalog.CallSort.names));
+        try self.out.writeInt(u64, x, .little);
+        try self.out.writeInt(u64, y, .little);
+    }
+
+    pub fn recordHeader(self: Writer, product: usize) !void {
+        try self.node(.record, product);
     }
 
     pub fn tail(self: Writer, site: usize, payload: bool) !void {
@@ -239,6 +275,9 @@ pub const Reader = struct {
             .byte => .{ .byte = try self.int(u8) },
             .cell => .{ .cell = try self.int(u32) },
             .function => .{ .function = try self.int(u32) },
+            .name => .{ .name = try self.int(u32) },
+            .names => .{ .names = try self.int(u32) },
+            .record => .{ .record = try self.int(u32) },
         };
     }
 
@@ -256,6 +295,13 @@ pub const Reader = struct {
                 .live = try self.flag(),
                 .owner = try self.int(u32),
                 .entered = if (try self.flag()) try self.local(catalog.SlotId) else null,
+            } },
+            .interpret => .{ .interpret = .{
+                .owner = try self.optionalU32(),
+                .clause = try self.local(catalog.SlotId),
+                .attachment = try self.int(u64),
+                .route = try self.tag(catalog.TrialRoute),
+                .converting = try self.flag(),
             } },
         };
         return .{
@@ -275,6 +321,10 @@ pub const Reader = struct {
 
     pub fn cellAccess(self: *Reader) !catalog.TrialAccess {
         return self.tag(catalog.TrialAccess);
+    }
+
+    pub fn atom(self: *Reader) !u64 {
+        return self.int(u64);
     }
 
     fn table(self: Reader, start: []const u8, len: usize) Table {
@@ -314,12 +364,13 @@ fn scanFrames(r: *Reader, frame_count: usize, value_limit: usize) !Table {
     return r.table(start, frame_count);
 }
 
-const NodeScan = struct { table: Table, closures: usize, cells: usize };
+const NodeScan = struct { table: Table, closures: usize, cells: usize, records: usize };
 
 fn scanNodes(r: *Reader, heap_nodes: usize) !NodeScan {
     const start = r.rest;
     var closures: usize = 0;
     var cells: usize = 0;
+    var records: usize = 0;
     for (0..heap_nodes) |_| {
         const hdr = try r.nodeHeader();
         switch (hdr.kind) {
@@ -334,10 +385,31 @@ fn scanNodes(r: *Reader, heap_nodes: usize) !NodeScan {
                 _ = try r.cellAccess();
                 _ = try r.value();
             },
+            .name => {
+                if (hdr.type_index != @backingInt(catalog.CallSort.name)) return error.Malformed;
+                records += 1;
+                _ = try r.atom();
+            },
+            .names => {
+                if (hdr.type_index != @backingInt(catalog.CallSort.names)) return error.Malformed;
+                records += 1;
+                _ = try r.atom();
+                _ = try r.atom();
+            },
+            .record => {
+                records += 1;
+                _ = try r.value();
+                _ = try r.value();
+            },
         }
     }
-    std.debug.assert(closures + cells == heap_nodes);
-    return .{ .table = r.table(start, heap_nodes), .closures = closures, .cells = cells };
+    std.debug.assert(closures + cells + records == heap_nodes);
+    return .{
+        .table = r.table(start, heap_nodes),
+        .closures = closures,
+        .cells = cells,
+        .records = records,
+    };
 }
 
 /// Parse the remainder of a profile-2 guest cut to exact EOF without program
@@ -381,6 +453,7 @@ pub fn parse(rest: []const u8, limits: Limits) !Parsed {
         .nodes = nodes.table,
         .closures = nodes.closures,
         .cells = nodes.cells,
+        .records = nodes.records,
         .pending_site = pending_site,
         .pending_payload = pending_payload,
     };

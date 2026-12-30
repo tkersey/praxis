@@ -449,13 +449,8 @@ fn registerCaseSuites(
     audit: AuditSetup,
     groups: [7]*Build.Step,
 ) void {
-    const kernel = groups[0];
-    const boundary = groups[1];
-    const strategy = groups[2];
-    const stream = groups[3];
-    const protocol = groups[4];
-    const lineage = groups[5];
-    const context = groups[6];
+    const kernel, const boundary, const strategy, const stream = groups[0..4].*;
+    const protocol, const lineage, const context = groups[4..].*;
     const Suite = struct { *Build.Step, []const u8 };
     const suites = [_]Suite{
         .{ kernel, "finite" },
@@ -500,6 +495,9 @@ fn registerCaseSuites(
         .{ context, "context_byte" },
         .{ context, "context_linear" },
         .{ context, "context_nested" },
+        .{ context, "context_names" },
+        .{ context, "context_records" },
+        .{ context, "context_record_capture" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {
