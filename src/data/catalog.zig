@@ -233,3 +233,35 @@ pub const Action = union(enum) {
         };
     }
 };
+
+pub const TrialPhase = enum(u16) { captured = 1 };
+pub const TrialNode = enum(u16) { continuation = 1, closure = 2, cell = 3 };
+pub const TrialDispatch = enum(u16) { plain = 1, handle = 2, perform = 3 };
+pub const TrialValue = enum(u16) { unit = 1, bit = 2, byte = 3, cell = 4, function = 5 };
+pub const TrialAccess = enum(u16) { local = 1 };
+pub const trial_cut = .{
+    "profile:u16",
+    "binding:[32]u8",
+    "runtime:(kind:u16,version:u16,profile:u16,digest:[32]u8)",
+    "entry:u32",
+    "phase:TrialPhase",
+    "body:CallBody",
+    "contract_version:u16",
+    "public_budget:empty_vec",
+    "imports:vec([16]u8)",
+    "root:(TrialNode,index:u32)",
+    "nodes:vec(kind:TrialNode,type:u32,payload)",
+    "pending:(site:u32,payload:bool)",
+    "evidence:empty_vec",
+    "duties:empty_vec",
+    "semantic_work:empty_vec",
+};
+pub const trial_continuation = .{
+    "installations:u64",
+    "frames:vec(block:u32,pc:u32,dispatch:TrialDispatch,slots:vec(TrialValue))",
+    "dispatch:plain=(owner:?u32)",
+    "dispatch:handle=(owner:?u32,clause:u32,id:u64)",
+    "dispatch:perform=(live:bool,original_owner:u32,entered_clause:?u32)",
+};
+pub const trial_closure = .{ "block:u32", "capture:?TrialValue" };
+pub const trial_cell = .{ "access:TrialAccess", "contents:TrialValue" };

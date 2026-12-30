@@ -1,6 +1,7 @@
 const std = @import("std");
 const p = @import("praxis");
 const Dialog = p.run.context.Dialog;
+const Checked = p.check.context.CheckedProgram;
 const alloc = std.testing.allocator;
 const equal = std.testing.expectEqual;
 const expect = std.testing.expect;
@@ -25,6 +26,7 @@ const Trace = struct {
     count: usize = 0,
     receivers: [choices.len * 8 * 2 + 3]Dialog.Attachment = undefined,
     performed: usize = 0,
+    prior_yield: ?Dialog.Request = null,
 
     fn dispatch(self: *Trace, guest: *Dialog, block: usize, state: bool) !void {
         var fuel: usize = 128;
@@ -45,6 +47,7 @@ const Trace = struct {
         const r = next.request;
         try equal(names[site], r.name);
         try equal(payload, r.payload);
+        try expect(r.reply_kind == .bit and !r.nested);
         for (self.seen[0..self.count]) |prior| try expect(prior != r.occurrence);
         self.seen[self.count] = r.occurrence;
         self.count += 1;
@@ -54,7 +57,31 @@ const Trace = struct {
     fn answer(self: *Trace, guest: *Dialog, site: usize, payload: bool, bit: bool) !void {
         const r = try self.take(guest, site, payload);
         var fuel: usize = 1;
+        if (site == 2) {
+            if (self.prior_yield) |stale| {
+                try std.testing.expectError(error.WrongRequest, guest.reply(stale, bit, &fuel));
+                try equal(1, fuel);
+            }
+            self.prior_yield = r;
+        }
         try expect(try guest.reply(r, bit, &fuel));
+    }
+
+    fn invoke(
+        self: *Trace,
+        trial: *const Dialog.Trial,
+        unavailable: usize,
+        receiver: usize,
+        state: bool,
+    ) !void {
+        const guest = try trial.forkUnder(alloc, true, receiver, .{});
+        defer guest.deinit();
+        const route = choices[unavailable][receiver][@intFromBool(state)];
+        try self.answer(guest, 2, true, state);
+        try self.dispatch(guest, 3 + receiver, state);
+        try self.answer(guest, 3 + receiver, state, receiver == unavailable);
+        try self.answer(guest, 5, route == .z, false);
+        try finish(guest, route == .y);
     }
 };
 
@@ -79,42 +106,52 @@ const start_request = p.data.context.calls.Block{
     .result = 4,
 };
 
-fn example() !*const p.check.context.CheckedProgram {
-    return p.check.context.CheckedProgram.admit(alloc, .{
+const route_entry = p.data.context.calls.Block{
+    .signature = 0,
+    .body = &.{
+        .{ .request = .{ .site = 0, .payload = 0 } }, // prefix
+        .{ .fresh = 1 },
+        .{ .fresh = 0 },
+        .{ .close = .{ .block = 1, .capture = 2 } },
+        .{ .close = .{ .block = 2, .capture = 3 } },
+        .{ .close = .{ .block = 3 } },
+        .{ .close = .{ .block = 4 } },
+        .{
+            .handle = .{
+                .body = 4,
+                .argument = 1,
+                .clause = 5,
+                .successors = .{ .first = 6, .count = 2 },
+            },
+        },
+        .{ .read = 2 },
+        .{ .xor_bits = .{ 8, 9 } },
+        .{ .negate = 10 },
+    },
+    .result = 11,
+};
+
+fn example() p.data.context.calls.Program {
+    return .{
         .operations = names.len,
         .signatures = &.{
             .{ .input = .bit, .output = .bit, .requests = true },
             .{ .input = .bit, .output = .bit, .requests = true, .performs = true },
         },
         .blocks = &.{
-            .{
-                .signature = 0,
-                .body = &.{
-                    .{ .request = .{ .site = 0, .payload = 0 } }, // prefix
-                    .{ .fresh = 0 },
-                    .{ .close = .{ .block = 1 } },
-                    .{ .close = .{ .block = 2, .capture = 2 } },
-                    .{ .close = .{ .block = 3 } },
-                    .{ .close = .{ .block = 4 } },
-                    .{
-                        .handle = .{
-                            .body = 3,
-                            .argument = 1,
-                            .clause = 4,
-                            .successors = .{ .first = 5, .count = 2 },
-                        },
-                    },
-                },
-                .result = 7,
-            },
+            route_entry,
             .{
                 .signature = 1,
+                .capture = .cell,
                 .body = &.{
                     .{ .perform = 0 }, // start
-                    .{ .request = .{ .site = 2, .payload = 1 } }, // yield(go) supplies state
-                    .{ .perform = 2 }, // propose(state)
+                    .{ .read = 1 },
+                    .{ .xor_bits = .{ 2, 3 } },
+                    .{ .write = .{ 1, 4 } },
+                    .{ .request = .{ .site = 2, .payload = 4 } }, // yield(go) supplies state
+                    .{ .perform = 6 }, // propose(state)
                 },
-                .result = 3,
+                .result = 7,
             },
             .{
                 .signature = 0,
@@ -146,11 +183,11 @@ fn example() !*const p.check.context.CheckedProgram {
             },
             start_request,
         },
-    }, .{});
+    };
 }
 
 test "E1 in memory: HX and HY choose routes after the same captured start" {
-    const program = try example();
+    const program = try Checked.admit(alloc, example(), .{});
     defer program.deinit();
     const original = try Dialog.start(alloc, program, true, &names, .{});
     defer original.deinit();
@@ -160,20 +197,13 @@ test "E1 in memory: HX and HY choose routes after the same captured start" {
     const trial = try original.capture(try trace.take(original, 1, false));
     try std.testing.expectError(error.NoSuccessor, trial.forkUnder(alloc, true, 2, .{}));
 
-    for (choices, 0..) |world, unavailable| {
+    for (0..choices.len) |unavailable| {
         for (0..8) |bits| {
             const first = bits & 1;
             const order = [_]usize{ first, 1 - first };
             const states = [_]bool{ bits & 2 != 0, bits & 4 != 0 };
             for (order, states) |receiver, state| {
-                const guest = try trial.forkUnder(alloc, true, receiver, .{});
-                defer guest.deinit();
-                const route = world[receiver][@intFromBool(state)];
-                try trace.answer(guest, 2, true, state);
-                try trace.dispatch(guest, 3 + receiver, state);
-                try trace.answer(guest, 3 + receiver, state, receiver == unavailable);
-                try trace.answer(guest, 5, route == .z, false);
-                try finish(guest, route == .y);
+                try trace.invoke(trial, unavailable, receiver, state);
             }
         }
     }
@@ -187,6 +217,157 @@ test "E1 in memory: HX and HY choose routes after the same captured start" {
     }
     try equal(trace.seen.len, trace.count);
     try equal(trace.receivers.len, trace.performed);
+}
+
+fn unchanged(trial: *const Dialog.Trial, expected: []const u8) !void {
+    const current = try trial.checkpoint(alloc, expected.len);
+    defer current.deinit();
+    try std.testing.expectEqualSlices(u8, expected, current.bytes);
+}
+
+fn issue(a: std.mem.Allocator, limit: usize) !*const Checked {
+    return Checked.issueRuntime(a, example(), .{}, .{
+        .promise = "E1 private multi-shot",
+        .rules = "literal",
+        .observations = "route and receiving attachment",
+        .dependencies = "",
+    }, limit);
+}
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 2) return error.ExpectedOutputPath;
+    const program = try issue(init.gpa, 4096);
+    defer program.deinit();
+    const runtime = program.runtime() orelse return error.MissingRuntime;
+    const original = try Dialog.start(init.gpa, program, true, &names, .{});
+    defer original.deinit();
+    var trace: Trace = .{};
+    try trace.answer(original, 0, true, false);
+    try trace.dispatch(original, 2, false);
+    const trial = try original.capture(try trace.take(original, 1, false));
+    const snapshot = try trial.checkpoint(init.gpa, 4096);
+    defer snapshot.deinit();
+    var output = try std.Io.Dir.cwd().createFileAtomic(init.io, args[1], .{ .replace = true });
+    defer output.deinit(init.io);
+    try output.file.writeStreamingAll(init.io, runtime.bytes);
+    try output.file.writeStreamingAll(init.io, snapshot.bytes);
+    try output.replace(init.io);
+}
+
+test "E1 graph schedules retain both choices across a cold restore between invocations" {
+    for (0..choices.len) |unavailable| {
+        for (0..16) |bits| {
+            const first = bits & 1;
+            const a = bits & 2 != 0;
+            const b = bits & 4 != 0;
+            var trace: Trace = .{};
+            var code: [4096]u8 = undefined;
+            var cut: [4096]u8 = undefined;
+            const saved = cold: {
+                const program = try issue(alloc, code.len);
+                defer program.deinit();
+                const original = try Dialog.start(alloc, program, true, &names, .{});
+                defer original.deinit();
+                try trace.answer(original, 0, true, false);
+                try trace.dispatch(original, 2, false);
+                const trial = try original.capture(try trace.take(original, 1, false));
+                const snapshot = try trial.checkpoint(alloc, cut.len);
+                defer snapshot.deinit();
+                const bytes = cut[0..snapshot.bytes.len];
+                @memcpy(bytes, snapshot.bytes);
+                try trace.invoke(trial, unavailable, first, a);
+                try unchanged(trial, bytes);
+                if (bits & 8 == 0) {
+                    try trace.invoke(trial, unavailable, 1 - first, b);
+                    try unchanged(trial, bytes);
+                    continue;
+                }
+                const image = program.runtime().?;
+                const runtime = code[0..image.bytes.len];
+                @memcpy(runtime, image.bytes);
+                break :cold .{
+                    .runtime = runtime,
+                    .identity = image.identity,
+                    .bytes = bytes,
+                    .point = snapshot.point,
+                };
+            };
+            const next = try p.check.context.admit(alloc, saved.runtime, saved.identity, .{});
+            defer next.deinit();
+            const input = code[0..saved.bytes.len];
+            @memcpy(input, saved.bytes);
+            const restored = try Dialog.Trial.restore(alloc, next, input, saved.point, .{});
+            defer restored.deinit();
+            @memset(&code, 0);
+            try unchanged(restored.trial(), saved.bytes);
+            try trace.invoke(restored.trial(), unavailable, 1 - first, b);
+            try unchanged(restored.trial(), saved.bytes);
+        }
+    }
+}
+
+test "body and return captures restore when the alternative path reaches a cycle" {
+    const branch: p.data.context.calls.Block = .{
+        .signature = 0,
+        .body = &.{},
+        .result = 0,
+        .branch = .{ .when = 0, .target = 4 },
+    };
+    for ([_]bool{ false, true }) |shallow| {
+        const program = try Checked.issueRuntime(alloc, .{
+            .operations = 1,
+            .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+            .blocks = &.{
+                .{ .signature = 0, .body = &.{
+                    .{ .close = .{ .block = if (shallow) 1 else 3 } },
+                    .{ .close = .{ .block = 2 } },
+                    .{ .close = .{ .block = if (shallow) 3 else 1 } },
+                    .{ .handle = .{
+                        .body = 1,
+                        .argument = 0,
+                        .clause = 2,
+                        .on_return = 3,
+                        .allow_shallow = true,
+                    } },
+                }, .result = 4 },
+                .{ .signature = 0, .body = &.{
+                    .{ .request = .{ .site = 0, .payload = 0 } },
+                    .{ .request = .{ .site = 0, .payload = 1, .repeatable = true } },
+                }, .result = 2 },
+                .{ .signature = 0, .body = &.{}, .result = 0 },
+                branch,
+                branch,
+            },
+        }, .{}, .{
+            .promise = "private body and return captures",
+            .rules = "literal",
+            .observations = "body result",
+            .dependencies = "",
+        }, 4096);
+        defer program.deinit();
+        const guest = try Dialog.start(alloc, program, false, names[0..1], .{});
+        defer guest.deinit();
+        var trace: Trace = .{};
+        const first = try trace.take(guest, 0, false);
+        var fuel: usize = 1;
+        try expect(if (shallow)
+            try guest.replyShallow(first, .{ .value = true }, &fuel)
+        else
+            try guest.reply(first, true, &fuel));
+        const trial = try guest.capture(try trace.take(guest, 0, true));
+        const saved = try trial.checkpoint(alloc, 4096);
+        defer saved.deinit();
+        const warm = try trial.fork(alloc, true, .{});
+        defer warm.deinit();
+        try finish(warm, true);
+        const restored = try Dialog.Trial.restore(alloc, program, saved.bytes, saved.point, .{});
+        defer restored.deinit();
+        try unchanged(restored.trial(), saved.bytes);
+        const cold = try restored.trial().fork(alloc, true, .{});
+        defer cold.deinit();
+        try finish(cold, true);
+    }
 }
 
 test "one attachment per installation even with the same clause and frame depth" {

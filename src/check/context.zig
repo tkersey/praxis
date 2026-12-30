@@ -6,6 +6,7 @@ const Sort = d.Sort;
 const literal = @import("guest_source.zig");
 const decode = @import("guest_decode.zig");
 const Identity = @import("root.zig").Identity;
+pub const trial_cut = @import("trial_cut.zig");
 
 const Fixed = std.heap.FixedBufferAllocator;
 const Arena = std.heap.ArenaAllocator;
@@ -231,9 +232,63 @@ pub const CheckedProgram = opaque {
         return if (index < blocks.len) blocks[index] else null;
     }
 
+    pub fn blockCount(self: *const CheckedProgram) usize {
+        return self.storage().blocks.len;
+    }
+
     pub fn signature(self: *const CheckedProgram, index: usize) ?d.Signature {
         const signatures = self.storage().signatures;
         return if (index < signatures.len) signatures[index] else null;
+    }
+
+    pub const SlotCursor = struct {
+        slots: Slots,
+        sig: d.Signature,
+        next_slot: usize = 0,
+
+        pub fn next(self: *SlotCursor) !Sort {
+            const first = self.slots.block.first();
+            const i = self.next_slot;
+            self.next_slot += 1;
+            if (i < first) {
+                return if (i == 0) self.sig.input else self.slots.block.capture.?;
+            }
+            const op = self.slots.block.body.take();
+            const sort = try infer(self.slots.program, &self.slots, op, self.sig);
+            self.slots.append(sort);
+            return sort;
+        }
+    };
+
+    fn asDecodeProgram(self: *const CheckedProgram) decode.Program {
+        const owner = self.storage();
+        return decode.Program.from(.{
+            .blocks = owner.blocks,
+            .entry = owner.entry,
+            .operations = if (owner.replies == null) owner.import_count else 0,
+            .replies = if (owner.replies) |p| p[0..owner.import_count] else &.{},
+            .signatures = owner.signatures,
+        });
+    }
+
+    pub fn slotCursor(self: *const CheckedProgram, block_index: usize) ?SlotCursor {
+        const b = self.block(block_index) orelse return null;
+        const input = self.asDecodeProgram();
+        const sig = input.signatures.at(b.signature);
+        return .{ .slots = Slots.init(input, .from(b), sig.input, null), .sig = sig };
+    }
+
+    pub fn slotSorts(self: *const CheckedProgram, block_index: usize, dest: []Sort) !void {
+        const b = self.block(block_index) orelse return error.InvalidTarget;
+        if (dest.len != b.first() + b.body.len) return error.WrongWidth;
+        const input = self.asDecodeProgram();
+        const sig = input.signatures.at(b.signature);
+        var cursor: SlotCursor = .{
+            .slots = Slots.init(input, .from(b), sig.input, dest),
+            .sig = sig,
+            .next_slot = b.first(),
+        };
+        for (0..b.body.len) |_| _ = try cursor.next();
     }
 
     pub fn admit(alloc: Allocator, source: d.Program, limits: Limits) !*const CheckedProgram {
@@ -381,7 +436,7 @@ pub const CheckedProgram = opaque {
         for (0..blocks.len) |_| {
             const b = blocks.take();
             const sig = source.signatures.at(b.signature);
-            var slots = Slots.init(source, b, sig.input);
+            var slots = Slots.init(source, b, sig.input, null);
             var body = b.body;
             for (0..body.len) |_| {
                 const op = body.take();
@@ -426,14 +481,16 @@ const Slots = struct {
     program: decode.Program,
     block: decode.Block,
     len: usize = 0,
+    output: ?[]Sort,
     distant_kind: ?d.ReplyKind = null,
     mixed: bool = false,
+    older_ready: bool = false,
     walk_left: usize = std.math.maxInt(usize),
     recent: [192]Sort = undefined,
-    older: [64]?struct { slot: usize, sort: Sort } = @splat(null),
+    older: [64]?struct { slot: usize, sort: Sort } = undefined,
 
-    fn init(source: decode.Program, block: decode.Block, input: Sort) Slots {
-        var slots: Slots = .{ .program = source, .block = block };
+    fn init(source: decode.Program, block: decode.Block, input: Sort, dest: ?[]Sort) Slots {
+        var slots: Slots = .{ .program = source, .block = block, .output = dest };
         slots.append(input);
         if (block.capture) |sort| slots.append(sort);
         return slots;
@@ -444,12 +501,15 @@ const Slots = struct {
     }
 
     fn append(self: *Slots, sort: Sort) void {
+        if (self.output) |out| out[self.len] = sort;
         self.recent[self.len % self.recent.len] = sort;
         self.len += 1;
     }
 
     fn cached(self: *const Slots, i: usize) ?Sort {
+        if (self.output) |out| return out[i];
         if (self.len - i <= self.recent.len) return self.recent[i % self.recent.len];
+        if (!self.older_ready) return null;
         const hit = self.older[i % self.older.len] orelse return null;
         return if (hit.slot == i) hit.sort else null;
     }
@@ -517,6 +577,10 @@ fn at(slots: *Slots, i: usize) !Sort {
     if (i >= slots.len) return error.InvalidSlot;
     if (slots.cached(i)) |known| return known;
     const sort = try slots.earlier(i);
+    if (!slots.older_ready) {
+        @memset(&slots.older, null);
+        slots.older_ready = true;
+    }
     slots.older[i % slots.older.len] = .{ .slot = i, .sort = sort };
     return sort;
 }
@@ -709,7 +773,7 @@ const Prefix = struct { end: usize = 0, kind: ?d.ReplyKind = null };
 fn checkOffers(source: decode.Program, slots: *Slots, caller: d.Signature) !void {
     var prefix: Prefix = .{};
     const replay_cost = std.math.maxInt(usize) - slots.walk_left;
-    var owners = Slots.init(source, slots.block, caller.input);
+    var owners = Slots.init(source, slots.block, caller.input, null);
     slots.walk_left = slots.len;
     var body = slots.block.body;
     for (0..body.len) |offset| {
@@ -783,7 +847,7 @@ fn checkOwners(
 ) !void {
     const source = slots.program;
     for ([_]bool{ false, true }) |replay| {
-        var owners = if (replay) Slots.init(source, slots.block, caller.input) else slots.*;
+        var owners = if (replay) Slots.init(source, slots.block, caller.input, null) else slots.*;
         owners.walk_left = replay_cost;
         var body = slots.block.body;
         for (0..body.len) |offset| {

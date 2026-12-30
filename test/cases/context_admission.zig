@@ -1182,3 +1182,55 @@ test "§10.3 decoding uses one reservation even when slot types exceed the image
         try equal(91, prefix[0]);
     }
 }
+
+fn checkSlots(checked: *const Checked) !void {
+    for (handler.signatures, 0..) |sig, i| {
+        try testing.expectEqualDeep(sig, checked.signature(i).?);
+    }
+    try equal(null, checked.signature(handler.signatures.len));
+    try equal(null, checked.signature(std.math.maxInt(usize)));
+    var slots: [10]d.Sort = @splat(.unit);
+    try fails(error.InvalidTarget, checked.slotSorts(std.math.maxInt(usize), &slots));
+    try fails(error.WrongWidth, checked.slotSorts(5, slots[0..8]));
+    try fails(error.WrongWidth, checked.slotSorts(5, &slots));
+    for (slots) |slot| try equal(d.Sort.unit, slot);
+
+    const expected = [_][]const d.Sort{
+        &.{.unit},
+        &.{ .bit, .byte, .bit },
+        &.{ .bit, .byte, .byte_cell, .byte },
+        &.{ .bit, .bit },
+        &.{ .{ .binding = 2 }, .byte_cell, .{ .function = 2 } },
+        &.{
+            .bit, .{ .function = 1 }, .{ .function = 2 }, .{ .function = 3 },
+            .bit, .byte,              .byte,              .bit,
+            .bit,
+        },
+    };
+    for (expected, 0..) |answer, i| {
+        try checked.slotSorts(i, slots[0..answer.len]);
+        try testing.expectEqualDeep(answer, slots[0..answer.len]);
+    }
+}
+
+test "checked slot types survive source, producer and runtime buffer destruction" {
+    var descriptors = handler.signatures[0..6].*;
+    var input = handler;
+    input.signatures = &descriptors;
+    const checked = try Checked.admit(alloc, input, .{});
+    defer checked.deinit();
+    var image: [4096]u8 = undefined;
+    const loaded = blk: {
+        const issuer = try Checked.issueRuntime(alloc, input, .{}, contract, 4096);
+        defer issuer.deinit();
+        @memset(&descriptors, unary);
+        try checkSlots(checked);
+        try checkSlots(issuer);
+        const runtime = issuer.runtime().?;
+        @memcpy(image[0..runtime.bytes.len], runtime.bytes);
+        break :blk try admit(alloc, image[0..runtime.bytes.len], runtime.identity, .{});
+    };
+    defer loaded.deinit();
+    @memset(&image, 0);
+    try checkSlots(loaded);
+}
