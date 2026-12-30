@@ -4,10 +4,14 @@ pub const Bound = union(enum) {
     finite: u16,
     unlimited,
 
-    fn spend(self: *Bound) !void {
+    fn exhausted(self: Bound) bool {
+        return self == .finite and self.finite == 0;
+    }
+
+    fn spend(self: *Bound) void {
         switch (self.*) {
             .finite => |*n| {
-                if (n.* == 0) return error.Exhausted;
+                std.debug.assert(n.* > 0);
                 n.* -= 1;
             },
             .unlimited => {},
@@ -134,11 +138,13 @@ fn Service(comptime Cell: type) type {
 
         fn enterFrame(self: *Self) !void {
             try self.access();
+            const budget = switch (self.terms.phase) {
+                .sealed => &self.terms.sealed,
+                .open => &self.terms.open,
+            };
+            if (budget.exhausted()) return error.Exhausted;
             if (self.depth == self.pending.len) return error.NoSpace;
-            switch (self.terms.phase) {
-                .sealed => try self.terms.sealed.spend(),
-                .open => try self.terms.open.spend(),
-            }
+            budget.spend();
             const owe = self.cell.enter(self.terms);
             self.pending[self.depth] = owe;
             self.depth += 1;

@@ -332,3 +332,22 @@ test "§8.1 re-entrant parked begin and finish are rejected during visit and dow
         try expect(!try open_svc.port().toggle());
     }
 }
+
+test "§8.1 nested horizon-64 exhaustion precedes internal stack capacity refusal" {
+    inline for (.{ c.Full, c.Compact }) |Body| {
+        var exact = Body.init(.{ .phase = .open, .sealed = finite(0), .open = finite(64) });
+        for (0..64) |_| try exact.begin();
+        try fails(error.Exhausted, exact.begin());
+        try fails(error.Exhausted, exact.port().down(c.Blank{}));
+        for (0..64) |_| try exact.finish();
+
+        var wider = Body.init(.{ .phase = .open, .sealed = finite(0), .open = finite(65) });
+        for (0..64) |_| try wider.begin();
+        try fails(error.NoSpace, wider.begin());
+        try deep(finite(1), wider.terms.open);
+        for (0..64) |_| try wider.finish();
+        try wider.begin();
+        try deep(finite(0), wider.terms.open);
+        try wider.finish();
+    }
+}
