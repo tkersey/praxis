@@ -2,8 +2,10 @@ const std = @import("std");
 const p = @import("praxis");
 const Stream = p.stream.Stream(2, 5);
 const Late = p.run.context.Late;
+const oracle = @import("oracle").late;
 const alloc = std.testing.allocator;
 const equal = std.testing.expectEqual;
+const reject = std.testing.expectError;
 
 fn handler(id: u8) Stream.Handler {
     var digits = id;
@@ -104,6 +106,66 @@ test "§7.2 the oldest-first stream realizes every late selector and push on all
     try equal(872, paired.get(left).?.cut.class);
 }
 
+fn compareStreams(length: usize, order: p.stream.Order, after: usize) !void {
+    errdefer std.debug.print("{d} events, {s}, after {d}\n", .{ length, @tagName(order), after });
+    const S = p.stream.Stream(2, 2);
+    const handlers = [_]S.Handler{ .{ .{ 0, 1 }, .{ 0, 1 } }, .{ .{ 0, 1 }, .{ 1, 0 } } };
+    const G = p.language.Generator(2);
+    const consume = G.Call{ .consume = .{ 0, 1 } };
+    const generator = G{ .body = switch (order) {
+        .oldest_first => .{ .previous, consume },
+        .newest_first => .{ consume, .previous },
+    } };
+    const cap = 2;
+    const observer = S.Observer{ .latest_switch = cap };
+    const compact = try S.lower(alloc, generator, &handlers, observer, .{});
+    defer compact.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const memory = arena.allocator();
+    const retained = try S.lower(memory, generator, &handlers, observer, .{ .max_work = 0 });
+    defer retained.deinit();
+    const counted = try S.lower(memory, generator, &handlers, .{
+        .latest_switch = cap,
+        .visibility = .terminal_and_work,
+    }, .{});
+    defer counted.deinit();
+    const window = order == .oldest_first;
+    try equal(if (window) S.Representation.window else .table, compact.representation());
+    try equal(.persistent, retained.representation());
+    try equal(.persistent, counted.representation());
+    const query = S.Query{ .first = 0, .second = 1, .after = after, .seed = 1 };
+    var expected = query.seed;
+    for (0..length) |i| {
+        const bit: u8 = @intFromBool(i % 13 == 0);
+        const position = if (order == .oldest_first) i else length - 1 - i;
+        if (position >= after) expected ^= bit;
+        for ([_]*S.Session{ compact, retained, counted }) |session| try session.push(bit);
+    }
+    var invalid = query;
+    invalid.after = cap + 1;
+    const pending = if (window) @min(cap, length) else 0;
+    for ([_]*S.Session{ compact, retained, counted }, [_]usize{ pending, length, length }) |s, n| {
+        try reject(error.InvalidQuery, s.seal(invalid));
+        try s.seal(query);
+        if (n > 0) try equal(.pending, try s.reply(n - 1));
+        const result = try s.reply(@min(n, 1));
+        if (s == counted) {
+            try equal(length, result.terminal_and_work.calls);
+            try equal(expected, result.terminal_and_work.result);
+        } else try equal(expected, result.terminal);
+        try reject(error.WrongPhase, s.reply(1));
+    }
+}
+
+test "§13.4 retained and specialized streams preserve order, switches and visible work" {
+    for ([_]usize{ 0, 1, 2, 64, 65_536 }) |length| {
+        for ([_]p.stream.Order{ .oldest_first, .newest_first }) |order| {
+            for (0..3) |after| try compareStreams(length, order, after);
+        }
+    }
+}
+
 fn checkSignatures(machine: p.data.Machine, comptime suffixes: usize, expected: usize) !void {
     var distinct: std.AutoHashMapUnmanaged([suffixes][32]u8, void) = .empty;
     defer distinct.deinit(alloc);
@@ -124,7 +186,71 @@ fn checkSignatures(machine: p.data.Machine, comptime suffixes: usize, expected: 
     try equal(expected, distinct.count());
 }
 
-test "§§7.2, 7.4 the full late family reproduces the portable image, refinements and inert cuts" {
+fn checkSeparator(
+    machine: p.data.Machine,
+    plan: *const p.run.context.LatePlan,
+    words: [2][]const u8,
+    expected: ?struct { actions: []const u16, left: bool },
+) !void {
+    errdefer std.debug.print("left '{s}' right '{s}'\n", .{ words[0], words[1] });
+    var cuts = [2]Late{ Late.initial(plan), Late.initial(plan) };
+    for (&cuts, words) |*cut, word| {
+        for (word) |letter| try cut.push(if (letter == 'a') .a else .b);
+    }
+    const left = cuts[0].cut.class;
+    const right = cuts[1].cut.class;
+    const empty = p.quotient.separate(alloc, machine, left, right, .{ .max_pairs = 0 });
+    if (expected != null) try reject(error.Exhausted, empty) else try equal(null, try empty);
+    const links = machine.states.len - 1;
+    for ([_]usize{ links, links - 1 }) |pairs| {
+        var limits = p.quotient.Limits{ .max_pairs = pairs };
+        if (expected) |answer| limits.max_proof_bytes = answer.actions.len * @sizeOf(u16);
+        const result = try p.quotient.separate(alloc, machine, left, right, limits);
+        const answer = expected orelse {
+            try std.testing.expect(result == null);
+            continue;
+        };
+        var witness = result orelse return error.MissingWitness;
+        defer witness.deinit();
+        try std.testing.expectEqualSlices(u16, answer.actions, witness.actions);
+        const last = witness.actions.len - 1;
+        const table: u8 = @intCast(witness.actions[last] - 2);
+        for (cuts, words, [_]bool{ answer.left, !answer.left }) |cut, word, accepted| {
+            var trial = cut;
+            var input: [12]u8 = undefined;
+            @memcpy(input[0..word.len], word);
+            for (witness.actions[0..last], word.len..) |action, i| {
+                input[i] = "ab"[action];
+                try trial.push(@fromBackingInt(action));
+            }
+            try equal(accepted, oracle.scan(2, table, input[0 .. word.len + last]).matches >= 2);
+            try equal(accepted, try trial.finish(table));
+        }
+        limits.max_proof_bytes -= 1;
+        try reject(error.Exhausted, p.quotient.separate(alloc, machine, left, right, limits));
+    }
+}
+
+fn checkWitnesses(machine: p.data.Machine, plan: *const p.run.context.LatePlan) !void {
+    inline for (.{ "", "a", "b" }) |suffix| {
+        for (0..256) |j| {
+            const table: u8 = @intCast(j);
+            try equal(
+                oracle.scan(2, table, "aaaa" ++ suffix).matches >= 2,
+                oracle.scan(2, table, "aaaaa" ++ suffix).matches >= 2,
+            );
+        }
+    }
+    try checkSeparator(machine, plan, .{ "aabb", "abab" }, .{ .actions = &.{5}, .left = false });
+    try checkSeparator(machine, plan, .{ "aaaa", "aaaaa" }, .{
+        .actions = &.{ 1, 1, 35 },
+        .left = true,
+    });
+    try checkSeparator(machine, plan, .{ "ab", "ba" }, .{ .actions = &.{37}, .left = false });
+    try checkSeparator(machine, plan, .{ "aababbaabb", "aababbbbaa" }, null);
+}
+
+test "§§7.2, 7.4, 13.2 the full late family reproduces the image, cuts and shortest witnesses" {
     var ids: [256]u8 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast(i);
     const source = p.law.context.Late{ .tables = &ids };
@@ -157,6 +283,7 @@ test "§§7.2, 7.4 the full late family reproduces the portable image, refinemen
 
     const plan = try p.run.context.admitLate(alloc, image.bytes, image.expected, .{});
     defer plan.deinit();
+    try checkWitnesses(machine, plan);
     const examples = [_][]const u8{
         "",     "a",    "b",     "ab",         "ba",         "aabb",
         "abab", "aaaa", "aaaaa", "aababbaabb", "aababbbbaa",

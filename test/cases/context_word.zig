@@ -4,21 +4,21 @@ const alloc = std.testing.allocator;
 const equal = std.testing.expectEqual;
 const reject = std.testing.expectError;
 
-fn separate(left: []const u8, right: []const u8) !void {
+fn separate(storage: [2]std.mem.Allocator, left: []const u8, right: []const u8) !void {
     errdefer std.debug.print("left '{s}' right '{s}'\n", .{ left, right });
-    const a = try w.Word.init(alloc, .{});
+    const same_length = left.len == right.len;
+    const last = if (same_length) left.len else @min(left.len, right.len) + 1;
+    const rows = try storage[0].alloc(w.Row, last + 2);
+    defer storage[0].free(rows);
+    const a = try w.Word.init(storage[0], .{});
     defer a.deinit();
-    const b = try w.Word.init(alloc, .{});
+    const b = try w.Word.init(storage[1], .{});
     defer b.deinit();
     try a.append(left);
     try b.append(right);
     try a.append("a");
     try b.append("a");
 
-    const same_length = left.len == right.len;
-    const last = if (same_length) left.len else @min(left.len, right.len) + 1;
-    const rows = try alloc.alloc(w.Row, last + 2);
-    defer alloc.free(rows);
     for (rows, 0..) |*row, i| {
         row.* = @splat(.{ .target = @min(i + 1, rows.len - 1), .match = @intFromBool(i == last) });
     }
@@ -35,24 +35,35 @@ fn separate(left: []const u8, right: []const u8) !void {
     try equal(!accepts_left, (try b.step(right.len + 1)).?);
 }
 
-fn prefix(code: usize, buf: *[4]u8) []const u8 {
+fn prefix(code: usize, buf: *[8]u8) []const u8 {
     const n = std.math.log2_int(usize, code);
     for (buf[0..n], 0..) |*letter, i| letter.* = "ab"[(code >> @intCast(i)) & 1];
     return buf[0..n];
 }
 
-test "§7.5 a classifier supplied after ingestion separates every pair through four labels" {
-    var l: [4]u8 = undefined;
-    var r: [4]u8 = undefined;
-    for (1..32) |i| {
-        for (1..i) |j| try separate(prefix(i, &l), prefix(j, &r));
+test "§§7.5, 13.4 post-ingestion classifiers separate every pair through eight labels" {
+    var bytes: [2][1024]u8 align(8) = undefined;
+    var a = std.heap.FixedBufferAllocator.init(&bytes[0]);
+    var b = std.heap.FixedBufferAllocator.init(&bytes[1]);
+    var l: [8]u8 = undefined;
+    var r: [8]u8 = undefined;
+    var pairs: usize = 0;
+    for (1..512) |i| {
+        const left = prefix(i, &l);
+        for (1..i) |j| {
+            try separate(.{ a.allocator(), b.allocator() }, left, prefix(j, &r));
+            try equal(0, a.end_index);
+            try equal(0, b.end_index);
+            pairs += 1;
+        }
     }
-    try separate("aababbaabb", "aababbbbaa");
+    try equal(130_305, pairs);
+    try separate(.{ alloc, alloc }, "aababbaabb", "aababbbbaa");
     var long: [301]u8 = @splat('a');
     const same = long;
     long[300] = 'b';
-    try separate(&long, &same);
-    try separate(same[0..300], &same);
+    try separate(.{ alloc, alloc }, &long, &same);
+    try separate(.{ alloc, alloc }, same[0..300], &same);
 }
 
 const table193 = [_]w.Row{
