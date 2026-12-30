@@ -106,8 +106,13 @@ test "§7.2 the oldest-first stream realizes every late selector and push on all
     try equal(872, paired.get(left).?.cut.class);
 }
 
-fn compareStreams(length: usize, order: p.stream.Order, after: usize) !void {
-    errdefer std.debug.print("{d} events, {s}, after {d}\n", .{ length, @tagName(order), after });
+const Pattern = enum { sparse, even, odd };
+const switch_max = 2;
+
+fn compareStreams(length: usize, order: p.stream.Order, after: usize, pattern: Pattern) !u8 {
+    errdefer std.debug.print("{d} events, {s}, after {d}, {s}\n", .{
+        length, @tagName(order), after, @tagName(pattern),
+    });
     const S = p.stream.Stream(2, 2);
     const handlers = [_]S.Handler{ .{ .{ 0, 1 }, .{ 0, 1 } }, .{ .{ 0, 1 }, .{ 1, 0 } } };
     const G = p.language.Generator(2);
@@ -116,8 +121,7 @@ fn compareStreams(length: usize, order: p.stream.Order, after: usize) !void {
         .oldest_first => .{ .previous, consume },
         .newest_first => .{ consume, .previous },
     } };
-    const cap = 2;
-    const observer = S.Observer{ .latest_switch = cap };
+    const observer = S.Observer{ .latest_switch = switch_max };
     const compact = try S.lower(alloc, generator, &handlers, observer, .{});
     defer compact.deinit();
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -126,7 +130,7 @@ fn compareStreams(length: usize, order: p.stream.Order, after: usize) !void {
     const retained = try S.lower(memory, generator, &handlers, observer, .{ .max_work = 0 });
     defer retained.deinit();
     const counted = try S.lower(memory, generator, &handlers, .{
-        .latest_switch = cap,
+        .latest_switch = switch_max,
         .visibility = .terminal_and_work,
     }, .{});
     defer counted.deinit();
@@ -137,14 +141,18 @@ fn compareStreams(length: usize, order: p.stream.Order, after: usize) !void {
     const query = S.Query{ .first = 0, .second = 1, .after = after, .seed = 1 };
     var expected = query.seed;
     for (0..length) |i| {
-        const bit: u8 = @intFromBool(i % 13 == 0);
+        const bit: u8 = @intFromBool(switch (pattern) {
+            .sparse => i % 13 == 0,
+            .even => i % 2 == 0,
+            .odd => i % 2 == 1,
+        });
         const position = if (order == .oldest_first) i else length - 1 - i;
         if (position >= after) expected ^= bit;
         for ([_]*S.Session{ compact, retained, counted }) |session| try session.push(bit);
     }
     var invalid = query;
-    invalid.after = cap + 1;
-    const pending = if (window) @min(cap, length) else 0;
+    invalid.after = switch_max + 1;
+    const pending = if (window) @min(switch_max, length) else 0;
     for ([_]*S.Session{ compact, retained, counted }, [_]usize{ pending, length, length }) |s, n| {
         try reject(error.InvalidQuery, s.seal(invalid));
         try s.seal(query);
@@ -156,12 +164,23 @@ fn compareStreams(length: usize, order: p.stream.Order, after: usize) !void {
         } else try equal(expected, result.terminal);
         try reject(error.WrongPhase, s.reply(1));
     }
+    return expected;
 }
 
 test "§13.4 retained and specialized streams preserve order, switches and visible work" {
+    const patterns = [_]Pattern{ .sparse, .even, .odd };
     for ([_]usize{ 0, 1, 2, 64, 65_536 }) |length| {
         for ([_]p.stream.Order{ .oldest_first, .newest_first }) |order| {
-            for (0..3) |after| try compareStreams(length, order, after);
+            var answers: [switch_max + 1][patterns.len]u8 = undefined;
+            for (&answers, 0..) |*row, after| {
+                for (row, patterns) |*answer, pattern| {
+                    answer.* = try compareStreams(length, order, after, pattern);
+                }
+                for (answers[0..after], 0..) |previous, earlier| {
+                    const same_switch = @min(earlier, length) == @min(after, length);
+                    try equal(same_switch, std.mem.eql(u8, &previous, row));
+                }
+            }
         }
     }
 }
