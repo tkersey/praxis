@@ -286,6 +286,45 @@ fn bindFrame(parents: []const Frame, f: *Frame, entered: ?d.Slot) !void {
         if (slot == owner.clause or !offered(owner, owner.clause)) return error.Malformed;
         if (slot != op.handle.clause and !offered(owner, slot)) return error.Malformed;
     }
+    for (parents[origin + 1 ..]) |prior| {
+        if (prior.block.body[prior.pc] == .perform and prior.dispatch.owner == origin) {
+            if (!offered(owner, f.clause)) return error.Malformed;
+            break;
+        }
+    }
+}
+
+/// Closures are immutable and allocated from earlier slots; legal heap cycles
+/// must cross at least one mutable binding cell. Reuses the finished `shells`
+/// byte storage for O(closures) three-color cycle detection without allocating.
+fn checkAcyclicClosures(closures: []const Closure, scratch: []u8) !void {
+    std.debug.assert(scratch.len >= closures.len);
+    const marks = scratch[0..closures.len];
+    @memset(marks, 0);
+    for (0..closures.len) |start| {
+        if (marks[start] != 0) continue;
+        var cur = start;
+        for (0..closures.len) |_| {
+            marks[cur] = 1;
+            switch (closures[cur].capture) {
+                .function => |next| {
+                    cur = next;
+                    if (marks[cur] == 1) return error.Malformed;
+                    if (marks[cur] == 2) break;
+                },
+                else => break,
+            }
+        }
+        var mark = start;
+        for (0..closures.len) |_| {
+            if (marks[mark] != 1) break;
+            marks[mark] = 2;
+            switch (closures[mark].capture) {
+                .function => |next| mark = next,
+                else => break,
+            }
+        }
+    }
 }
 
 fn closureAt(graph: *const Graph, f: Frame, slot: usize) Closure {
@@ -504,7 +543,8 @@ pub fn materialize(prepared: Prepared, graph: *Graph, shells: []Shell) !void {
         f.* = built.frame;
         var cursor = graph.program.slotCursor(f.code).?;
         for (0..fh.slot_count) |j| {
-            graph.values[base + j] = try dec.value(&frames_in, try cursor.next());
+            const sort = (try cursor.next()) orelse return error.Malformed;
+            graph.values[base + j] = try dec.value(&frames_in, sort);
         }
         try bindFrame(graph.frames[0..i], f, built.entered);
         base += f.block.first() + f.block.body.len;
@@ -518,6 +558,7 @@ pub fn materialize(prepared: Prepared, graph: *Graph, shells: []Shell) !void {
     }
     std.debug.assert(nodes_in.rest.len == 0);
     std.debug.assert(graph.functions == graph.closures.len and graph.locations == graph.cells.len);
+    try checkAcyclicClosures(graph.closures, std.mem.sliceAsBytes(shells));
     try validateLinks(graph, prepared.max_link_steps);
     const last = graph.frames[graph.depth - 1];
     const request = last.block.body[last.pc].request;

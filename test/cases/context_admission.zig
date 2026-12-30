@@ -1210,7 +1210,12 @@ fn checkSlots(checked: *const Checked) !void {
     for (expected, 0..) |answer, i| {
         try checked.slotSorts(i, slots[0..answer.len]);
         try testing.expectEqualDeep(answer, slots[0..answer.len]);
+        var cursor = checked.slotCursor(i).?;
+        for (answer) |want| try testing.expectEqualDeep(want, (try cursor.next()).?);
+        try equal(@as(?d.Sort, null), try cursor.next());
+        try equal(@as(?d.Sort, null), try cursor.next());
     }
+    try equal(@as(?Checked.SlotCursor, null), checked.slotCursor(std.math.maxInt(usize)));
 }
 
 test "checked slot types survive source, producer and runtime buffer destruction" {

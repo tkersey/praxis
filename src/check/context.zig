@@ -247,13 +247,15 @@ pub const CheckedProgram = opaque {
         sig: d.Signature,
         next_slot: usize = 0,
 
-        pub fn next(self: *SlotCursor) !Sort {
+        pub fn next(self: *SlotCursor) !?Sort {
             const first = self.slots.block.first();
             const i = self.next_slot;
-            self.next_slot += 1;
             if (i < first) {
+                self.next_slot += 1;
                 return if (i == 0) self.sig.input else self.slots.block.capture.?;
             }
+            if (self.body.len == 0) return null;
+            self.next_slot += 1;
             const op = self.body.take();
             const sort = try infer(self.slots.program, &self.slots, op, self.sig);
             self.slots.append(sort);
@@ -296,7 +298,7 @@ pub const CheckedProgram = opaque {
             .sig = sig,
             .next_slot = b.first(),
         };
-        for (0..b.body.len) |_| _ = try cursor.next();
+        while (try cursor.next()) |_| {}
     }
 
     pub fn admit(alloc: Allocator, source: d.Program, limits: Limits) !*const CheckedProgram {

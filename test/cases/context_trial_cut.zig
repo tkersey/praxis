@@ -1188,3 +1188,136 @@ test "couldSelect detects non-returning lasso cycles as Malformed within reachab
     // Block 4 has 64 ops and self-loops; 32 * 65 = 2080 without Brent, <= 70 with Brent.
     try fails(error.Malformed, Trial.decodeInert(alloc, program, bytes, .{ .max_link_steps = 80 }));
 }
+
+fn issuePureClosures() !*const Checked {
+    return Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit, .requests = true },
+            .{ .input = .bit, .output = .bit },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 2 } },
+                .{ .close = .{ .block = 1, .capture = 1 } },
+                .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+                .{ .call = .{ 2, 3 } },
+            }, .result = 4 },
+            .{
+                .signature = 1,
+                .capture = .{ .function = 1 },
+                .body = &.{.{ .call = .{ 1, 0 } }},
+                .result = 2,
+            },
+            .{ .signature = 1, .body = &.{}, .result = 0 },
+        },
+    }, .{}, .{
+        .promise = "acyclic pure closures",
+        .rules = "literal",
+        .observations = "reject closure cycles",
+        .dependencies = "",
+    }, 4096);
+}
+
+fn buildClosureCycle(program: *const Checked, mutual: bool) ![]u8 {
+    const rt = program.runtime().?.identity;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+    var w: wire.Writer = .{ .out = &buf.writer };
+    try buf.writer.splatByteAll(0, wire.header_size);
+    const nodes: usize = if (mutual) 3 else 2;
+    try w.prefix(rt.binding, rt.digest, 0, &names, nodes, 0, 0, 1);
+    try w.frameHeader(0, 2, .{ .plain = .{ .owner = null } }, 3);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 1 });
+    try w.value(.{ .function = if (mutual) 2 else 1 });
+    try w.closureHeader(1, 1, true);
+    try w.value(.{ .function = if (mutual) 2 else 1 });
+    if (mutual) {
+        try w.closureHeader(1, 1, true);
+        try w.value(.{ .function = 1 });
+    }
+    try w.tail(0, true);
+    const bytes = try buf.toOwnedSlice();
+    bytes[0..16].* = p.data.envelope.prefix(.guest_cut, bytes.len - wire.header_size);
+    seal(bytes);
+    return bytes;
+}
+
+test "decodeInert rejects pure closure-only self and mutual cycles without binding cells" {
+    const program = try issuePureClosures();
+    defer program.deinit();
+    for ([_]bool{ false, true }) |mutual| {
+        const forged = try buildClosureCycle(program, mutual);
+        defer alloc.free(forged);
+        try fails(error.Malformed, Trial.decodeInert(alloc, program, forged, .{}));
+    }
+}
+
+fn forgeReenteredInitialClause(program: *const Checked, live: bool) ![]u8 {
+    const rt = program.runtime().?.identity;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+    var w: wire.Writer = .{ .out = &buf.writer };
+    try buf.writer.splatByteAll(0, wire.header_size);
+    try w.prefix(rt.binding, rt.digest, 0, &names, 7, 0, 2, 6);
+    try w.frameHeader(0, 2, .{ .handle = .{
+        .owner = null,
+        .clause = @fromBackingInt(2),
+        .attachment = 1,
+    } }, 3);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 1 });
+    try w.value(.{ .function = 2 });
+    try w.frameHeader(1, 3, .{ .handle = .{
+        .owner = 0,
+        .clause = @fromBackingInt(3),
+        .attachment = 2,
+    } }, 4);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 3 });
+    try w.value(.{ .function = 4 });
+    try w.value(.{ .function = 5 });
+    try w.frameHeader(2, 0, .{ .perform = .{
+        .live = live,
+        .owner = 1,
+        .entered = @fromBackingInt(2),
+    } }, 1);
+    try w.value(.{ .bit = true });
+    try w.frameHeader(3, 1, .{ .plain = .{ .owner = 0 } }, 2);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 6 });
+    try w.frameHeader(4, 0, .{ .perform = .{
+        .live = live,
+        .owner = 1,
+        .entered = @fromBackingInt(2),
+    } }, 1);
+    try w.value(.{ .bit = true });
+    try w.frameHeader(3, 2, .{ .plain = .{ .owner = 0 } }, 3);
+    try w.value(.{ .bit = true });
+    try w.value(.{ .function = 6 });
+    try w.value(.{ .bit = true });
+    for ([_]struct { sig: usize, blk: usize }{
+        .{ .sig = 1, .blk = 1 },
+        .{ .sig = 0, .blk = 6 },
+        .{ .sig = 1, .blk = 2 },
+        .{ .sig = 1, .blk = 3 },
+        .{ .sig = 0, .blk = 5 },
+        .{ .sig = 1, .blk = 4 },
+    }) |c| try w.closureHeader(c.sig, c.blk, false);
+    try w.tail(0, true);
+    const bytes = try buf.toOwnedSlice();
+    bytes[0..16].* = p.data.envelope.prefix(.guest_cut, bytes.len - wire.header_size);
+    seal(bytes);
+    return bytes;
+}
+
+test "bindFrame rejects nested performs spoofing a retired non-offered initial clause" {
+    const program = try issueInjection();
+    defer program.deinit();
+    for ([_]bool{ true, false }) |live| {
+        const forged = try forgeReenteredInitialClause(program, live);
+        defer alloc.free(forged);
+        try fails(error.Malformed, Trial.decodeInert(alloc, program, forged, .{}));
+    }
+}
