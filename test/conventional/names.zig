@@ -1,6 +1,7 @@
 pub const Name = enum(u64) { _ };
 pub const Policy = enum { all, known, diagonal };
 pub const Route = enum { deep, bare, successor };
+pub const Inputs = struct { atoms: []const Name, occurrence: u64 };
 pub const Pair = struct { x: Name, y: Name };
 pub const Body = struct { accepted: bool, chosen: Name };
 pub const Answer = struct { route: Route, body: Body };
@@ -52,7 +53,12 @@ pub const Request = struct {
     scope: Scope,
     capture: Projection,
     policy: Policy,
-    route: Route,
+    route: ?Route = null,
+    receivers: struct { outer: u8, local: u8, replacement: u8 } = .{
+        .outer = 3,
+        .local = 4,
+        .replacement = 5,
+    },
     occurrence: u64,
     require_apart: bool = false,
 
@@ -107,6 +113,7 @@ pub const Resumed = union(Route) {
 
 pub const Result = struct {
     reply: Pair,
+    performed: struct { block: u8, payload: bool },
     body: Body,
     resumed: Resumed,
     answer: Answer,
@@ -121,17 +128,33 @@ pub const Pending = struct {
         return self.request;
     }
 
+    pub fn fork(self: Pending, route: Route) !Pending {
+        var frame = try self.checkpoint();
+        if (frame.route) |chosen| {
+            if (chosen != route) return error.WrongRoute;
+        }
+        frame.route = route;
+        return frame.wait();
+    }
+
     pub fn reply(self: *Pending, occurrence: u64, pair: Pair) !Result {
         const request = try self.checkpoint();
         if (request.occurrence != occurrence) return error.WrongRequest;
+        const route = request.route orelse return error.MissingRoute;
+        const block = switch (route) {
+            .deep => request.receivers.local,
+            .bare => request.receivers.outer,
+            .successor => request.receivers.replacement,
+        };
         const accept = try request.admits(pair);
         const body = Body{ .accepted = accept, .chosen = if (accept) pair.y else pair.x };
-        const resumed = Resumed.interpret(request.route, body);
+        const resumed = Resumed.interpret(route, body);
         const result = Result{
             .reply = pair,
+            .performed = .{ .block = block, .payload = accept },
             .body = body,
             .resumed = resumed,
-            .answer = try resumed.finish(request.route),
+            .answer = try resumed.finish(route),
         };
         self.result = result;
         return result;
