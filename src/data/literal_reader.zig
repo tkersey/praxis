@@ -257,7 +257,6 @@ pub fn tables(rest: []const u8, limits: Limits) !Tables {
     try r.expect(u16, @backingInt(catalog.CallBody.literal));
     try r.expect(u64, 1);
     const entry = try r.local(catalog.BlockId);
-    if (@backingInt(entry) >= block_count) return error.InvalidEntry;
     try r.expect(u64, 0);
     _ = try r.take(try r.count(limits.max_bytes));
     try r.expect(u64, 1);

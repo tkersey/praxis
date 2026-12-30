@@ -904,7 +904,7 @@ test "§10.2 a matching envelope cannot excuse a malformed literal program" {
         .{ .at = 194, .value = 2, .failure = error.Malformed },
         .{ .at = 202, .value = 0, .failure = error.Malformed },
         .{ .at = 204, .value = 0, .failure = error.Malformed },
-        .{ .at = 212, .value = 1, .failure = error.InvalidEntry },
+        .{ .at = 212, .value = 1, .failure = error.Malformed },
         .{ .at = 216, .value = 1, .failure = error.Malformed },
         .{ .at = 233, .value = 0, .failure = error.Malformed },
         .{ .at = 241, .value = 1, .failure = error.Malformed },
@@ -927,6 +927,49 @@ test "§10.2 a matching envelope cannot excuse a malformed literal program" {
     literal[181] = 0;
     const invalid_tag = rehash(&literal, binding);
     try fails(error.Unsupported, admit(alloc, &literal, invalid_tag, .{}));
+}
+
+test "§10.2 data reader finishes tail checks and leaves entry resolution to check" {
+    const wire = p.data.literal_reader;
+    const binding: [32]u8 = @splat(0x4f);
+    const base = runtimeFixture(binding, false);
+    var data: [2048]u8 align(16) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&data);
+    const a = fixed.allocator();
+    const prefix = try a.create(u8);
+    prefix.* = 0x45;
+
+    var bad_entry = base;
+    bad_entry[212] = 1;
+    bad_entry[241] = 1;
+    const entry_id = rehash(&bad_entry, binding);
+    const header = try wire.header(&bad_entry, bad_entry.len);
+    const limits: wire.Limits = .{
+        .signatures = 1,
+        .blocks = 1,
+        .operations = 0,
+        .imports = 0,
+        .max_bytes = bad_entry.len,
+    };
+    const rows = try wire.tables(header.rest, limits);
+    try equal(@as(u32, 1), @backingInt(rows.entry));
+    try fails(error.InvalidEntry, admit(a, &bad_entry, entry_id, .{}));
+    try equal(1, fixed.end_index);
+    try equal(0x45, prefix.*);
+
+    var bad_exits = bad_entry;
+    bad_exits[216] = 1;
+    try fails(error.Malformed, admit(a, &bad_exits, rehash(&bad_exits, binding), .{}));
+    var truncated = bad_entry[0..216].*;
+    try fails(error.Malformed, admit(a, &truncated, rehash(&truncated, binding), .{}));
+    var trailing = bad_entry ++ [_]u8{0};
+    try fails(error.Malformed, admit(a, &trailing, rehash(&trailing, binding), .{}));
+    var huge_support = bad_entry;
+    std.mem.writeInt(u64, huge_support[224..232], bad_entry.len + 1, .little);
+    const huge_id = rehash(&huge_support, binding);
+    try fails(error.TooLarge, admit(a, &huge_support, huge_id, .{ .max_bytes = bad_entry.len }));
+    try equal(1, fixed.end_index);
+    try equal(0x45, prefix.*);
 }
 
 const handler: d.Program = .{
