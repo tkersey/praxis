@@ -202,6 +202,7 @@ pub fn prepare(
     });
     if (parsed.closures > cap.closures or parsed.cells > cap.cells or parsed.records > cap.records)
         return error.TooLarge;
+    if (parsed.records != 0 and !program.usesRecords()) return error.Malformed;
     if (@backingInt(parsed.entry) != program.entry()) return error.Malformed;
     const entry_block = program.blockRef(program.entry()).?;
     if (@backingInt(parsed.entry_signature) != entry_block.signature) return error.Malformed;

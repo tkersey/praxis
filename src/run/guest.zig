@@ -347,7 +347,9 @@ pub const Run = struct {
     }
 
     fn reserve(alloc: Allocator, program: *const Program, capacity: Capacity, active: bool) !*Run {
-        return reserveWith(alloc, program, capacity, active, active, .{});
+        var cap = capacity;
+        if (!program.usesRecords()) cap.records = 0;
+        return reserveWith(alloc, program, cap, active, active, .{});
     }
 
     pub fn reserveWith(
@@ -374,22 +376,21 @@ pub const Run = struct {
             .generation = if (active) try Generation.claim() else .none,
         };
         errdefer run.generation.release();
-        const record_slots = if (program.usesRecords()) capacity.records else 0;
         const trace = needs_forwarding and program.imports() != 0;
         const nodes = if (!trace) 0 else blk: {
             const sum = std.math.add(usize, capacity.cells, capacity.closures) catch
                 return error.OutOfMemory;
-            break :blk std.math.add(usize, sum, record_slots) catch return error.OutOfMemory;
+            break :blk std.math.add(usize, sum, capacity.records) catch return error.OutOfMemory;
         };
         run.memory = try check_context.reserve(alloc, .{
             .{ &owner, 1 },
-            .{ &run.records, record_slots },
+            .{ &run.records, capacity.records },
             .{ &run.frames, capacity.frames },
             .{ &run.values, capacity.values },
             .{ &run.closures, capacity.closures },
             .{ &run.cells, capacity.cells },
             .{ &run.forwarding, nodes },
-            .{ &run.pending_records, if (trace) record_slots else 0 },
+            .{ &run.pending_records, if (trace) capacity.records else 0 },
         } ++ scratch ++ .{
             .{ &run.names, program.imports() },
         });

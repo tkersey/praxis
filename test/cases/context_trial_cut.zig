@@ -1595,3 +1595,52 @@ test "nested child trials require their parent before checkpointing" {
     const child_trial = try child.capture(child_req);
     try fails(error.ParentRequired, child_trial.checkpoint(alloc, 4096));
 }
+
+test "prepare rejects record and name nodes when program.usesRecords() is false" {
+    const program = try Checked.issueRuntime(alloc, .{
+        .operations = 1,
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit, .requests = true },
+            .{ .input = .bit, .output = .names },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .call = .{ 1, 0 } },
+                .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+            }, .result = 3 },
+            .{ .signature = 1, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .call = .{ 1, 0 } },
+            }, .result = 2 },
+        },
+    }, .{}, .{
+        .promise = "uninhabitable names return",
+        .rules = "literal",
+        .observations = "return",
+        .dependencies = "",
+    }, 4096);
+    defer program.deinit();
+    try std.testing.expect(!program.usesRecords());
+    const runtime = program.runtime().?.identity;
+    var buf = std.Io.Writer.Allocating.init(alloc);
+    defer buf.deinit();
+    try buf.writer.splatByteAll(0, wire.header_size);
+    const w = wire.Writer{ .out = &buf.writer };
+    try w.prefix(runtime.binding, runtime.digest, 0, &names, 3, 0, 0, 1);
+    try w.frameHeader(0, 2, .{ .plain = .{ .owner = null } }, 3);
+    try w.value(.{ .bit = false });
+    try w.value(.{ .function = 1 });
+    try w.value(.{ .names = 2 });
+    try w.closureHeader(1, 1, false);
+    try w.namesNode(1, 2);
+    try w.tail(0, false);
+    const forged = try buf.toOwnedSlice();
+    defer alloc.free(forged);
+    forged[0..16].* = p.data.envelope.prefix(.guest_cut, forged.len - wire.header_size);
+    seal(forged);
+    const point: Trial.ExpectedPoint = .{ .runtime = runtime, .cut = forged[16..48].* };
+    const no_alloc = std.testing.failing_allocator;
+    try fails(error.Malformed, Trial.decodeInert(no_alloc, program, forged, .{}));
+    try fails(error.Malformed, Trial.restore(no_alloc, program, forged, point, .{}));
+}
