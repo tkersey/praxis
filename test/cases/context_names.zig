@@ -152,30 +152,52 @@ fn program(comptime policy: source.Policy, comptime marker: bool) d.Program {
     };
 }
 
-fn issue(policy: source.Policy, comptime marker: bool) !*const Checked {
+fn emit(a: std.mem.Allocator, policy: source.Policy, comptime marker: bool) !*const Checked {
     const code = switch (policy) {
         inline else => |selected| comptime program(selected, marker),
     };
-    const issuer = try Checked.issueRuntime(alloc, code, .{}, .{
+    return Checked.issueRuntime(a, code, .{}, .{
         .promise = "opaque names",
         .rules = "literal",
         .observations = "body, recipient, resumed value and answer",
         .dependencies = "",
     }, 4096);
+}
+
+fn issue(policy: source.Policy, comptime marker: bool) !*const Checked {
+    const issuer = try emit(alloc, policy, marker);
     defer issuer.deinit();
     const image = issuer.runtime().?;
     return p.check.context.admit(alloc, image.bytes, image.identity, .{});
 }
 
-const atoms = [_]source.Name{
-    @fromBackingInt(0x100000007),
-    @fromBackingInt(0),
-    @fromBackingInt(0x10100000007),
-    @fromBackingInt(7),
-    @fromBackingInt(0xffffffffffffffff),
-};
+const atoms = source.atoms;
 const policies = [_]source.Policy{ .all, .known, .diagonal };
 const routes = [_]source.Route{ .deep, .bare, .successor };
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 2) return error.ExpectedOutputPath;
+    var output = try std.Io.Dir.cwd().createFileAtomic(init.io, args[1], .{ .replace = true });
+    defer output.deinit(init.io);
+    for (policies) |policy| {
+        const checked = try emit(init.gpa, policy, true);
+        defer checked.deinit();
+        const image = checked.runtime() orelse return error.MissingRuntime;
+        try output.file.writeStreamingAll(init.io, image.bytes);
+        for (atoms) |a| {
+            for (atoms) |b| {
+                const names = pairOf(a, b);
+                const guest = try Dialog.startNames(init.gpa, checked, names, &bindings, capacity);
+                defer guest.deinit();
+                const trial = try guest.capture(try wait(guest));
+                const cut = try trial.checkpoint(init.gpa, 4096);
+                defer cut.deinit();
+                try output.file.writeStreamingAll(init.io, cut.bytes);
+            }
+        }
+    }
+    try output.replace(init.io);
+}
 const Path = enum { uninterrupted, restored };
 const Assignment = [4]source.Name;
 
@@ -218,6 +240,13 @@ fn answer(result: source.Answer) control.Answer {
 }
 
 fn compare(expected: source.History, actual: control.Result) !void {
+    const block: u8 = switch (expected.request.route) {
+        .deep => 4,
+        .bare => 3,
+        .successor => 5,
+    };
+    try equal(block, actual.performed.block);
+    try equal(expected.body.accepted, actual.performed.payload);
     try equal(name(expected.reply.x), actual.reply.x);
     try equal(name(expected.reply.y), actual.reply.y);
     try same(body(expected.body), actual.body);
@@ -795,4 +824,25 @@ test "E2 the local handler cannot grant its callbacks a missing effect" {
     signatures[6] = .{ .input = .bit, .output = .byte };
     blocks[5] = .{ .signature = 6, .body = &.{.{ .byte = 9 }}, .result = 1 };
     try reject(error.WrongSort, Checked.admit(alloc, guest, .{}));
+}
+
+test "E2 conventional fork selects an unset route once and rejects mismatches" {
+    var scope: control.Scope = .{};
+    const left = try scope.bind('a', name(atoms[0]));
+    const right = try scope.bind('b', name(atoms[1]));
+    var open = try (control.Request{
+        .scope = scope,
+        .capture = .{ .slots = .{ left, right } },
+        .policy = .known,
+        .occurrence = 37,
+    }).wait();
+    const pair = control.Pair{ .x = name(atoms[0]), .y = name(atoms[1]) };
+    try reject(error.MissingRoute, open.reply(37, pair));
+    var chosen = try open.fork(.bare);
+    try reject(error.WrongRoute, chosen.fork(.deep));
+    var same_route = try chosen.fork(.bare);
+    const result = try same_route.reply(37, pair);
+    try equal(@as(u8, 3), result.performed.block);
+    try equal(true, result.performed.payload);
+    try reject(error.AlreadyAnswered, same_route.fork(.bare));
 }

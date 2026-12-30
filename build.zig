@@ -496,6 +496,7 @@ fn registerCaseSuites(
         .{ context, "context_linear" },
         .{ context, "context_nested" },
         .{ context, "context_names" },
+        .{ context, "context_resident" },
         .{ context, "context_records" },
         .{ context, "context_record_capture" },
     };
@@ -650,9 +651,10 @@ const RecoveryFixture = struct {
     native_step: *Build.Step,
     wasi_step: *Build.Step,
     phases: []const ?Phase = &.{null},
+    control_inputs: ?[]const u8 = null,
 
     const Phase = struct {
-        name: []const u8,
+        name: ?[]const u8 = null,
         expected: []const u8,
     };
 };
@@ -670,6 +672,7 @@ fn addRecoveryFixture(
     const native = createModule(b, fixture.path, target, optimize);
     const guest = createModule(b, fixture.path, wasi_target, .ReleaseSafe);
     for ([_]*Build.Module{ native, guest }) |isolated| {
+        if (fixture.control_inputs != null) continue;
         isolated.addImport("praxis_data", mods.data);
         isolated.addImport("check", mods.check);
         isolated.addImport("run", mods.run);
@@ -693,9 +696,10 @@ fn addRecoveryFixture(
         }
         for ([_]*Build.Step.Run{ recover, replay }, 0..) |run, i| {
             if (previous) |prior| run.step.dependOn(prior[i]);
+            if (fixture.control_inputs) |authored| run.addArg(authored);
             if (phase) |part| {
                 run.has_side_effects = true;
-                run.addArg(part.name);
+                if (part.name) |name| run.addArg(name);
                 run.expectStdOutEqual(part.expected);
             }
         }
@@ -718,6 +722,62 @@ fn producerRun(
     const run = b.addRunArtifact(b.addExecutable(.{ .name = name, .root_module = issue }));
     run.has_side_effects = true;
     return run;
+}
+
+fn namesFixtures(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    native: *Build.Step,
+    wasi: *Build.Step,
+) [2]RecoveryFixture {
+    const issuer = createModule(b, "test/cases/context_names.zig", target, optimize);
+    issuer.addImport("praxis", mods.lib);
+    issuer.addImport("oracle", mods.oracle);
+    issuer.addImport("conventional", mods.conventional);
+    const issue = b.addRunArtifact(
+        b.addExecutable(.{ .name = "praxis-names-issue", .root_module = issuer }),
+    );
+    issue.has_side_effects = true;
+    const oracle = @import("test/oracle/names.zig");
+    const authored = std.json.Stringify.valueAlloc(b.allocator, .{
+        .atoms = oracle.atoms,
+        .occurrence = 37,
+    }, .{}) catch @panic("E2 input allocation failed");
+    const control = createModule(b, "test/conventional/names_issue.zig", target, optimize);
+    const save = b.addRunArtifact(
+        b.addExecutable(.{ .name = "praxis-control-issue", .root_module = control }),
+    );
+    save.has_side_effects = true;
+    save.addArg(authored);
+    const inputs = b.graph.alloc(Input, 2);
+    inputs[0] = Input.output(issue, "names", null);
+    inputs[1] = Input.output(save, "frames", null);
+    const expected = oracle.transcript(b.allocator) catch |err| {
+        std.debug.panic("E2 expected transcript failed with {s}", .{@errorName(err)});
+    };
+    const phases = b.graph.alloc(?RecoveryFixture.Phase, 1);
+    phases[0] = .{ .expected = expected };
+    return .{
+        .{
+            .name = "praxis-names-recover",
+            .path = "test/consumer/names_recover.zig",
+            .inputs = inputs[0..1],
+            .native_step = native,
+            .wasi_step = wasi,
+            .phases = phases,
+        },
+        .{
+            .name = "praxis-control-recover",
+            .path = "test/conventional/names_recover.zig",
+            .inputs = inputs[1..],
+            .native_step = native,
+            .wasi_step = wasi,
+            .phases = phases,
+            .control_inputs = authored,
+        },
+    };
 }
 
 fn replayCase(
@@ -756,8 +816,9 @@ fn addWasmRecovery(
     const routes = "test/cases/context_trial_routes.zig";
     const capture = producerRun(b, target, optimize, mods, "praxis-trial-issue", routes);
     const oracle = @import("test/oracle/trial.zig");
+    const names = namesFixtures(b, target, optimize, mods, late_demo, late_wasm);
     const steps = [2]*Build.Step{ late_demo, late_wasm };
-    const fixtures = [_]RecoveryFixture{
+    const fixtures = names ++ [_]RecoveryFixture{
         replayCase("praxis-recover", "test/consumer/recover.zig", &.{saved}, .{ demo, test_wasm }),
         replayCase(
             "praxis-suffix-recover",

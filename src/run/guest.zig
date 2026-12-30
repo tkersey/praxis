@@ -815,6 +815,22 @@ pub const Dialog = opaque {
         };
     }
 
+    pub const Terminal = struct {
+        program: @import("check").Identity,
+        answer: bool,
+
+        pub fn bytes(self: Terminal) [65]u8 {
+            return self.program.binding ++ self.program.digest ++ [1]u8{@intFromBool(self.answer)};
+        }
+    };
+
+    pub fn terminal(self: *const Dialog) !Terminal {
+        const active: *const Run = @ptrCast(@alignCast(self));
+        if (active.phase != .finished) return error.Unfinished;
+        const image = active.program.runtime() orelse return error.NoRuntime;
+        return .{ .program = image.identity, .answer = active.phase.finished };
+    }
+
     pub fn pumpObserved(self: *Dialog, fuel: *usize) !Event {
         return self.state().pump(fuel, true);
     }
