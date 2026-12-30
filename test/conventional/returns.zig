@@ -100,6 +100,31 @@ fn observe(service: *Service, blanks: ?u8) bool {
     return inspector.result;
 }
 
+pub const BarrierTrace = struct {
+    trace: u12,
+    final: bool,
+};
+
+pub fn barriers(mask: u12, flags: u12, modify: bool) !BarrierTrace {
+    if (mask & 0x800 == 0) return error.InvalidLayout;
+    var service = Service{};
+    park(&service, flags);
+    var changed = false;
+    var trace: u12 = 0;
+    for (0..12) |i| {
+        service.leave();
+        const bit = @as(u12, 1) << @intCast(i);
+        if (mask & bit == 0) continue;
+        if (modify and !changed) {
+            service.up();
+            changed = true;
+        }
+        if (parity(&service)) trace |= bit;
+    }
+    std.debug.assert(service.pending == 0);
+    return .{ .trace = trace, .final = parity(&service) };
+}
+
 pub fn probe(flags: u12, depth: u8, blanks: ?u8) !bool {
     if (depth == 0 or depth > 12) return error.InvalidProbe;
     if (blanks) |n| if (n > 11) return error.InvalidProbe;
@@ -167,4 +192,9 @@ test "return probes require a completed original return and a supported question
     try std.testing.expectError(error.InvalidProbe, probe(0, 0, null));
     try std.testing.expectError(error.InvalidProbe, probe(0, 13, 0));
     try std.testing.expectError(error.InvalidProbe, probe(0, 1, 12));
+    try std.testing.expectError(error.InvalidLayout, barriers(0x7ff, 0, false));
+    const plain = try barriers(0x801, 0x001, false);
+    const altered = try barriers(0x801, 0x001, true);
+    try equal(@as(u12, 0x801), plain.trace ^ altered.trace);
+    try equal(plain.final, !altered.final);
 }

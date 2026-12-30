@@ -249,3 +249,44 @@ test "§8.1 nested callbacks spend at entry and return in stack order" {
         try fails(error.Exhausted, port.down(c.Blank{}));
     }
 }
+
+test "§8.1 external Port adapters and failing callbacks keep counter invariants intact" {
+    const Adapter = struct {
+        inner: *c.Full.Port,
+
+        pub fn sealed(self: @This()) !bool {
+            return self.inner.sealed();
+        }
+
+        pub fn upgrade(self: @This()) !void {
+            return self.inner.upgrade();
+        }
+
+        pub fn toggle(self: @This()) !bool {
+            return self.inner.toggle();
+        }
+
+        pub fn down(self: @This(), k: anytype) !void {
+            return self.inner.down(k);
+        }
+    };
+    const Abort = struct {
+        pub fn call(_: @This(), port: anytype) !void {
+            try port.up();
+            return error.Abort;
+        }
+    };
+    var svc = try start(c.Full, .{ .sealed = finite(1), .open = finite(2) }, 2);
+    const adapter = Adapter{ .inner = svc.port() };
+    const witness = c.Client{ .inside = .{ .sealed = 1, .open = 1 } };
+    try expect(try witness.replay(adapter));
+    try equal(0, svc.depth);
+    inline for (.{ c.Full, c.Compact }) |Body| {
+        var open_svc = Body.init(.{ .phase = .open, .sealed = finite(0), .open = finite(1) });
+        try fails(error.Abort, open_svc.port().down(Abort{}));
+        try equal(0, open_svc.depth);
+        try equal(0, open_svc.owed);
+        try fails(error.AlreadyOpen, open_svc.port().upgrade());
+        try expect(try open_svc.port().toggle());
+    }
+}

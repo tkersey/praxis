@@ -30,14 +30,19 @@ pub const Terms = struct {
 };
 
 const Literal = struct {
-    n: u16 = 0,
+    n: u32 = 0,
 
     fn odd(self: Literal) bool {
         return self.n % 2 != 0;
     }
 
-    fn up(self: *Literal, _: Terms) !void {
-        self.n = try std.math.add(u16, self.n, 1);
+    fn up(self: *Literal, _: Terms, owed: usize) !void {
+        if (self.n >= std.math.maxInt(u32) - owed) return error.Overflow;
+        self.n += 1;
+    }
+
+    fn compensate(self: *Literal, _: Terms) void {
+        self.n += 1;
     }
 
     fn enter(self: *Literal, _: Terms) bool {
@@ -48,10 +53,10 @@ const Literal = struct {
 };
 
 const Reduced = union(enum) {
-    exact: u16,
+    exact: u32,
     tail: bool,
 
-    fn project(n: u16, terms: Terms) Reduced {
+    fn project(n: u32, terms: Terms) Reduced {
         if (terms.horizon()) |h| {
             if (n >= h) return .{ .tail = n % 2 != 0 };
         }
@@ -65,9 +70,21 @@ const Reduced = union(enum) {
         };
     }
 
-    fn up(self: *Reduced, terms: Terms) !void {
+    fn up(self: *Reduced, terms: Terms, owed: usize) !void {
         self.* = switch (self.*) {
-            .exact => |n| project(try std.math.add(u16, n, 1), terms),
+            .exact => |n| blk: {
+                if (terms.horizon() == null and n >= std.math.maxInt(u32) - owed) {
+                    return error.Overflow;
+                }
+                break :blk project(n + 1, terms);
+            },
+            .tail => |bit| .{ .tail = !bit },
+        };
+    }
+
+    fn compensate(self: *Reduced, terms: Terms) void {
+        self.* = switch (self.*) {
+            .exact => |n| project(n + 1, terms),
             .tail => |bit| .{ .tail = !bit },
         };
     }
@@ -96,6 +113,7 @@ fn Service(comptime Cell: type) type {
         cell: Cell,
         pending: [64]bool = @splat(false),
         depth: usize = 0,
+        owed: usize = 0,
         visitors: usize = 0,
 
         pub fn init(terms: Terms) Self {
@@ -120,16 +138,25 @@ fn Service(comptime Cell: type) type {
                 .sealed => try self.terms.sealed.spend(),
                 .open => try self.terms.open.spend(),
             }
-            self.pending[self.depth] = self.cell.enter(self.terms);
+            const owe = self.cell.enter(self.terms);
+            self.pending[self.depth] = owe;
             self.depth += 1;
+            if (owe) self.owed += 1;
+        }
+
+        fn unwind(self: *Self) void {
+            std.debug.assert(self.depth > 0);
+            self.depth -= 1;
+            if (self.pending[self.depth]) {
+                self.owed -= 1;
+                self.cell.compensate(self.terms);
+            }
+            self.pending[self.depth] = false;
         }
 
         pub fn finish(self: *Self) !void {
             if (self.depth == 0) return error.NoCallback;
-            const slot = self.depth - 1;
-            if (self.pending[slot]) try self.cell.up(self.terms);
-            self.depth = slot;
-            self.pending[slot] = false;
+            self.unwind();
         }
 
         pub const Port = opaque {
@@ -140,7 +167,7 @@ fn Service(comptime Cell: type) type {
             pub fn up(self: *Port) !void {
                 const s = self.owner();
                 try s.access();
-                try s.cell.up(s.terms);
+                try s.cell.up(s.terms, s.owed);
             }
 
             pub fn sealed(self: *Port) !bool {
@@ -174,9 +201,8 @@ fn Service(comptime Cell: type) type {
             pub fn down(self: *Port, k: anytype) !void {
                 const s = self.owner();
                 try s.begin();
-                const result = k.call(self);
-                try s.finish();
-                return result;
+                defer s.unwind();
+                try k.call(self);
             }
 
             pub fn toggle(self: *Port) !bool {
@@ -191,7 +217,7 @@ fn Service(comptime Cell: type) type {
 const Toggle = struct {
     bit: bool = false,
 
-    fn call(self: *Toggle, _: anytype) !void {
+    pub fn call(self: *Toggle, _: anytype) !void {
         self.bit = !self.bit;
     }
 };
@@ -199,13 +225,13 @@ const Toggle = struct {
 const Inspect = struct {
     bit: bool = false,
 
-    fn call(self: *Inspect, port: anytype) !void {
+    pub fn call(self: *Inspect, port: anytype) !void {
         self.bit = try port.toggle();
     }
 };
 
 pub const Blank = struct {
-    fn call(_: Blank, _: anytype) !void {}
+    pub fn call(_: Blank, _: anytype) !void {}
 };
 
 pub const Count = u384;

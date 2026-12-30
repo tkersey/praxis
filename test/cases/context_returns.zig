@@ -271,33 +271,32 @@ fn barrierProgram(mask: u12) !*const Checked {
 }
 
 fn traceBarriers(checked: *const Checked, mask: u12, flags: u12, modify: bool) !u12 {
+    const expected = try control.barriers(mask, flags, modify);
     const guest = try Dialog.startLinear(alloc, checked, false, &names, .{});
     defer guest.deinit();
     var fuel: usize = 8192;
     for (0..12) |i| {
         try respond(guest, .increment, flags >> @intCast(11 - i) & 1 == 0, &fuel);
     }
-    var current = false;
     var changed = false;
     var trace: u12 = 0;
     for (0..12) |i| {
         const bit = @as(u12, 1) << @intCast(i);
-        if (flags & bit != 0) current = !current;
         if (mask & bit == 0) continue;
-        const q = (try guest.pumpObserved(&fuel)).request;
+        const q = (try guest.pump(&fuel)).request;
         try equal(names[@backingInt(Port.ask)], q.name);
         if (modify and !changed) {
             try expect(try guest.replyWith(q, true, &fuel));
             changed = true;
-            current = !current;
         } else try expect(try guest.reply(q, false, &fuel));
         const answer = (try guest.pump(&fuel)).request;
         try equal(names[@backingInt(Port.inspect)], answer.name);
-        try equal(current, answer.payload);
+        try equal(expected.trace & bit != 0, answer.payload);
         if (answer.payload) trace |= bit;
         try expect(try guest.reply(answer, false, &fuel));
     }
-    try equal(current, (try guest.pumpObserved(&fuel)).returned);
+    try equal(expected.final, (try guest.pump(&fuel)).returned);
+    try equal(expected.trace, trace);
     return trace;
 }
 
