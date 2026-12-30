@@ -35,6 +35,7 @@ pub const SignatureId = enum(u32) { _ };
 pub const BlockId = enum(u32) { _ };
 pub const ImportId = enum(u32) { _ };
 pub const SlotId = enum(u32) { _ };
+pub const ProductId = enum(u32) { _ };
 
 pub const CallClose = struct { block: BlockId, capture: ?SlotId };
 pub const CallBranch = struct { when: SlotId, target: BlockId };
@@ -54,6 +55,18 @@ pub const CallRequest = struct {
     computation: ?SlotId,
     nested: ?BlockId,
 };
+pub const CallPickName = struct { condition: SlotId, yes: SlotId, no: SlotId };
+pub const CallPair = struct { product: ProductId, left: SlotId, right: SlotId };
+pub const CallProject = struct { value: SlotId, right: bool };
+pub const CallInterpret = struct {
+    body: SlotId,
+    argument: SlotId,
+    clause: SlotId,
+    on_return: SlotId,
+    on_bare: SlotId,
+    successor: SlotId,
+    on_successor: SlotId,
+};
 
 pub const literal_source = .{
     "profile:u16",
@@ -61,8 +74,10 @@ pub const literal_source = .{
     "replies:vec(CallReply)",
     "blocks:vec(Block)",
     "entry:u32",
+    "nonempty_products_only:(CallExtension,vec(Product))",
 };
-pub const CallReply = enum(u16) { bit = 1, byte = 2 };
+pub const CallExtension = enum(u16) { products = 1 };
+pub const CallReply = enum(u16) { bit = 1, byte = 2, names = 3 };
 pub const CallBody = enum(u16) { literal = 1 };
 
 pub const literal_rules = .{ "profile:u16", "rules:remaining_bytes" };
@@ -70,7 +85,7 @@ pub const literal_runtime = .{
     "profile:u16",
     "binding:[32]u8",
     "rules:(kind:u16,version:u16,profile:u16,digest:[32]u8)",
-    "nominal_types:empty_vec",
+    "nominal_types:vec(Product)",
     "interfaces:vec(Signature)",
     "imports:vec(CallReply)",
     "constants:empty_vec",
@@ -138,6 +153,9 @@ pub const CallSort = enum(u16) {
     byte_cell = 5,
     function = 6,
     binding = 7,
+    name = 8,
+    names = 9,
+    record = 10,
 };
 pub const CallOp = enum(u16) {
     literal = 1,
@@ -157,6 +175,26 @@ pub const CallOp = enum(u16) {
     perform = 15,
     request = 16,
     request_performer = 17,
+    same_name = 18,
+    pick_name = 19,
+    pair = 20,
+    project = 21,
+    observe = 22,
+    require_true = 23,
+    interpret = 24,
+};
+
+pub const literal_product = .{ "left:CallSort", "right:CallSort" };
+pub const literal_records = .{
+    "record:(product:u32)",
+    "same_name:(left:u32,right:u32)",
+    "pick_name:(condition:u32,yes:u32,no:u32)",
+    "pair:(product:u32,left:u32,right:u32)",
+    "project:(value:u32,right:bool)",
+    "observe:(record:u32)",
+    "require_true:(condition:u32)",
+    "interpret:(body:u32,argument:u32,clause:u32,on_return:u32,on_bare:u32," ++
+        "successor:u32,on_successor:u32)",
 };
 
 pub const header = .{ "PRAX", "version:u16", "kind:u16", "body_bytes:u64", "digest:[32]u8" };
@@ -235,9 +273,26 @@ pub const Action = union(enum) {
 };
 
 pub const TrialPhase = enum(u16) { captured = 1 };
-pub const TrialNode = enum(u16) { continuation = 1, closure = 2, cell = 3 };
-pub const TrialDispatch = enum(u16) { plain = 1, handle = 2, perform = 3 };
-pub const TrialValue = enum(u16) { unit = 1, bit = 2, byte = 3, cell = 4, function = 5 };
+pub const TrialNode = enum(u16) {
+    continuation = 1,
+    closure = 2,
+    cell = 3,
+    name = 4,
+    names = 5,
+    record = 6,
+};
+pub const TrialDispatch = enum(u16) { plain = 1, handle = 2, perform = 3, interpret = 4 };
+pub const TrialRoute = enum(u16) { deep = 1, bare = 2, successor = 3 };
+pub const TrialValue = enum(u16) {
+    unit = 1,
+    bit = 2,
+    byte = 3,
+    cell = 4,
+    function = 5,
+    name = 6,
+    names = 7,
+    record = 8,
+};
 pub const TrialAccess = enum(u16) { local = 1 };
 pub const trial_cut = .{
     "profile:u16",
@@ -262,6 +317,10 @@ pub const trial_continuation = .{
     "dispatch:plain=(owner:?u32)",
     "dispatch:handle=(owner:?u32,clause:u32,id:u64)",
     "dispatch:perform=(live:bool,original_owner:u32,entered_clause:?u32)",
+    "dispatch:interpret=(owner:?u32,clause:u32,id:u64,route:TrialRoute,converting:bool)",
 };
 pub const trial_closure = .{ "block:u32", "capture:?TrialValue" };
 pub const trial_cell = .{ "access:TrialAccess", "contents:TrialValue" };
+pub const trial_atom = .{"name:u64"};
+pub const trial_names = .{ "x:u64", "y:u64" };
+pub const trial_record = .{ "left:TrialValue", "right:TrialValue" };

@@ -24,6 +24,7 @@ test "an ordinary guest caller needs no encoding errors" {
         InvalidEntry,
         InvalidImports,
         InvalidNested,
+        InvalidProduct,
         InvalidSignature,
         InvalidSite,
         InvalidSlot,

@@ -59,21 +59,39 @@ const Encoder = struct {
         return .{ .out = self.out };
     }
 
-    fn key(self: *const Encoder, v: g.Value) usize {
+    fn key(self: *const Encoder, v: g.Value) ?usize {
         return switch (v) {
             .cell => |i| i,
             .function => |i| self.run.locations + i,
-            else => unreachable,
+            .name, .names, .record => |i| self.run.locations + self.run.functions + i,
+            .unit, .bit, .byte => null,
         };
     }
 
     fn source(self: *const Encoder, k: usize) g.Value {
         if (k < self.run.locations) return .{ .cell = k };
-        return .{ .function = k - self.run.locations };
+        const rest = k - self.run.locations;
+        if (rest < self.run.functions) return .{ .function = rest };
+        const i = rest - self.run.functions;
+        return switch (self.run.liveDatum(i)) {
+            inline else => |_, kind| @unionInit(g.Value, @tagName(kind), i),
+        };
     }
 
-    fn discover(self: *Encoder, v: g.Value) u32 {
-        const k = self.key(v);
+    fn children(self: *const Encoder, ref: g.Value) [2]g.Value {
+        return switch (ref) {
+            .name, .names => .{ .unit, .unit },
+            .record => |i| blk: {
+                const row = self.run.liveDatum(i).record;
+                break :blk .{ row.left, row.right };
+            },
+            .cell => |i| .{ self.run.cells[i], .unit },
+            .function => |i| .{ self.run.closures[i].capture, .unit },
+            else => unreachable,
+        };
+    }
+
+    fn discover(self: *Encoder, k: usize) u32 {
         if (self.ids[k] == 0) {
             self.queue[self.count] = @intCast(k);
             self.count += 1;
@@ -97,17 +115,14 @@ const Encoder = struct {
         for (0..n) |i| {
             std.debug.assert(i < self.count);
             const k = self.queue[i];
-            const child = if (k < self.run.locations)
-                self.run.cells[k]
-            else
-                self.run.closures[k - self.run.locations].capture;
-            const edge = child == .cell or child == .function;
             const available = plan.len - (n - i - 1);
-            std.debug.assert(used + 1 + @as(usize, @intFromBool(edge)) <= available);
+            std.debug.assert(used < available);
             plan[used] = k;
             used += 1;
-            if (edge) {
-                plan[used] = self.discover(child);
+            for (self.children(self.source(k))) |child| {
+                const id = self.key(child) orelse continue;
+                std.debug.assert(used < available);
+                plan[used] = self.discover(id);
                 used += 1;
             }
         }
@@ -122,7 +137,7 @@ const Encoder = struct {
     fn refId(self: *Encoder, v: g.Value) u32 {
         return switch (self.phase) {
             .measure => 0,
-            .roots => self.discover(v),
+            .roots => self.discover(self.key(v).?),
             .nodes => self.take(),
         };
     }
@@ -134,6 +149,9 @@ const Encoder = struct {
             .byte => |b| .{ .byte = b },
             .cell => .{ .cell = self.refId(v) },
             .function => .{ .function = self.refId(v) },
+            .name => .{ .name = self.refId(v) },
+            .names => .{ .names = self.refId(v) },
+            .record => .{ .record = self.refId(v) },
         };
         try self.wireWriter().value(item);
     }
@@ -145,6 +163,17 @@ const Encoder = struct {
                 .owner = if (f.installation) |i| try u32Index(i) else null,
                 .clause = @fromBackingInt(try u32Index(f.clause)),
                 .attachment = f.dispatch.attachment,
+            } },
+            .interpret => .{ .interpret = .{
+                .owner = if (f.installation) |i| try u32Index(i) else null,
+                .clause = @fromBackingInt(try u32Index(f.clause)),
+                .attachment = f.dispatch.attachment,
+                .route = switch (f.route) {
+                    .deep => .deep,
+                    .bare => .bare,
+                    .successor => .successor,
+                },
+                .converting = f.converting,
             } },
             .perform => .{ .perform = .{
                 .live = f.installation == f.dispatch.owner,
@@ -165,6 +194,17 @@ const Encoder = struct {
 
     fn record(self: *Encoder, ref: g.Value) !void {
         switch (ref) {
+            .name => |i| try self.wireWriter().nameNode(@backingInt(self.run.liveDatum(i).name)),
+            .names => |i| {
+                const pair = self.run.liveDatum(i).names;
+                try self.wireWriter().namesNode(@backingInt(pair.x), @backingInt(pair.y));
+            },
+            .record => |i| {
+                const row = self.run.liveDatum(i).record;
+                try self.wireWriter().recordHeader(row.product);
+                try self.value(row.left);
+                try self.value(row.right);
+            },
             .cell => |i| {
                 const v = self.run.cells[i];
                 const sort: catalog.CallSort = switch (v) {
@@ -178,7 +218,7 @@ const Encoder = struct {
             },
             .function => |i| {
                 const closure = self.run.closures[i];
-                const b = self.run.program.block(closure.block).?;
+                const b = self.run.program.blockRef(closure.block).?;
                 try self.wireWriter().closureHeader(b.signature, closure.block, b.capture != null);
                 if (b.capture != null) try self.value(closure.capture);
             },
@@ -189,7 +229,7 @@ const Encoder = struct {
     fn start(self: *Encoder, runtime: check.Identity, nodes: usize) !void {
         const run = self.run;
         const entry = run.program.entry();
-        const entry_sig = run.program.block(entry).?.signature;
+        const entry_sig = run.program.blockRef(entry).?.signature;
         try self.wireWriter().prefix(
             runtime.binding,
             runtime.digest,
@@ -216,7 +256,7 @@ pub fn checkpoint(self: *const Trial, alloc: Allocator, max_bytes: usize) !Cut {
     std.debug.assert(run.phase == .captured and run.depth >= 1);
     if (run.origin != null) return error.ParentRequired;
     const runtime = (run.program.runtime() orelse return error.NoRuntime).identity;
-    const count = run.locations + run.functions;
+    const count = run.locations + run.functions + run.live_records;
     if (count > std.math.maxInt(u32)) return error.TooLarge;
     var size = IoWriter.Discarding.init(&.{});
     var measure: Encoder = .{ .run = run, .out = &size.writer, .phase = .measure };
@@ -232,9 +272,9 @@ pub fn checkpoint(self: *const Trial, alloc: Allocator, max_bytes: usize) !Cut {
     errdefer alloc.free(bytes);
     bytes[0..16].* = envelope.prefix(.guest_cut, n);
     var out = IoWriter.fixed(bytes[header..]);
-    // Every serialized node occupies >= 11 bytes (14 with an outgoing edge) plus
-    // 29 trailing bytes, guaranteeing >= 26 bytes headroom between `out.end` and
-    // the in-buffer tail workspace for all graph sizes.
+    // Every serialized node occupies >= 10 + 4*edges bytes (e in 0..2) plus 29
+    // trailing bytes, guaranteeing >= 26 bytes headroom between `out.end` and
+    // the in-buffer tail workspace across all graph sizes and edge counts.
     const tail = out.buffer[@intCast(start)..];
     const words = std.mem.bytesAsSlice(u32, tail[0 .. tail.len - tail.len % 4]);
     std.debug.assert(words.len >= count * 2);
@@ -284,11 +324,15 @@ pub fn restore(
         .values = run.values,
         .closures = run.closures,
         .cells = run.cells,
+        .records = run.records,
+        .record_owner = run,
     };
     try cut_check.materialize(prepared, &graph, shells);
     run.depth = graph.depth;
     run.functions = graph.functions;
     run.locations = graph.locations;
+    run.stored = graph.stored;
+    run.live_records = graph.stored;
     run.installations = graph.installations;
     run.phase = .captured;
     const imports = prepared.parsed.imports;

@@ -6,6 +6,7 @@ const Limits = @import("context.zig").Limits;
 const Identity = @import("root.zig").Identity;
 
 pub const Program = struct {
+    products: List(d.Product),
     signatures: List(d.Signature),
     replies: List(d.ReplyKind),
     blocks: List(Block),
@@ -14,6 +15,7 @@ pub const Program = struct {
 
     pub fn from(source: d.Program) Program {
         return .{
+            .products = .from(source.products),
             .signatures = .from(source.signatures),
             .replies = .from(source.replies),
             .blocks = .from(source.blocks),
@@ -84,6 +86,7 @@ fn List(comptime T: type) type {
             // read has walked every row and nested operation with these same
             // parsers. The caller keeps the bytes stable until admission returns.
             return (switch (T) {
+                d.Product => self.reader.product(),
                 d.Signature => self.reader.signature(),
                 d.ReplyKind => self.reader.reply(),
                 Block => Block.readRow(&self.reader),
@@ -114,6 +117,7 @@ pub fn read(bytes: []const u8, expected: Identity, limits: Limits) !Program {
     if (!expected.eql(.{ .digest = header.digest, .binding = header.binding }))
         return error.IdentityMismatch;
     const tables = wire.tables(header.rest, .{
+        .products = limits.products,
         .signatures = limits.signatures,
         .imports = limits.imports,
         .blocks = limits.blocks,
@@ -124,6 +128,7 @@ pub fn read(bytes: []const u8, expected: Identity, limits: Limits) !Program {
         else => |e| return e,
     };
     return .{
+        .products = .encoded(tables.products),
         .signatures = .encoded(tables.signatures),
         .operations = if (tables.all_bit_replies) tables.replies.len else 0,
         .replies = if (tables.all_bit_replies) .from(&.{}) else .encoded(tables.replies),

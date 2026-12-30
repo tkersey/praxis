@@ -2,6 +2,7 @@ const std = @import("std");
 pub const late = @import("late.zig");
 pub const coordination = @import("coordination.zig");
 pub const pending = @import("choice.zig");
+pub const names = @import("names.zig");
 const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 

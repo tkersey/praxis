@@ -1,5 +1,17 @@
-pub const Sort = union(enum) { unit, bit, byte, cell, byte_cell, function: usize, binding: usize };
-pub const ReplyKind = enum { bit, byte };
+pub const Sort = union(enum) {
+    unit,
+    bit,
+    byte,
+    cell,
+    byte_cell,
+    function: usize,
+    binding: usize,
+    name,
+    names,
+    record: usize,
+};
+pub const Product = struct { left: Sort, right: Sort };
+pub const ReplyKind = enum { bit, byte, names };
 pub const Signature = struct {
     input: Sort,
     output: Sort,
@@ -41,6 +53,21 @@ pub const Op = union(enum) {
         computation: ?Slot = null,
         nested: ?usize = null,
     },
+    same_name: Pair,
+    pick_name: struct { condition: Slot, yes: Slot, no: Slot },
+    pair: struct { product: usize, left: Slot, right: Slot },
+    project: struct { value: Slot, right: bool },
+    observe: Slot,
+    require_true: Slot,
+    interpret: struct {
+        body: Slot,
+        argument: Slot,
+        clause: Slot,
+        on_return: Slot,
+        on_bare: Slot,
+        successor: Slot,
+        on_successor: Slot,
+    },
 };
 
 pub const Block = struct {
@@ -60,5 +87,6 @@ pub const Program = struct {
     blocks: []const Block,
     operations: usize = 0,
     replies: []const ReplyKind = &.{},
+    products: []const Product = &.{},
     entry: usize = 0,
 };

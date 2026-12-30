@@ -58,8 +58,17 @@ fn tag(out: *Writer, comptime Wire: type, value: anytype) !void {
 fn sort(out: *Writer, value: d.Sort) !void {
     try tag(out, catalog.CallSort, std.meta.activeTag(value));
     switch (value) {
-        .unit, .bit, .byte, .cell, .byte_cell => {},
+        .unit, .bit, .byte, .cell, .byte_cell, .name, .names => {},
         .function, .binding => |i| try operand(out, catalog.SignatureId, i),
+        .record => |i| try operand(out, catalog.ProductId, i),
+    }
+}
+
+fn products(out: *Writer, items: []const d.Product) !void {
+    try out.writeInt(u64, items.len, .little);
+    for (items) |product| {
+        try sort(out, product.left);
+        try sort(out, product.right);
     }
 }
 
@@ -96,7 +105,7 @@ fn operation(out: *Writer, op: d.Op) !void {
     switch (op) {
         .literal => |bit| try out.writeByte(@intFromBool(bit)),
         .byte => |byte| try out.writeByte(byte),
-        .add_bytes, .both, .xor_bits, .write, .call => |pair| {
+        .add_bytes, .both, .xor_bits, .write, .call, .same_name => |pair| {
             try operand(out, catalog.SlotId, pair[0]);
             try operand(out, catalog.SlotId, pair[1]);
         },
@@ -105,6 +114,11 @@ fn operation(out: *Writer, op: d.Op) !void {
             try out.writeByte(b.index);
         },
         .copy, .negate, .fresh, .read, .perform => |i| try operand(out, catalog.SlotId, i),
+        .observe, .require_true => |i| try operand(out, catalog.SlotId, i),
+        .pick_name => |p| try operand(out, catalog.CallPickName, p),
+        .pair => |p| try operand(out, catalog.CallPair, p),
+        .project => |p| try operand(out, catalog.CallProject, p),
+        .interpret => |h| try operand(out, catalog.CallInterpret, h),
         .close => |c| try operand(out, catalog.CallClose, c),
         .handle => |h| try operand(out, catalog.CallHandle, h),
         .request => |r| try operand(out, catalog.CallRequest, r),
@@ -145,6 +159,10 @@ fn writeSource(out: *Writer, program: d.Program) !void {
     try interfaces(out, program);
     try blocks(out, program);
     try operand(out, catalog.BlockId, program.entry);
+    if (program.products.len != 0) {
+        try out.writeInt(u16, @backingInt(catalog.CallExtension.products), .little);
+        try products(out, program.products);
+    }
 }
 
 fn sourceLength(program: d.Program) !u64 {
@@ -237,7 +255,7 @@ fn writeBody(
     try out.writeInt(u16, catalog.version, .little);
     try out.writeInt(u16, catalog.open_profile, .little);
     try out.writeAll(&rules);
-    try out.writeInt(u64, 0, .little);
+    try products(out, program.products);
     try interfaces(out, program);
     try out.writeInt(u64, 0, .little);
     try blocks(out, program);
