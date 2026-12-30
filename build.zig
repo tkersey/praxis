@@ -633,7 +633,7 @@ fn addDemosAndWasm(
 
     const late_demo = b.step(
         "demo-context",
-        "Choose a classifier after recovering or joining independent streams",
+        "Recover classifier streams and a guest that calls a late-bound operation",
     );
     const late_driver = createModule(b, "apps/late.zig", target, optimize);
     late_driver.addImport("praxis", mods.lib);
@@ -707,10 +707,16 @@ fn addWasmRecovery(
 ) void {
     const wasm = b.step("wasm", "Build the standalone recovery programs for WASI");
     const test_wasm = b.step("test-wasm", "Replay the native fixtures with Wasmtime");
-    const late_wasm = b.step("test-context-wasm", "Replay the late classifier with Wasmtime");
+    const late_wasm = b.step("test-context-wasm", "Replay classifiers and a guest with Wasmtime");
     test_wasm.dependOn(late_wasm);
     const wasi_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
     const wasmtime = b.findProgramLazy(.{ .names = &.{"wasmtime"} });
+    const issue = createModule(b, "apps/guest.zig", target, optimize);
+    issue.addImport("praxis", mods.lib);
+    const guest = b.addRunArtifact(
+        b.addExecutable(.{ .name = "praxis-guest-issue", .root_module = issue }),
+    );
+    guest.has_side_effects = true;
     const fixtures = [_]RecoveryFixture{
         .{
             .name = "praxis-recover",
@@ -737,6 +743,13 @@ fn addWasmRecovery(
             .name = "praxis-join",
             .path = "test/consumer/join_recover.zig",
             .inputs = chunks,
+            .native_step = late_demo,
+            .wasi_step = late_wasm,
+        },
+        .{
+            .name = "praxis-guest-recover",
+            .path = "test/consumer/guest_recover.zig",
+            .inputs = &.{Input.output(guest, "guest.runtime", null)},
             .native_step = late_demo,
             .wasi_step = late_wasm,
         },
