@@ -76,6 +76,16 @@ pub const Op = union(enum) {
     pred0: Slot,
     is_zero: Slot,
     odd: Slot,
+
+    pub fn guard(self: Op, slots: anytype) ?bool {
+        return switch (self) {
+            .literal => |v| v,
+            .negate => |i| !slots[i].bit,
+            .both => |p| slots[p[0]].bit and slots[p[1]].bit,
+            .xor_bits => |p| slots[p[0]].bit != slots[p[1]].bit,
+            else => null,
+        };
+    }
 };
 
 pub const Block = struct {

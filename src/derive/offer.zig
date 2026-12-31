@@ -1,5 +1,6 @@
 const data = @import("praxis_data");
 const d = data.context.calls;
+const guard = @import("law").context.guard;
 const Limits = data.DerivationLimits;
 
 pub const Offer = enum { up, visit, down };
@@ -42,12 +43,9 @@ const Trace = struct {
     }
 
     fn observe(self: *Trace, slots: []const Value, op: d.Op) !Value {
+        if (guard(op, slots)) |bit| return boolean(bit);
         switch (op) {
             .copy => |i| return slots[i],
-            .literal => |b| return boolean(b),
-            .negate => |i| return boolean(!slots[i].bit),
-            .both => |p| return boolean(slots[p[0]].bit and slots[p[1]].bit),
-            .xor_bits => |p| return boolean(slots[p[0]].bit != slots[p[1]].bit),
             .read => return natural(self.cell),
             .write => |p| {
                 self.cell = slots[p[1]].number;

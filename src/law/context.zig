@@ -57,6 +57,22 @@ pub const Late = struct {
 };
 
 const data = @import("praxis_data");
+
+pub const guard = blk: {
+    const Op = data.context.calls.Op;
+    const bits = [_]bool{ false, true };
+    for (bits) |a| {
+        for (bits) |b| {
+            const slots = [_]struct { bit: bool }{ .{ .bit = a }, .{ .bit = b } };
+            if ((Op{ .literal = a }).guard(&slots) != a or
+                (Op{ .negate = 1 }).guard(&slots) != !b or
+                (Op{ .both = .{ 0, 1 } }).guard(&slots) != (a and b) or
+                (Op{ .xor_bits = .{ 0, 1 } }).guard(&slots) != (a != b))
+                @compileError("guest guard does not implement the Boolean rule");
+        }
+    }
+    break :blk Op.guard;
+};
 pub const Order = data.context.Order;
 
 pub const Support = struct {

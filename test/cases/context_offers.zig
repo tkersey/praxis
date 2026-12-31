@@ -239,6 +239,41 @@ fn variant(blocks: []const d.Block, root: usize) !p.compiler.context.Offer {
     return classify(program, root, &limits);
 }
 
+fn checkGuard(a: bool, b: bool, gate: d.Op, expected: bool) !void {
+    const body = increment.body[0..3].* ++ [_]d.Op{
+        .{ .literal = a }, no, .{ .literal = b }, gate,
+    };
+    var up = increment;
+    up.body = &body;
+    up.result = 8;
+    const entry = d.Block{ .signature = 0, .body = &.{
+        .zero, .{ .fresh = 1 }, close(1, 2), call(3, 0),
+    }, .result = 4 };
+    const program = try Checked.admit(alloc, source(&.{ entry, up }), .{});
+    defer program.deinit();
+    const guest = try Dialog.start(alloc, program, false, &names, capacity);
+    defer guest.deinit();
+    var fuel: usize = 128;
+    try equal(Dialog.Progress{ .returned = expected }, try guest.pump(&fuel));
+    var limits = Limits{};
+    if (expected) {
+        try fails(error.Unsupported, classify(program, 1, &limits));
+    } else {
+        try equal(.up, try classify(program, 1, &limits));
+    }
+}
+
+test "§6.3 execution and increment classification obey every Boolean guard row" {
+    for (0..4) |row| {
+        const a = row & 2 != 0;
+        const b = row & 1 != 0;
+        try checkGuard(a, b, .{ .literal = a }, row >= 2);
+        try checkGuard(a, b, .{ .negate = 7 }, row == 0 or row == 2);
+        try checkGuard(a, b, .{ .both = .{ 5, 7 } }, row == 3);
+        try checkGuard(a, b, .{ .xor_bits = .{ 5, 7 } }, row == 1 or row == 2);
+    }
+}
+
 fn reject(root: usize, index: usize, block: d.Block) !void {
     var blocks = terms(direct, 0);
     blocks[index] = block;

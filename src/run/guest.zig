@@ -234,7 +234,7 @@ pub const Run = struct {
 
     fn compute(self: *Run, slots: []const Value, op: d.Op) !Value {
         return switch (op) {
-            .literal => |v| .{ .bit = v },
+            .literal, .negate, .both, .xor_bits => .{ .bit = op.guard(slots).? },
             .zero => self.store(.{ .natural = &.{} }),
             .is_zero => |i| .{ .bit = self.number(slots[i]).len == 0 },
             .odd => |i| blk: {
@@ -250,9 +250,6 @@ pub const Run = struct {
             ) catch return error.ByteOverflow },
             .bit_at => |bit| .{ .bit = (slots[bit.value].byte >> bit.index) & 1 != 0 },
             .copy => |i| slots[i],
-            .negate => |i| .{ .bit = !slots[i].bit },
-            .both => |p| .{ .bit = slots[p[0]].bit and slots[p[1]].bit },
-            .xor_bits => |p| .{ .bit = slots[p[0]].bit != slots[p[1]].bit },
             .fresh => |i| blk: {
                 const id = self.locations;
                 if (id == self.cells.len) return error.NoSpace;
