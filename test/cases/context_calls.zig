@@ -194,3 +194,148 @@ test "§6.2 every scheduled prefix preserves the remaining calls and single retu
         }
     }
 }
+
+test "§13.4 cancel a silent guest while its peer continues to make progress" {
+    const Protected = p.run.context.Protected;
+    const checked = try CheckedProgram.admit(alloc, .{
+        .signatures = &.{unary},
+        .blocks = &.{
+            .{
+                .signature = 0,
+                .body = &.{ .{ .negate = 0 }, .{ .negate = 1 } },
+                .result = 2,
+                .branch = .{ .when = 0, .target = 0 },
+            },
+        },
+    }, .{});
+    defer checked.deinit();
+
+    for (0..128) |schedule| {
+        const busy = try Protected.start(alloc, checked, true, &.{}, &.{}, 0, .{});
+        const peer = try Guest.start(alloc, checked, false, .{});
+        defer peer.deinit();
+        for (0..schedule) |i| {
+            var fuel: usize = 1 + i % 31;
+            try std.testing.expect(try busy.pump(&fuel) == .paused);
+            try equal(0, fuel);
+            if (i < 2) {
+                fuel = 1;
+                try equal(@as(?bool, null), try peer.pump(&fuel));
+                try equal(0, fuel);
+            }
+        }
+        try busy.cancel(19);
+        var budget: usize = 0;
+        try std.testing.expect(try busy.pump(&budget) == .settled);
+        try equal(19, busy.status().primary.?.cancelled);
+        try busy.deinit();
+        budget = 3 - @min(schedule, 2);
+        try equal(@as(?bool, false), try peer.pump(&budget));
+        try equal(0, budget);
+    }
+}
+
+test "§6.2 bit-only starts need no record storage even at the largest declared capacity" {
+    const Dialog = p.run.context.Dialog;
+    const Protected = p.run.context.Protected;
+    const checked = try CheckedProgram.admit(alloc, .{
+        .signatures = &.{unary},
+        .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},
+    }, .{});
+    defer checked.deinit();
+    const capacity = p.run.context.Capacity{
+        .frames = 1,
+        .values = 1,
+        .closures = 0,
+        .cells = 0,
+        .records = std.math.maxInt(usize),
+    };
+    var fuel: usize = 0;
+    const plain = try Guest.start(alloc, checked, true, capacity);
+    defer plain.deinit();
+    try equal(@as(?bool, null), try plain.pump(&fuel));
+    fuel = 1;
+    try equal(@as(?bool, true), try plain.pump(&fuel));
+    try equal(0, fuel);
+    inline for (.{ Dialog.start, Dialog.startLinear }) |start| {
+        const dialog = try start(alloc, checked, false, &.{}, capacity);
+        defer dialog.deinit();
+        try std.testing.expect(try dialog.pump(&fuel) == .paused);
+        fuel = 1;
+        try equal(false, (try dialog.pump(&fuel)).returned);
+        try equal(0, fuel);
+    }
+    const protected = try Protected.start(alloc, checked, true, &.{}, &.{}, 0, capacity);
+    try std.testing.expect(try protected.pump(&fuel) == .paused);
+    try std.testing.expect(protected.status().root == null);
+    fuel = 1;
+    try std.testing.expect(try protected.pump(&fuel) == .settled);
+    try equal(true, protected.status().primary.?.returned);
+    try equal(0, fuel);
+    try protected.deinit();
+}
+
+test "§6.3 an overflowing reply computation consumes the reply and unwinds its caller once" {
+    const Dialog = p.run.context.Dialog;
+    const Protected = p.run.context.Protected;
+    const fails = std.testing.expectError;
+    const checked = try CheckedProgram.admit(alloc, .{
+        .operations = 1,
+        .products = &.{.{ .left = .byte, .right = .byte }},
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit, .requests = true },
+            unary,
+            .{ .input = .{ .record = 0 }, .output = .bit },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .request = .{ .site = 0, .payload = 0, .computation = 1 } },
+            }, .result = 2 },
+            .{ .signature = 1, .body = &.{
+                .{ .byte = 255 },
+                .{ .byte = 1 },
+                .{ .add_bytes = .{ 1, 2 } },
+            }, .result = 0 },
+            .{ .signature = 2, .capture = .byte, .body = &.{
+                .{ .observe = 0 },
+                .{ .literal = true },
+            }, .result = 3 },
+        },
+    }, .{});
+    defer checked.deinit();
+    const names = [_]Dialog.Name{@splat('C')};
+    const raw = try Dialog.start(alloc, checked, true, &names, .{});
+    defer raw.deinit();
+    var fuel: usize = 6;
+    const request = (try raw.pump(&fuel)).request;
+    try std.testing.expect(try raw.replyWith(request, false, &fuel));
+    const Legacy = error{ Captured, Finished, NoSpace, Overflow, RequirementFailed };
+    const result: Legacy!Dialog.Progress = raw.pump(&fuel);
+    try fails(error.Overflow, result);
+    try equal(0, fuel);
+
+    const duties = [_]Protected.Duty{.{ .block = 2, .resource = 7 }};
+    const guest = try Protected.start(alloc, checked, true, &names, &duties, 0, .{});
+    fuel = 2;
+    const old = (try guest.pump(&fuel)).request;
+    try std.testing.expect(!try guest.respond(old, .{ .compute = true }, &fuel));
+    try equal(old, (try guest.pump(&fuel)).request);
+    fuel = 4;
+    try std.testing.expect(try guest.respond(old, .{ .compute = false }, &fuel));
+    try fails(error.NotWaiting, guest.respond(old, .{ .value = true }, &fuel));
+    try std.testing.expect(try guest.pump(&fuel) == .paused);
+    try equal(0, fuel);
+    try equal(2, guest.status().root.?.failed);
+    try equal(1, guest.status().remaining);
+    fuel = 4;
+    const saved = (try guest.pump(&fuel)).observed.record;
+    try equal(1, saved.left().byte);
+    try equal(2, saved.right().byte);
+    try fails(error.NotWaiting, guest.respond(old, .{ .compute = true }, &fuel));
+    try std.testing.expect(try guest.pump(&fuel) == .settled);
+    try equal(0, fuel);
+    try equal(2, guest.status().primary.?.failed);
+    try equal(0, guest.status().remaining);
+    try guest.deinit();
+}

@@ -4,7 +4,13 @@ pub const coordination = @import("coordination.zig");
 pub const pending = @import("choice.zig");
 pub const joint = @import("joint.zig");
 pub const counter = @import("counter.zig");
+pub const cleanup = @import("cleanup.zig");
 pub const names = @import("names.zig");
+
+test {
+    _ = cleanup;
+}
+
 const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 

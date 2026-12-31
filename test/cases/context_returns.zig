@@ -311,3 +311,73 @@ test "§13.4 every layout observes writes at the actual return boundaries" {
         try equal(mask, altered ^ control_trace);
     }
 }
+
+fn cancelAt(checked: *const Checked, mask: u12, flags: u12, end: usize) !void {
+    const Protected = p.run.context.Protected;
+    const guest = try Protected.start(alloc, checked, false, &names, &.{}, 0, .{});
+    var fuel: usize = 8192;
+    for (0..12) |i| {
+        const q = (try guest.pump(&fuel)).request;
+        try equal(names[@backingInt(Port.increment)], q.name);
+        const skip = flags >> @intCast(11 - i) & 1 == 0;
+        try expect(try guest.respond(q, .{ .value = skip }, &fuel));
+    }
+    for (0..end + 1) |i| {
+        const bit = @as(u12, 1) << @intCast(i);
+        if (mask & bit == 0) continue;
+        const q = (try guest.pump(&fuel)).request;
+        try equal(names[@backingInt(Port.ask)], q.name);
+        if (i == end) {
+            const before = fuel;
+            try guest.cancel(@intCast(end));
+            try std.testing.expectError(
+                error.NotWaiting,
+                guest.respond(q, .{ .compute = true }, &fuel),
+            );
+            try expect(try guest.pump(&fuel) == .settled);
+            try equal(before, fuel);
+            try equal(end, guest.status().primary.?.cancelled);
+            try guest.deinit();
+            return;
+        }
+        try expect(try guest.respond(q, .{ .value = false }, &fuel));
+        const answer = (try guest.pump(&fuel)).request;
+        try equal(names[@backingInt(Port.inspect)], answer.name);
+        const parity = @popCount(flags & (bit + (bit - 1))) % 2 != 0;
+        try equal(parity, answer.payload);
+        try expect(try guest.respond(answer, .{ .value = false }, &fuel));
+    }
+    return error.MissingBarrier;
+}
+
+test "§13.4 cancellation at every visible return closes the pending callback" {
+    var count: usize = 0;
+    for (0..2048) |layout| {
+        const mask: u12 = @intCast(2048 + layout);
+        const checked = try barrierProgram(mask);
+        defer checked.deinit();
+        const flags = mask ^ 0xa35;
+        for (0..12) |i| {
+            if (mask >> @intCast(i) & 1 == 0) continue;
+            try cancelAt(checked, mask, flags, i);
+            count += 1;
+        }
+    }
+    try equal(13_312, count);
+}
+
+test "§13.4 revealing an interior return distinguishes equal final parities" {
+    for (0..11) |i| {
+        const bit = @as(u12, 1) << @intCast(i);
+        const flags = bit | bit << 1;
+        const later = try barrierProgram(2048);
+        defer later.deinit();
+        const expanded = try barrierProgram(2048 | bit);
+        defer expanded.deinit();
+        for ([_]u12{ 0, flags }) |word| {
+            try equal(0, try traceBarriers(later, 2048, word, false));
+            const visible = try traceBarriers(expanded, 2048 | bit, word, false);
+            try equal(word & bit, visible);
+        }
+    }
+}
