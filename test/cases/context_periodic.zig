@@ -191,6 +191,37 @@ test "§9.7 infer the supplement from three independently issued machines" {
 
 const small = c.Source{ .sites = &.{ .{ .width = 1 }, .{ .width = 0 } }, .initial = 1 };
 
+test "§10.3 a shared periodic proposal keeps its proof while the caller reuses the tail" {
+    var buffer: [32768]u8 align(16) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&buffer);
+    const a = region.threadSafeAllocator();
+    for (1..9) |prefix| {
+        const saved = try a.alloc(u8, prefix);
+        defer a.free(saved);
+        @memset(saved, 0x77);
+        var limits = Limits{};
+        var proposal = try compiler.proposePeriodic(a, small, &limits);
+        const work = (Limits{}).max_work - limits.max_work;
+        const end = region.end_index;
+        try expect(end > prefix and end < buffer.len);
+        const tail = try a.alloc(u8, buffer.len - end);
+        @memset(tail, 0xa5);
+        try fails(error.OutOfMemory, compiler.proposePeriodic(a, small, &limits));
+        try equal(buffer.len, region.end_index);
+        a.free(tail);
+        var m = try compiler.verifyPeriodic(a, small, proposal.proof, &limits);
+        try equal(1, try answer(m, m.entries[1], &.{ .ret, .read }));
+        m.deinit(a);
+        try equal(end, region.end_index);
+        proposal.deinit();
+        try equal(prefix, region.end_index);
+        var short = Limits{ .max_work = work - 1 };
+        try fails(error.Exhausted, compiler.proposePeriodic(a, small, &short));
+        try equal(prefix, region.end_index);
+        try expect(std.mem.allEqual(u8, saved, 0x77));
+    }
+}
+
 fn useMachine(a: std.mem.Allocator) !void {
     var limits = Limits{};
     var m = try compiler.compilePeriodic(a, small, &limits);
