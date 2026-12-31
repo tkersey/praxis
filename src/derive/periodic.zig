@@ -460,8 +460,8 @@ pub fn build(alloc: Allocator, source: c.Source, limits: *Limits) !Solution {
     var workspace: Workspace = undefined;
     var result = try buildWithin(&workspace, alloc, source, limits);
     defer workspace.deinit();
-    workspace.finish(&result);
     errdefer result.deinit();
     try limits.charge(0);
+    workspace.finish(&result);
     return result;
 }

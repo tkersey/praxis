@@ -191,6 +191,27 @@ test "§9.7 infer the supplement from three independently issued machines" {
 
 const small = c.Source{ .sites = &.{ .{ .width = 1 }, .{ .width = 0 } }, .initial = 1 };
 
+test "§10.3 a direct proposal checks expiration after releasing its last scratch" {
+    const Timer = @import("oracle").ExpireOnFree;
+    var count = Timer{ .skip = std.math.maxInt(usize) };
+    var budget = Limits{};
+    var baseline = try compiler.proposePeriodic(count.allocator(), small, &budget);
+    defer baseline.deinit();
+    const releases = std.math.maxInt(usize) - count.skip;
+    try expect(releases > 0);
+    for (0..releases) |skip| {
+        errdefer std.debug.print("proposal release={d}/{d}\n", .{ skip, releases });
+        var timer = Timer{ .skip = skip };
+        var limits = Limits{ .expired = &timer.signal };
+        if (compiler.proposePeriodic(timer.allocator(), small, &limits)) |issued| {
+            var proof = issued;
+            defer proof.deinit();
+            return error.PublishedAfterExpiration;
+        } else |err| try equal(error.Exhausted, err);
+        try expect(timer.signal.load(.monotonic));
+    }
+}
+
 test "§10.3 a shared periodic proposal keeps its proof while the caller reuses the tail" {
     var buffer: [32768]u8 align(16) = undefined;
     var region = std.heap.FixedBufferAllocator.init(&buffer);
