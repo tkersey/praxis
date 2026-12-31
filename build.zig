@@ -802,7 +802,7 @@ fn periodicFixture(
     native: *Build.Step,
     wasi: *Build.Step,
 ) RecoveryFixture {
-    const path = "test/consumer/periodic_issue.zig";
+    const path = "apps/periodic.zig";
     const issue = producerRun(b, target, optimize, mods, "praxis-periodic-issue", path);
     const inputs = b.graph.alloc(Input, 1);
     inputs[0] = Input.output(issue, "periodic", null);

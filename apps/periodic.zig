@@ -1,4 +1,5 @@
 const std = @import("std");
+const publish = @import("fixture.zig").publish;
 const p = @import("praxis");
 const c = p.data.context.periodic;
 const equal = std.testing.expectEqual;
@@ -57,5 +58,5 @@ pub fn main(init: std.process.Init) !void {
         try out.writeAll(&.{ try edge(cell.up), try edge(cell.down), try edge(cell.ret) });
     }
     try equal(bytes.len, out.end);
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = &bytes });
+    try publish(init.io, std.Io.Dir.cwd(), args[1], &.{&bytes});
 }
