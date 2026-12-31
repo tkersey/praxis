@@ -312,7 +312,53 @@ The [builder](src/derive/periodic.zig) represents every possible number of incre
 
 Select `machine.entries[flags]` once. A `run.context.Periodic` needs only the selected state and `machine.cells`. The caller can then step with `up`, `down`, `ret` or `read`. A refused move leaves the state unchanged. For two cells of the same public sort, `distinguishPeriodic` writes a separating sequence into caller scratch or returns null for the same cell.
 
-The read period is at most 255. Pending flags plus available calls at each site may use at most 30 bits. The pair, edge and state limits bound hidden rows, stored row entries and distinct cells before reachability. Proof and frontier limits count logical bytes. Work and cancellation cover construction and checking. Run `zig build demo-context test-context-wasm` to replay a trusted fixture in separate native and WASI consumers with the entry map and proof removed. These [experiments](test/cases/context_periodic.zig) start after lowering. Extracting the premises from a guest and restoring an interrupted command require separate evidence.
+The read period is at most 255. Pending flags plus available calls at each site may use at most 30 bits. The pair, edge and state limits bound hidden rows, stored row entries and distinct cells before reachability. Proof and frontier limits count logical bytes. Work and cancellation cover construction and checking. Run `zig build demo-context test-context-wasm` to replay a trusted fixture in separate native and WASI consumers with the entry map and proof removed. These [experiments](test/cases/context_periodic.zig) start after lowering. Restoring an interrupted command requires separate evidence.
+
+### Recover the private returns of a captured guest
+
+`compiler.context.compileReturns(allocator, trial, initial, windows, &limits)` reads the call chain of an inert trial at a repeatable inner request. The [example](test/cases/context_pending.zig) installs twelve decrements in reverse return order. Each saved branch decides whether its return still owes an increment. The compiler checks the call and return programs, the shared location, and the calls that interrupt private cleanup. The location must hold zero at the inner request. This profile accepts up to 30 pending decrements subject to the periodic limits above.
+
+Supply the initial budget and one window per client in execution order, starting with the inner client. Each window names the actual client block and declares its allowed decrements and optional entry grant. The compiler derives the intervals between clients. An unsupported transfer or mismatched client leaves the trial available for literal execution.
+
+Keep the admitted program alive and the returned map immutable. The map’s `select(trial, &limits)` uses another capture of the same path to produce a state borrowing the map’s cells. Dispose of the map with `deinit(allocator)`. The private return path and entry table stay with the issuer. Run `zig build demo-context test-context-wasm` to replay the projection in a separate [consumer](test/consumer/periodic_recover.zig) after the issuer exits.
+
+This projection covers private normal returns under the declared client protocol. The caller must establish client rights, the correspondence of client actions to the protocol, and that cleanup is silent and completes within the available resources. The map covers all flag assignments. A claim that every class is necessary also needs evidence that the assignments are reachable. The replay fixture uses a fixed public script. An interrupted arithmetic cursor or a live obligation needs additional state.
+
+### Translate after the decision point moves
+
+`compiler.context.compileChoice(allocator, left, right, target, &limits)` checks the three return maps describe one path. It pairs the original alternatives with the target for every pending assignment and verifies the resulting refinement. Keep the maps alive and immutable until `choice.deinit()`. This describes full assignment support. The [guest test](test/cases/context_pending.zig) reaches all 4,096 assignments and checks the image again against literal trials.
+
+While the original trial is available, call `choice.prepare(trial, grant, &slot, &limits)`. The trusted issuer supplies the authorized right, revision and retention policy. A right identifies one choice of maps and decoder. Only split classes stage a label. The slot then holds just that label and its scope, grant and status. Keep each slot stationary for the lifetime of its reservations. If another operation holds the slot, retry on `Busy` with the current owner state. A cold trial has no original request identity and can only compute an inert image.
+
+For a split class, commit the reservation against the owner's current scope before erasing the source. Keep the source on failure. Withdrawal before commit cancels the reservation. Once held, a guaranteed label must stay available for the lifetime of the slot. An optional label can expire. Use `obtain` with the original permit and an independently held scope at the decision point. These checks apply within one trusted process. Durable ownership, privacy of lookup traffic and recovery across owner failure need separate support.
+
+Start `run.context.Periodic.Conversion.init(cells, table, old, scratch)` with the checked target cells and their matching refinement table. Supply exclusive scratch for one cursor per possible target of the original class. Keep the cells immutable and the scratch disjoint from the table and cells. Keep the cursor storage private until the conversion is complete. The table can be released after initialization. Storage and work per command are bounded by that initial width.
+
+Call `follow` once per accepted command in order, supplying the actual result of each read. It advances the possible target cursors without calling the service. A missing transfer or impossible read leaves the entire conversion unchanged. If an old operation has no translation, keep the old service and abandon this conversion. Skipping an operation would put it at the wrong cut.
+
+Use `resolve(null)` when the remaining cursors agree. Otherwise supply the original conditional label with its provenance checked by the owner. The label selects the current cursor even after intervening commands. This inert operation establishes neither the origin of the label nor authorization for a change. The [choice experiment](test/cases/context_pending.zig) compares three policies on the same twelve suspended guest calls.
+
+### Keep a captured reply through interruption
+
+Use `host.context.Resident.openDialog` with an issued program and a stationary resident. Keep the program and allocator alive through `session.close(handle)`. This local owner accepts linear bit requests. It excludes nested requests, observation instructions and cleanup duties.
+
+Read `view` and pass its ticket to `pump` or `dispatch`. Private ticks change the engine epoch even when the guest revision stays fixed. At an offer, one dispatcher obtains the attempt. Pass that attempt to the adapter once and keep it through settlement. A missing response leaves the attempt unresolved and blocks another dispatch, transfer or close.
+
+Call `capture` with the same attempt and original byte. Give `apply` one unit of fuel to project the byte. Values outside 0 and 1 produce a rejection receipt. For a valid bit, one more unit delivers it. After a short budget the projected bit remains available. An identical retry under the current handle recovers the last receipt until another settlement or close.
+
+Transfer an offered or returned session with its current ticket and handle. The new handle replaces the old one. Use `transferReceipt` with the new handle and the prior ticket to recover the transfer result until the next transfer or close. Close can discard private work or an unsent offer. The [resident tests](test/cases/context_resident.zig) race two dispatchers and exercise reentry, withdrawal and retries. Process loss requires separate durable custody.
+
+### Reply to an interrupted guest
+
+`run.context.Cursor.begin` takes an admitted literal program, a captured guest cut with its independent expected point, and one nonnested bit reply. Supply the nonzero command identity, reply, initial epoch and execution capacities. Admission copies the cut, restores the trial in canonical discovery order and reserves the branch. Keep the program alive. Use each cursor from a single caller, including during allocator callbacks. Private ticks copy the graph, apply the reply and execute the guest through its next visible event.
+
+Use `pump(&fuel)` to advance. Zero fuel leaves a private command unchanged. Each tick advances the epoch without wrapping. After a pause, `checkpoint` saves the [profile 2 engine record](src/data/catalog.zig). At the first event, borrow the dialog once via `continuation()` to handle the event and continue. Release only the cursor with `deinit()`. On execution error discard the private branch and retain the original cut and reply.
+
+The engine record uses deterministic replay. Its private state is encoded by the original cut, command, capacities and exact number of literal steps. No intermediate output can occur. It can cost as many replay steps as the work already performed. Bound the bytes, guest capacities, graph scans and replay work during synchronous admission.
+
+For a shared physical allowance, pass the same fuel counter to `Limits.replay_fuel` and `pump`. Both decoding and restoration need enough fuel for the declared replay before starting it. They charge the actual replay steps even on failure. They preserve the saved epoch. Track source charges, admission and storage separately. Without this counter only the per-call `max_steps` ceiling applies to replay.
+
+`decodeInert` checks a proposed record with no freshness claim. `restore` additionally requires an independently held point, including the engine version, command input, epoch, step count and complete record digest. Neither grants live ownership. The [detached receiver](test/consumer/cursor_recover.zig) runs after the producer exits on `zig build demo-context test-context-wasm`. The [byte fixture](test/cases/context_trial_cut.zig) covers altered records and nearby valid endpoints.
 
 ### Call a closure after its creator returns
 

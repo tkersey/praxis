@@ -344,3 +344,23 @@ pub const trial_atom = .{"name:u64"};
 pub const trial_names = .{ "x:u64", "y:u64" };
 pub const trial_record = .{ "left:TrialValue", "right:TrialValue" };
 pub const trial_natural = .{"limbs:vec(u32)"};
+
+pub const EngineDelta = enum(u16) { replay = 1 };
+pub const EngineCommand = enum(u16) { bit_reply = 1 };
+pub const bit_engine = [2]u8{ 2, 0 } ++ "Praxis/Open/1/literal-bit-reply/observed/1".*;
+pub const engine_cursor = .{
+    "profile:u16",
+    "binding:[32]u8",
+    "runtime:(kind:u16,version:u16,profile:u16,digest:[32]u8)",
+    "engine:(kind:u16,version:u16,profile:u16,digest:[32]u8)",
+    "committed_cut:vec(u8)",
+    "command:EngineCommand",
+    "identity:u64",
+    "reply:bool",
+    "frames:u64,values:u64,closures:u64,cells:u64,records:u64,limbs:u64",
+    "initial_epoch:u64",
+    "delta:EngineDelta",
+    "private_steps:u64",
+    "epoch:u64",
+    "uncommitted_outputs:empty_vec",
+};

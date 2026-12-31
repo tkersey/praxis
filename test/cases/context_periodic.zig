@@ -1,5 +1,6 @@
 const std = @import("std");
 const p = @import("praxis");
+const periodic = @import("oracle").periodic;
 const joint = @import("oracle").joint;
 const choice = @import("oracle").pending;
 const c = p.data.context.periodic;
@@ -87,6 +88,14 @@ test "§9.6 all reachable distinctions have legal clients at their sort" {
     }
 }
 
+fn checkClients(m: c.Machine, clients: periodic.Clients) !void {
+    const Answers = periodic.Clients.Answers;
+    const observations = try alloc.alloc(Answers, 4096);
+    defer alloc.free(observations);
+    for (observations, 0..) |*v, raw| v.* = clients.observe(@intCast(raw));
+    try sameKernel(Answers, observations, m.entries);
+}
+
 test "§9.6 site permissions and private return operations change the kernel" {
     for ([_]usize{ 8, 12, 10, 14, 9, 13, 11, 15 }, 0..) |count, mask| {
         var sites = blocks;
@@ -94,16 +103,20 @@ test "§9.6 site permissions and private return operations change the kernel" {
         var m = try compile(.{ .sites = &sites, .initial = 1 });
         defer m.deinit(alloc);
         try equal(count, try distinct(m.entries));
+        try checkClients(m, .{ .down = @intCast(mask) });
     }
     const variants = [_][2]c.Op{ .{ .keep, .reset }, .{ .up, .reset }, .{ .pred, .up } };
-    for (variants, [_]usize{ 8, 64, 263 }) |ops, count| {
+    const words = [_][2]periodic.Action{ .{ .stay, .clear }, .{ .inc, .clear }, .{ .dec, .inc } };
+    for (variants, words, [_]usize{ 8, 64, 263 }) |ops, actions, count| {
         var m = try compile(.{ .sites = &blocks, .initial = 1, .cleanup = ops });
         defer m.deinit(alloc);
         try equal(count, try distinct(m.entries));
+        try checkClients(m, .{ .actions = actions });
     }
     var thirds = try compile(.{ .sites = &blocks, .initial = 1, .read = &.{ 0, 1, 2 } });
     defer thirds.deinit(alloc);
     try equal(40, try distinct(thirds.entries));
+    try checkClients(thirds, .{ .modulus = 3 });
 }
 
 test "§9.6 equal size does not establish translation in either direction" {
@@ -113,6 +126,8 @@ test "§9.6 equal size does not establish translation in either direction" {
     defer r.deinit(alloc);
     try equal(8, try distinct(a.entries));
     try equal(8, try distinct(r.entries));
+    try checkClients(a, .{ .down = 0 });
+    try checkClients(r, .{ .down = 0, .actions = .{ .stay, .clear } });
     try equal(a.entries[0], a.entries[3]);
     try expect(r.entries[0] != r.entries[3]);
     try equal(r.entries[1], r.entries[3]);

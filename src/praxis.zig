@@ -32,6 +32,97 @@ pub const compiler = struct {
         }
 
         const periodic = data.context.periodic;
+        const Trial = run.context.Dialog.Trial;
+        const Path = Trial.ReturnPath;
+
+        pub const Window = struct {
+            client: usize,
+            down: bool = true,
+            grant: ?u8 = null,
+        };
+
+        pub const ReturnMap = struct {
+            machine: periodic.Machine,
+            program: *const check.context.CheckedProgram,
+            inner: usize,
+            count: usize,
+            frames: [Path.max_depth]Path.Return,
+
+            pub fn deinit(self: *ReturnMap, alloc: Allocator) void {
+                self.machine.deinit(alloc);
+                self.* = undefined;
+            }
+
+            fn assignment(
+                self: *const ReturnMap,
+                trial: *const Trial,
+                limits: *data.DerivationLimits,
+            ) !u32 {
+                const path = try trial.returnPath(limits);
+                if (path.program != self.program or path.inner != self.inner or
+                    path.count != self.count) return error.DifferentPath;
+                for (self.frames[0..self.count], path.frames[0..path.count]) |a, b| {
+                    try limits.charge(1);
+                    if (!std.meta.eql(a, b)) return error.DifferentPath;
+                }
+                try limits.charge(0);
+                return path.conditions;
+            }
+
+            pub fn select(
+                self: *const ReturnMap,
+                trial: *const Trial,
+                limits: *data.DerivationLimits,
+            ) !run.context.Periodic {
+                const index = try self.assignment(trial, limits);
+                return .{ .cells = self.machine.cells, .state = self.machine.entries[index] };
+            }
+        };
+
+        pub fn compileReturns(
+            alloc: Allocator,
+            trial: *const Trial,
+            initial: u8,
+            windows: []const Window,
+            limits: *data.DerivationLimits,
+        ) !ReturnMap {
+            const path = try trial.returnPath(limits);
+            if (windows.len == 0 or windows[0].client != path.inner or
+                windows[0].grant != null) return error.DifferentPath;
+            var sites: [Path.max_depth + 1]periodic.Site = undefined;
+            var i: usize = 0;
+            var width: u8 = 0;
+            for (path.frames[0..path.count], 0..) |frame, index| {
+                try limits.charge(1);
+                if (index == 0 or path.frames[index - 1].call != frame.call) {
+                    const down = try classifyOffer(path.program, frame.call, limits);
+                    const cleanup = try classifyOffer(path.program, frame.target, limits);
+                    if (down != .down or cleanup != .up) return error.Unsupported;
+                }
+                width += 1;
+                const client = frame.client orelse continue;
+                const w = windows[i];
+                sites[i] = .{ .width = width, .down = w.down, .grant = w.grant };
+                width = 0;
+                i += 1;
+                if (i >= windows.len or windows[i].client != client) return error.DifferentPath;
+            }
+            if (width != 0) return error.Unsupported;
+            if (i + 1 != windows.len) return error.DifferentPath;
+            const last = windows[i];
+            sites[i] = .{ .width = 0, .down = last.down, .grant = last.grant };
+            return .{
+                .program = path.program,
+                .inner = path.inner,
+                .count = path.count,
+                .frames = path.frames,
+                .machine = try compilePeriodic(alloc, .{
+                    .sites = sites[0 .. i + 1],
+                    .initial = initial,
+                }, limits),
+            };
+        }
+
         const checker = @import("simulation").periodic;
         pub const verifyPeriodic = checker.verify;
         pub const proposePeriodic = derive.periodic.build;
@@ -113,6 +204,119 @@ pub const compiler = struct {
         }
 
         pub const verifyRefinement = @import("simulation").refinement.verify;
+
+        pub const Choice = struct {
+            left: *const ReturnMap,
+            right: *const ReturnMap,
+            target: *const ReturnMap,
+            supplement: derive.refinement.Solution,
+
+            pub fn deinit(self: *Choice) void {
+                self.supplement.deinit();
+                self.* = undefined;
+            }
+
+            fn combine(a: u32, b: u32, r: u32) data.context.Pair {
+                return .{ .old = @as(u64, a) << 32 | b, .target = r };
+            }
+
+            pub fn image(
+                self: Choice,
+                trial: *const Trial,
+                limits: *data.DerivationLimits,
+            ) !data.context.Pair {
+                const index = try self.left.assignment(trial, limits);
+                return combine(
+                    self.left.machine.entries[index],
+                    self.right.machine.entries[index],
+                    self.target.machine.entries[index],
+                );
+            }
+
+            pub const Grant = struct {
+                revision: u64,
+                right: u64,
+                retention: @FieldType(host.context.Permit, "retention"),
+            };
+
+            pub const Prepared = struct {
+                scope: host.context.Scope,
+                reservation: ?host.context.Reservation,
+            };
+
+            pub fn prepare(
+                self: Choice,
+                trial: *const Trial,
+                grant: Grant,
+                slot: *host.context.Slot,
+                limits: *data.DerivationLimits,
+            ) !Prepared {
+                const subject = trial.subject() orelse return error.Inert;
+                const pair = try self.image(trial, limits);
+                const scope = host.context.Scope{
+                    .subject = subject,
+                    .old = pair.old,
+                    .revision = grant.revision,
+                    .right = grant.right,
+                };
+                const table = self.supplement.table;
+                try limits.charge(3 * (1 + @as(u64, std.math.log2_int(usize, table.image.len))));
+                const label = try table.save(pair.old, pair.target);
+                try limits.charge(0);
+                return .{
+                    .scope = scope,
+                    .reservation = if (label) |value|
+                        try slot.stage(scope, grant.retention, value)
+                    else
+                        null,
+                };
+            }
+        };
+
+        pub fn compileChoice(
+            alloc: Allocator,
+            left: *const ReturnMap,
+            right: *const ReturnMap,
+            target: *const ReturnMap,
+            limits: *data.DerivationLimits,
+        ) !Choice {
+            const n = left.machine.entries.len;
+            for ([_]*const ReturnMap{ right, target }) |other| {
+                if (left.program != other.program or left.inner != other.inner or
+                    left.count != other.count or n != other.machine.entries.len)
+                    return error.DifferentPath;
+                for (0..left.count) |i| {
+                    try limits.charge(1);
+                    if (!std.meta.eql(left.frames[i], other.frames[i])) return error.DifferentPath;
+                }
+            }
+            const Pair = data.context.Pair;
+            if (n > limits.max_edges or n > limits.max_frontier_bytes / (2 * @sizeOf(Pair)))
+                return error.Exhausted;
+            try limits.charge(n);
+            try periodic.checkBacking(alloc, u8, 0);
+            var space = derive.Workspace.init(alloc);
+            defer space.deinit();
+            var solution = blk: {
+                const pairs = try space.temporary(Pair, n);
+                defer space.release(pairs);
+                for (pairs, 0..) |*pair, i| {
+                    try limits.pollScan(i);
+                    pair.* = Choice.combine(
+                        left.machine.entries[i],
+                        right.machine.entries[i],
+                        target.machine.entries[i],
+                    );
+                }
+                limits.max_frontier_bytes -= n * @sizeOf(Pair);
+                defer limits.max_frontier_bytes += n * @sizeOf(Pair);
+                break :blk try compileRefinement(space.allocator(), pairs, limits);
+            };
+            space.finish(&solution);
+            errdefer solution.deinit();
+            try limits.charge(0);
+            return .{ .left = left, .right = right, .target = target, .supplement = solution };
+        }
 
         pub fn compileRefinement(
             alloc: Allocator,

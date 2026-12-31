@@ -69,7 +69,7 @@ pub const Run = struct {
         waiting: Dialog.Request,
         joining: Dialog.Request,
         capturing: Capture,
-        captured,
+        captured: ?Dialog.Occurrence,
         copying: Copy,
         removing: Removal,
         finished: bool,
@@ -275,7 +275,10 @@ pub const Run = struct {
         };
     }
 
-    fn step(self: *Run, comptime observe: bool) !?Dialog.Event {
+    const Mode = enum { ordinary, observed, replay };
+
+    fn step(self: *Run, comptime mode: Mode) !?Dialog.Event {
+        const observe = mode != .ordinary;
         const frame = &self.frames[self.depth - 1];
         const b = frame.block;
         const slots = self.values[frame.base..][0 .. b.first() + b.body.len];
@@ -295,9 +298,11 @@ pub const Run = struct {
                 }, jump.argument, frame.installation);
                 return null;
             },
-            .returned => |v| return self.finishBlock(frame, v),
+            .returned => |v| return self.finishBlock(frame, v, mode),
             .instruction => |op| op,
         };
+        if (mode == .replay and (op == .request or op == .perform or op == .observe))
+            return error.NotPrivate;
         if (op == .request) {
             const request = op.request;
             const id = try self.occurrence();
@@ -342,7 +347,13 @@ pub const Run = struct {
         return null;
     }
 
-    fn finishBlock(self: *Run, frame: *Frame, result: Value) !?Dialog.Event {
+    fn finishBlock(
+        self: *Run,
+        frame: *Frame,
+        result: Value,
+        comptime mode: Mode,
+    ) !?Dialog.Event {
+        if (mode == .replay and self.depth == 1) return error.NotPrivate;
         if (try self.finishInterpretation(frame, result)) return null;
         if (frame.installation) |index| {
             if (index + 2 == self.depth) {
@@ -470,14 +481,35 @@ pub const Run = struct {
         return &owner[0];
     }
 
-    fn pump(run: *Run, fuel: *usize, comptime observe: bool) !Dialog.Event {
-        return run.advance(fuel, observe) catch |err| switch (err) {
+    fn pump(run: *Run, fuel: *usize, comptime mode: Mode) !Dialog.Event {
+        return run.advanceMode(fuel, mode) catch |err| switch (err) {
             error.ByteOverflow => error.Overflow,
             else => |other| other,
         };
     }
 
     pub fn advance(run: *Run, fuel: *usize, comptime observe: bool) !Dialog.Event {
+        return run.advanceMode(fuel, if (observe) .observed else .ordinary);
+    }
+
+    pub fn replayPrivate(run: *Run, count: u64, fuel: ?*usize) !void {
+        if (fuel) |shared| {
+            if (count > shared.*) return error.Exhausted;
+        }
+        var left = count;
+        while (left != 0) {
+            const offered: usize = @intCast(@min(left, std.math.maxInt(usize)));
+            var available = offered;
+            defer if (fuel) |shared| {
+                shared.* -= offered - available;
+            };
+            left -= offered;
+            if (try run.pump(&available, .replay) != .paused or available != 0)
+                return error.NotPrivate;
+        }
+    }
+
+    fn advanceMode(run: *Run, fuel: *usize, comptime mode: Mode) !Dialog.Event {
         if (run.phase == .captured or run.phase == .capturing) return error.Captured;
         if (run.phase == .finished) return error.Finished;
         while (fuel.* != 0 and run.phase != .waiting and run.phase != .joining) {
@@ -486,7 +518,7 @@ pub const Run = struct {
                 .copying => |*copy| try copy.advance(run),
                 .arithmetic, .prepending => try run.arithmeticStep(),
                 .removing => |*scan| scan.advance(run),
-                .running => if (try run.step(observe)) |event| return event,
+                .running => if (try run.step(mode)) |event| return event,
                 .capturing, .captured, .waiting, .joining, .finished => unreachable,
             }
         }
@@ -672,7 +704,8 @@ pub const Run = struct {
                     run.used_limbs = self.limbs;
                     run.locations = self.cells;
                     run.functions = self.functions;
-                    run.phase = .captured;
+                    const subject = self.request.occurrence;
+                    run.phase = .{ .captured = subject };
                 },
             }
         }
@@ -819,7 +852,7 @@ pub const Guest = opaque {
     }
 
     pub fn pump(self: *Guest, fuel: *usize) !?bool {
-        return switch (try self.state().pump(fuel, false)) {
+        return switch (try self.state().pump(fuel, .ordinary)) {
             .paused => null,
             .returned => |bit| bit,
             .request, .performed, .observed => unreachable,
@@ -833,7 +866,7 @@ pub const Guest = opaque {
 
 pub const Dialog = opaque {
     pub const Name = [16]u8;
-    const Occurrence = enum(u128) { _ };
+    pub const Occurrence = enum(u128) { _ };
     pub const Request = struct {
         occurrence: Occurrence,
         name: Name,
@@ -928,7 +961,7 @@ pub const Dialog = opaque {
     }
 
     pub fn pump(self: *Dialog, fuel: *usize) !Progress {
-        return switch (try self.state().pump(fuel, false)) {
+        return switch (try self.state().pump(fuel, .ordinary)) {
             .paused => .paused,
             .returned => |bit| .{ .returned = bit },
             .request => |request| .{ .request = request },
@@ -954,7 +987,7 @@ pub const Dialog = opaque {
     }
 
     pub fn pumpObserved(self: *Dialog, fuel: *usize) !Event {
-        return self.state().pump(fuel, true);
+        return self.state().pump(fuel, .observed);
     }
 
     pub fn beginNested(
@@ -1084,6 +1117,13 @@ pub const Dialog = opaque {
         pub const checkpoint = cut.checkpoint;
         pub const decodeInert = cut.decodeInert;
         pub const restore = cut.restore;
+        pub const ReturnPath = @import("returns.zig").Path;
+        pub const returnPath = @import("returns.zig").inspect;
+        pub fn subject(self: *const Trial) ?Occurrence {
+            const source: *const Run = @ptrCast(@alignCast(self));
+            return source.phase.captured;
+        }
+
         pub fn fork(
             self: *const Trial,
             alloc: Allocator,
@@ -1322,4 +1362,50 @@ test "§6.2 exhausting request ordinals never exposes an unissued reply slot" {
         try equal(0, fuel);
         try std.testing.expect(try dialog.pump(&fuel) == .paused);
     }
+}
+
+test "§10.2 private replay stops before dispatch, observation, request or return" {
+    const alloc = std.testing.allocator;
+    const fails = std.testing.expectError;
+    const expect = std.testing.expect;
+    const program = try Program.admit(alloc, .{
+        .operations = 1,
+        .products = &.{.{ .left = .bit, .right = .bit }},
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit, .requests = true },
+            .{ .input = .bit, .output = .bit, .performs = true },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .{ .close = .{ .block = 1 } },
+                .{ .close = .{ .block = 2 } },
+                .{ .handle = .{ .body = 1, .argument = 0, .clause = 2 } },
+                .{ .pair = .{ .product = 0, .left = 0, .right = 3 } },
+                .{ .observe = 4 },
+                .{ .request = .{ .site = 0, .payload = 0 } },
+            }, .result = 6 },
+            .{ .signature = 1, .body = &.{.{ .perform = 0 }}, .result = 1 },
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+        },
+    }, .{});
+    defer program.deinit();
+    const names = [_]Dialog.Name{@splat('P')};
+    const dialog = try Dialog.start(alloc, program, true, &names, .{});
+    defer dialog.deinit();
+    const run = dialog.state();
+    var fuel: usize = 5;
+    try fails(error.NotPrivate, run.replayPrivate(4, null));
+    try expect(run.depth == 2 and run.generation == .reserved);
+    try expect((try dialog.pumpObserved(&fuel)) == .performed);
+    try fails(error.NotPrivate, run.replayPrivate(4, null));
+    try expect(run.depth == 1 and run.frames[0].pc == 4);
+    try expect((try dialog.pumpObserved(&fuel)) == .observed);
+    try fails(error.NotPrivate, run.replayPrivate(1, null));
+    try expect(run.ordinal == 0 and run.phase == .running);
+    const request = (try dialog.pumpObserved(&fuel)).request;
+    try expect(try dialog.reply(request, true, &fuel));
+    try fails(error.NotPrivate, run.replayPrivate(1, null));
+    try expect(run.depth == 1 and run.phase == .running);
+    try expect((try dialog.pumpObserved(&fuel)).returned);
+    try expect(fuel == 0);
 }

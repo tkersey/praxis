@@ -118,7 +118,7 @@ pub const Refinement = struct {
         return lo;
     }
 
-    fn fiber(self: Refinement, old: u64) ![]align(1) const Pair {
+    pub fn fiber(self: Refinement, old: u64) ![]align(1) const Pair {
         const start = self.bound(old, false);
         if (start == self.image.len or self.image[start].old != old) return error.UnreachableInput;
         return self.image[start..self.bound(old, true)];
