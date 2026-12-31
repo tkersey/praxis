@@ -1199,6 +1199,22 @@ test "§10.3 every choice reservation returns its scratch for the next compilati
     }
     if (@import("builtin").cpu.arch == .wasm32) {
         if (@wasmMemoryGrow(0, 65536 - @wasmMemorySize(0)) == -1) return error.OutOfMemory;
+        const start: [*]u8 = @ptrFromInt(8192);
+        const span = start[0..0xffffdff0];
+        for ([_]bool{ false, true }) |shared| {
+            for ([_]usize{ 0, 1, 7, 8, 4096, 32768, peak - 1, peak, peak + 1 }) |free| {
+                var fixed = std.heap.FixedBufferAllocator.init(span);
+                const a = if (shared) fixed.threadSafeAllocator() else fixed.allocator();
+                const before = span.len - free;
+                fixed.end_index = before;
+                if (free < peak) {
+                    try fails(error.OutOfMemory, buildChoice(a, &maps));
+                } else {
+                    try buildChoice(a, &maps);
+                }
+                try equal(before, fixed.end_index);
+            }
+        }
         const last: [*]u8 = @ptrFromInt(0xfffc0000);
         try fixedChoice(&maps, last[0..262144], 1, true, true);
         try fixedChoice(&maps, last[0..262143], 1, true, true);
