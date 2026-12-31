@@ -576,3 +576,113 @@ test "§9.6 a refused call preserves the increment owed on a nested return" {
         try equal(answer, (try call.step(.read)).?);
     }
 }
+
+test "§6.2 a product-free guest restores two distinct naturals and an alias" {
+    const alloc = std.testing.allocator;
+    const run = p.run.context;
+    const program = try p.check.context.CheckedProgram.issueRuntime(alloc, .{
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .replies = &.{.bit},
+        .blocks = &.{.{ .signature = 0, .body = &.{
+            .zero,
+            .{ .prepend = .{ .high = 1, .low = std.math.maxInt(u32) } },
+            .{ .copy = 2 },
+            .{ .increment = 3 },
+            .{ .is_zero = 4 },
+            .{ .request = .{ .site = 0, .payload = 5, .repeatable = true } },
+            .{ .odd = 2 },
+            .{ .odd = 3 },
+            .{ .both = .{ 7, 8 } },
+            .{ .odd = 4 },
+            .{ .xor_bits = .{ 9, 10 } },
+            .{ .both = .{ 6, 11 } },
+        }, .result = 12 }},
+    }, .{}, .{
+        .promise = "carry",
+        .rules = "natural",
+        .observations = "zero then parity",
+        .dependencies = "",
+    }, 1024);
+    defer program.deinit();
+    const cap = run.Capacity{ .frames = 1, .values = 13, .records = 3, .limbs = 3 };
+    const cut = blk: {
+        const guest = try run.Dialog.start(alloc, program, false, &.{@splat('N')}, cap);
+        defer guest.deinit();
+        var fuel: usize = 8;
+        const request = (try guest.pump(&fuel)).request;
+        try equal(false, request.payload);
+        try equal(0, fuel);
+        const trial = try guest.capture(request);
+        break :blk try trial.checkpoint(alloc, 1024);
+    };
+    defer cut.deinit();
+    const header = try d.trial_cut.header(cut.bytes, 1024);
+    try fails(error.TooLarge, d.trial_cut.parse(header.rest, .{ .max_limbs = 2 }));
+    const wire = try d.trial_cut.parse(header.rest, .{ .max_limbs = 3 });
+    try equal(3, wire.limbs);
+    try equal(3, wire.records);
+    const saved = try run.Dialog.Trial.restore(alloc, program, cut.bytes, cut.point, .{
+        .capacity = cap,
+    });
+    defer saved.deinit();
+    for ([_]bool{ false, true }) |answer| {
+        const branch = try saved.trial().fork(alloc, answer, cap);
+        defer branch.deinit();
+        var fuel: usize = 32;
+        try equal(answer, (try branch.pump(&fuel)).returned);
+    }
+}
+
+test "§9.6 the private operation can call a returned closure over a local helper" {
+    const alloc = std.testing.allocator;
+    const calls = d.context.calls;
+    const classify = p.compiler.context.classifyOffer;
+    var step = [_]calls.Op{ .{ .read = 1 }, .{ .increment = 2 }, .{ .write = .{ 1, 3 } } };
+    const source = calls.Program{
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit },
+            .{ .input = .bit, .output = .{ .function = 0 } },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{
+                .zero,
+                .{ .fresh = 1 },
+                .{ .close = .{ .block = 1, .capture = 2 } },
+                .{ .call = .{ 3, 0 } },
+                .{ .read = 2 },
+                .{ .odd = 5 },
+            }, .result = 6 },
+            .{ .signature = 0, .capture = .natural_cell, .body = &.{
+                .{ .close = .{ .block = 2, .capture = 1 } },
+                .{ .call = .{ 2, 0 } },
+                .{ .call = .{ 3, 0 } },
+            }, .result = 4 },
+            .{ .signature = 1, .capture = .natural_cell, .body = &.{
+                .{ .close = .{ .block = 3, .capture = 1 } },
+                .{ .close = .{ .block = 4, .capture = 2 } },
+            }, .result = 3 },
+            .{ .signature = 0, .capture = .natural_cell, .body = &step, .result = 0 },
+            .{ .signature = 0, .capture = .{ .function = 0 }, .body = &.{
+                .{ .call = .{ 1, 0 } },
+            }, .result = 2 },
+        },
+    };
+    const before = try p.check.context.CheckedProgram.admit(alloc, source, .{});
+    defer before.deinit();
+    step[1] = .{ .pred0 = 2 };
+    const after = try p.check.context.CheckedProgram.admit(alloc, source, .{});
+    defer after.deinit();
+    var limits = d.DerivationLimits{};
+    try equal(p.compiler.context.Offer.up, try classify(before, 1, &limits));
+    try fails(error.Unsupported, classify(after, 1, &limits));
+    for ([_]bool{ true, false }) |odd| {
+        const program = if (odd) before else after;
+        const guest = try p.run.context.Guest.start(alloc, program, false, .{
+            .records = 2,
+            .limbs = 1,
+        });
+        defer guest.deinit();
+        var fuel: usize = 64;
+        try equal(@as(?bool, odd), try guest.pump(&fuel));
+    }
+}

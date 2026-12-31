@@ -63,7 +63,7 @@ const Encoder = struct {
         return switch (v) {
             .cell => |i| i,
             .function => |i| self.run.locations + i,
-            .name, .names, .record => |i| self.run.locations + self.run.functions + i,
+            .name, .names, .record, .natural => |i| self.run.locations + self.run.functions + i,
             .unit, .bit, .byte => null,
         };
     }
@@ -80,7 +80,7 @@ const Encoder = struct {
 
     fn children(self: *const Encoder, ref: g.Value) [2]g.Value {
         return switch (ref) {
-            .name, .names => .{ .unit, .unit },
+            .name, .names, .natural => .{ .unit, .unit },
             .record => |i| blk: {
                 const row = self.run.liveDatum(i).record;
                 break :blk .{ row.left, row.right };
@@ -152,6 +152,7 @@ const Encoder = struct {
             .name => .{ .name = self.refId(v) },
             .names => .{ .names = self.refId(v) },
             .record => .{ .record = self.refId(v) },
+            .natural => .{ .natural = self.refId(v) },
         };
         try self.wireWriter().value(item);
     }
@@ -194,6 +195,13 @@ const Encoder = struct {
 
     fn record(self: *Encoder, ref: g.Value) !void {
         switch (ref) {
+            .natural => |i| {
+                const limbs = self.run.liveDatum(i).natural;
+                self.wireWriter().naturalNode(limbs) catch |err| switch (err) {
+                    error.Malformed => unreachable,
+                    else => |other| return other,
+                };
+            },
             .name => |i| try self.wireWriter().nameNode(@backingInt(self.run.liveDatum(i).name)),
             .names => |i| {
                 const pair = self.run.liveDatum(i).names;
@@ -210,6 +218,7 @@ const Encoder = struct {
                 const sort: catalog.CallSort = switch (v) {
                     .bit => .cell,
                     .byte => .byte_cell,
+                    .natural => .natural_cell,
                     .function => .binding,
                     else => unreachable,
                 };
@@ -325,6 +334,7 @@ pub fn restore(
         .closures = run.closures,
         .cells = run.cells,
         .records = run.records,
+        .limbs = run.limbs,
         .record_owner = run,
     };
     try cut_check.materialize(prepared, &graph, shells);
@@ -332,6 +342,7 @@ pub fn restore(
     run.functions = graph.functions;
     run.locations = graph.locations;
     run.stored = graph.stored;
+    run.used_limbs = graph.used_limbs;
     run.live_records = graph.stored;
     run.installations = graph.installations;
     run.phase = .captured;

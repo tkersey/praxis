@@ -203,6 +203,8 @@ test "literal operands retain their table types and the data writer reproduces t
     try equal(c.ProductId, @FieldType(c.CallPair, "product"));
     try equal(c.SlotId, @FieldType(c.CallPair, "left"));
     try equal(c.SlotId, @FieldType(c.CallPair, "right"));
+    try equal(c.SlotId, @FieldType(c.CallPrepend, "high"));
+    try equal(u32, @FieldType(c.CallPrepend, "low"));
     const input: d.Program = .{
         .signatures = &.{unary},
         .blocks = &.{.{ .signature = 0, .body = &.{}, .result = 0 }},

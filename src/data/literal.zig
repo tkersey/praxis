@@ -21,6 +21,7 @@ fn local(comptime Id: type, raw: usize) error{IndexTooLarge}!Id {
 
 fn writeField(out: *Writer, comptime T: type, raw: anytype) !void {
     if (T == bool) return out.writeByte(@intFromBool(raw));
+    if (T == u32) return out.writeInt(u32, raw, .little);
     if (T == catalog.CallSpan) {
         try catalog.checkLocalSlots(raw.first, raw.count);
         const span = catalog.CallSpan{
@@ -58,7 +59,7 @@ fn tag(out: *Writer, comptime Wire: type, value: anytype) !void {
 fn sort(out: *Writer, value: d.Sort) !void {
     try tag(out, catalog.CallSort, std.meta.activeTag(value));
     switch (value) {
-        .unit, .bit, .byte, .cell, .byte_cell, .name, .names => {},
+        .unit, .bit, .byte, .cell, .byte_cell, .name, .names, .natural, .natural_cell => {},
         .function, .binding => |i| try operand(out, catalog.SignatureId, i),
         .record => |i| try operand(out, catalog.ProductId, i),
     }
@@ -105,6 +106,9 @@ fn operation(out: *Writer, op: d.Op) !void {
     switch (op) {
         .literal => |bit| try out.writeByte(@intFromBool(bit)),
         .byte => |byte| try out.writeByte(byte),
+        .zero => {},
+        .prepend => |p| try operand(out, catalog.CallPrepend, p),
+        .increment, .pred0, .is_zero, .odd => |i| try operand(out, catalog.SlotId, i),
         .add_bytes, .both, .xor_bits, .write, .call, .same_name => |pair| {
             try operand(out, catalog.SlotId, pair[0]);
             try operand(out, catalog.SlotId, pair[1]);

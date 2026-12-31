@@ -9,6 +9,8 @@ pub const Sort = union(enum) {
     name,
     names,
     record: usize,
+    natural,
+    natural_cell,
 };
 pub const Product = struct { left: Sort, right: Sort };
 pub const ReplyKind = enum { bit, byte, names };
@@ -68,6 +70,12 @@ pub const Op = union(enum) {
         successor: Slot,
         on_successor: Slot,
     },
+    zero,
+    prepend: struct { high: Slot, low: u32 },
+    increment: Slot,
+    pred0: Slot,
+    is_zero: Slot,
+    odd: Slot,
 };
 
 pub const Block = struct {

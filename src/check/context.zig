@@ -148,20 +148,23 @@ const Storage = struct {
         var source = input;
         for (products) |*product| product.* = source.products.take();
         for (signatures) |*sig| sig.* = source.signatures.take();
-        var has_names_reply = false;
+        var has_records = products.len != 0;
         if (source.operations != 0) {
             @memset(replies, .bit);
         } else {
             for (replies) |*reply| {
                 reply.* = source.replies.take();
-                if (reply.* == .names) has_names_reply = true;
+                if (reply.* == .names) has_records = true;
             }
         }
         var pos: usize = 0;
         for (blocks) |*dest| {
             var b = source.blocks.take();
             const body = ops[pos..][0..b.body.len];
-            for (body) |*op| op.* = b.body.take();
+            for (body) |*op| {
+                op.* = b.body.take();
+                if (op.* == .zero) has_records = true;
+            }
             dest.* = .{
                 .signature = b.signature,
                 .capture = b.capture,
@@ -181,7 +184,7 @@ const Storage = struct {
             .import_count = layout.replies,
             .replies = if (replies.len == 0) null else replies.ptr,
             .blocks = blocks,
-            .has_records = products.len != 0 or entry_input == .names or has_names_reply,
+            .has_records = has_records or entry_input == .names,
             .evidence = .none,
         };
         return .{ .owner = &owner[0], .image = image };
@@ -507,16 +510,16 @@ fn valid(source: decode.Program, sort: Sort) !void {
     switch (sort) {
         .record => |i| if (i >= source.products.len) return error.InvalidProduct,
         .function, .binding => |i| if (i >= source.signatures.len) return error.InvalidSignature,
-        .unit, .bit, .byte, .cell, .byte_cell, .name, .names => {},
+        .unit, .bit, .byte, .cell, .byte_cell, .name, .names, .natural, .natural_cell => {},
     }
 }
 
 fn validProduct(fields: d.Product, index: usize) !void {
     for ([_]Sort{ fields.left, fields.right }) |field| {
         switch (field) {
-            .unit, .bit, .byte, .name, .names => {},
+            .unit, .bit, .byte, .name, .names, .natural => {},
             .record => |i| if (i >= index) return error.InvalidProduct,
-            .function, .binding, .cell, .byte_cell => return error.InvalidProduct,
+            .function, .binding, .cell, .byte_cell, .natural_cell => return error.InvalidProduct,
         }
     }
 }
@@ -525,6 +528,7 @@ fn contents(location: Sort) !Sort {
     return switch (location) {
         .cell => .bit,
         .byte_cell => .byte,
+        .natural_cell => .natural,
         .binding => |i| .{ .function = i },
         else => error.WrongSort,
     };
@@ -624,6 +628,8 @@ const Slots = struct {
             switch (op) {
                 .literal, .negate, .both, .xor_bits, .bit_at, .same_name => break .bit,
                 .byte, .add_bytes => break .byte,
+                .zero, .prepend, .increment, .pred0 => break .natural,
+                .is_zero, .odd => break .bit,
                 .perform => {
                     const sig = self.program.signatures.at(self.block.signature);
                     break replySort(sig.perform_result);
@@ -680,6 +686,7 @@ const Slots = struct {
         return switch (sort) {
             .bit, .cell => if (cell) .cell else .bit,
             .byte, .byte_cell => if (cell) .byte_cell else .byte,
+            .natural, .natural_cell => if (cell) .natural_cell else .natural,
             .function, .binding => |sig| if (cell) .{ .binding = sig } else .{ .function = sig },
             .unit, .name, .names, .record => unreachable,
         };
@@ -700,6 +707,11 @@ fn at(slots: *Slots, i: usize) !Sort {
 
 fn require(slots: *Slots, i: usize, sort: Sort) !void {
     if (!std.meta.eql(try at(slots, i), sort)) return error.WrongSort;
+}
+
+fn unary(slots: *Slots, i: usize, input: Sort, output: Sort) !Sort {
+    try require(slots, i, input);
+    return output;
 }
 
 fn effects(caller: d.Signature, callee: d.Signature) !void {
@@ -758,19 +770,17 @@ fn infer(source: decode.Program, slots: *Slots, op: d.Op, caller: d.Signature) !
     switch (op) {
         .literal => return .bit,
         .byte => return .byte,
+        .zero => return .natural,
+        .prepend => |p| return unary(slots, p.high, .natural, .natural),
+        .increment, .pred0 => |i| return unary(slots, i, .natural, .natural),
+        .is_zero, .odd => |i| return unary(slots, i, .natural, .bit),
         .add_bytes => |pair| {
             for ([_]usize{ pair[0], pair[1] }) |i| try require(slots, i, .byte);
             return .byte;
         },
-        .bit_at => |bit| {
-            try require(slots, bit.value, .byte);
-            return .bit;
-        },
+        .bit_at => |bit| return unary(slots, bit.value, .byte, .bit),
         .copy => |i| return at(slots, i),
-        .negate => |i| {
-            try require(slots, i, .bit);
-            return .bit;
-        },
+        .negate => |i| return unary(slots, i, .bit, .bit),
         .both, .xor_bits => |pair| {
             for ([_]usize{ pair[0], pair[1] }) |i| try require(slots, i, .bit);
             return .bit;
@@ -778,6 +788,7 @@ fn infer(source: decode.Program, slots: *Slots, op: d.Op, caller: d.Signature) !
         .fresh => |i| return switch (try at(slots, i)) {
             .bit => .cell,
             .byte => .byte_cell,
+            .natural => .natural_cell,
             .function => |sig| .{ .binding = sig },
             else => error.WrongSort,
         },

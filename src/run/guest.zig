@@ -4,6 +4,7 @@ const Program = check_context.CheckedProgram;
 const cut_types = check_context.trial_cut;
 const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
+const Natural = @import("natural.zig");
 pub const Value = cut_types.Value;
 pub const Datum = cut_types.Datum;
 pub const Row = cut_types.Row;
@@ -52,6 +53,8 @@ pub const Run = struct {
     records: []Datum,
     stored: usize = 0,
     live_records: usize = 0,
+    limbs: []u32,
+    used_limbs: usize = 0,
     names: []Dialog.Name,
     generation: Generation,
     ordinal: u64 = 0,
@@ -60,6 +63,8 @@ pub const Run = struct {
     origin: ?Dialog.Occurrence = null,
     phase: union(enum) {
         running,
+        arithmetic: Natural,
+        prepending: struct { high: []const u32, copied: usize = 0 },
         waiting: Dialog.Request,
         joining: Dialog.Request,
         capturing: Capture,
@@ -114,6 +119,7 @@ pub const Run = struct {
             .unit => .unit,
             .bit => |b| .{ .bit = b },
             .byte => |b| .{ .byte = b },
+            .natural => |i| .{ .natural = self.records[i].natural },
             .name => |i| .{ .name = self.records[i].name },
             .names => |i| .{ .names = self.records[i].names },
             .record => |i| .{ .record = @ptrCast(&self.records[i].record) },
@@ -130,6 +136,7 @@ pub const Run = struct {
             .name => .{ .name = id },
             .names => .{ .names = id },
             .record => .{ .record = id },
+            .natural => .{ .natural = id },
         };
     }
 
@@ -172,9 +179,67 @@ pub const Run = struct {
         return true;
     }
 
+    fn number(self: *const Run, value: Value) []const u32 {
+        return self.records[value.natural].natural;
+    }
+
+    fn beginNumber(self: *Run, slots: []const Value, op: d.Op) !void {
+        if (self.stored == self.records.len) return error.NoSpace;
+        const free = self.limbs[self.used_limbs..];
+        if (op == .prepend) {
+            const high = self.number(slots[op.prepend.high]);
+            const low = op.prepend.low;
+            if (high.len == 0 and low == 0) return self.publishNumber(&.{});
+            if (free.len <= high.len) return error.NoSpace;
+            free[0] = low;
+            if (high.len == 0) return self.publishNumber(free[0..1]);
+            self.phase = .{ .prepending = .{ .high = high } };
+        } else {
+            const up = op == .increment;
+            const input = self.number(slots[if (up) op.increment else op.pred0]);
+            const action: Natural.Op = if (up) .increment else .pred0;
+            const cursor = Natural.start(action, input, free) catch unreachable;
+            self.phase = .{ .arithmetic = cursor };
+        }
+    }
+
+    fn publishNumber(self: *Run, digits: []const u32) !void {
+        const value = try self.store(.{ .natural = digits });
+        self.used_limbs += digits.len;
+        try self.resolve(.{ .value = value }, null);
+    }
+
+    fn arithmeticStep(self: *Run) !void {
+        if (self.phase == .prepending) {
+            const cursor = &self.phase.prepending;
+            const dest = self.limbs[self.used_limbs..];
+            dest[1 + cursor.copied] = cursor.high[cursor.copied];
+            cursor.copied += 1;
+            if (cursor.copied == cursor.high.len)
+                try self.publishNumber(dest[0 .. 1 + cursor.copied]);
+        } else {
+            var unit: usize = 1;
+            const digits = self.phase.arithmetic.pump(&unit) catch |err| {
+                self.phase = .running;
+                return switch (err) {
+                    error.ShortOutput => error.NoSpace,
+                    error.Finished => unreachable,
+                };
+            };
+            if (digits) |result| try self.publishNumber(result);
+        }
+    }
+
     fn compute(self: *Run, slots: []const Value, op: d.Op) !Value {
         return switch (op) {
             .literal => |v| .{ .bit = v },
+            .zero => self.store(.{ .natural = &.{} }),
+            .is_zero => |i| .{ .bit = self.number(slots[i]).len == 0 },
+            .odd => |i| blk: {
+                const n = self.number(slots[i]);
+                break :blk .{ .bit = n.len != 0 and n[0] & 1 == 1 };
+            },
+            .increment, .pred0, .prepend => unreachable,
             .byte => |v| .{ .byte = v },
             .add_bytes => |p| .{ .byte = std.math.add(
                 u8,
@@ -239,6 +304,8 @@ pub const Run = struct {
                     .reply_kind = self.program.replyKind(request.site).?,
                     .nested = request.nested != null,
                 } };
+            } else if (op == .increment or op == .pred0 or op == .prepend) {
+                try self.beginNumber(slots, op);
             } else if (op == .call) {
                 const pair = op.call;
                 const callee = self.closures[slots[pair[0]].function];
@@ -368,7 +435,10 @@ pub const Run = struct {
         scratch: anytype,
     ) !*Run {
         var cap = capacity;
-        if (!program.usesRecords()) cap.records = 0;
+        if (!program.usesRecords()) {
+            cap.records = 0;
+            cap.limbs = 0;
+        }
         const run = try reserveWith(alloc, program, cap, mode != .silent, mode == .dialog, scratch);
         run.linear = mode == .linear;
         return run;
@@ -383,6 +453,9 @@ pub const Run = struct {
         scratch: anytype,
     ) !*Run {
         var owner: []Run = undefined;
+        var words: []usize = undefined;
+        const per_word = @sizeOf(usize) / @sizeOf(u32);
+        const count = capacity.limbs / per_word + @intFromBool(capacity.limbs % per_word != 0);
         var run: Run = .{
             .alloc = alloc,
             .memory = undefined,
@@ -394,6 +467,7 @@ pub const Run = struct {
             .forwarding = undefined,
             .pending_records = undefined,
             .records = undefined,
+            .limbs = undefined,
             .names = undefined,
             .generation = if (active) try Generation.claim() else .none,
         };
@@ -413,9 +487,11 @@ pub const Run = struct {
             .{ &run.cells, capacity.cells },
             .{ &run.forwarding, nodes },
             .{ &run.pending_records, if (trace) capacity.records else 0 },
+            .{ &words, count },
         } ++ scratch ++ .{
             .{ &run.names, program.imports() },
         });
+        run.limbs = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(words))[0..capacity.limbs];
         owner[0] = run;
         return &owner[0];
     }
@@ -434,6 +510,7 @@ pub const Run = struct {
             fuel.* -= 1;
             switch (run.phase) {
                 .copying => |*copy| try copy.advance(run),
+                .arithmetic, .prepending => try run.arithmeticStep(),
                 .removing => |*scan| scan.advance(run),
                 .running => if (try run.step(observe)) |event| return event,
                 .capturing, .captured, .waiting, .joining, .finished => unreachable,
@@ -482,7 +559,7 @@ pub const Run = struct {
         if (self.pending_records.len == 0) return self.records[id];
         const raw = self.records[self.pending_records[id]];
         return switch (raw) {
-            .name, .names => raw,
+            .name, .names, .natural => raw,
             .record => |row| .{ .record = .{
                 .owner = row.owner,
                 .product = row.product,
@@ -494,7 +571,7 @@ pub const Run = struct {
 
     fn remapRecord(self: *const Run, v: Value) Value {
         return switch (v) {
-            inline .name, .names, .record => |old, kind| @unionInit(
+            inline .name, .names, .record, .natural => |old, kind| @unionInit(
                 Value,
                 @tagName(kind),
                 self.forwarding[old] - 1,
@@ -512,12 +589,13 @@ pub const Run = struct {
         cells: usize = 0,
         functions: usize = 0,
         records: usize = 0,
+        limbs: usize = 0,
         pending: usize = 0,
         pending_right: bool = false,
 
         fn discoverRecord(self: *Capture, run: *Run, v: Value) ?usize {
             const id = switch (v) {
-                .name, .names, .record => |index| index,
+                .name, .names, .record, .natural => |index| index,
                 else => return null,
             };
             const dest = &run.forwarding[id];
@@ -525,6 +603,7 @@ pub const Run = struct {
                 run.pending_records[self.records] = id;
                 self.records += 1;
                 dest.* = self.records;
+                if (v == .natural) self.limbs += run.records[id].natural.len;
             }
             return dest.* - 1;
         }
@@ -544,7 +623,7 @@ pub const Run = struct {
                     }
                     value.* = @unionInit(Value, @tagName(kind), dest.* - 1);
                 },
-                inline .name, .names, .record => |_, kind| {
+                inline .name, .names, .record, .natural => |_, kind| {
                     const id = self.discoverRecord(run, value.*).?;
                     value.* = @unionInit(Value, @tagName(kind), id);
                 },
@@ -616,6 +695,7 @@ pub const Run = struct {
                     const map = run.forwarding[run.stored + run.locations ..];
                     if (!self.relocate(run.closures[0..run.functions], map)) return;
                     run.live_records = self.records;
+                    run.used_limbs = self.limbs;
                     run.locations = self.cells;
                     run.functions = self.functions;
                     run.phase = .captured;
@@ -640,6 +720,18 @@ pub const Run = struct {
             } else if (to.stored < from.live_records) {
                 var item = from.liveDatum(to.stored);
                 if (item == .record) item.record.owner = to;
+                if (item == .natural) {
+                    const digits = item.natural;
+                    const out = to.limbs[to.used_limbs..][0..digits.len];
+                    if (self.slot < digits.len) {
+                        out[self.slot] = digits[self.slot];
+                        self.slot += 1;
+                        return;
+                    }
+                    item.natural = out;
+                    to.used_limbs += out.len;
+                    self.slot = 0;
+                }
                 to.records[to.stored] = item;
                 to.stored += 1;
             } else if (to.locations < from.locations) {
@@ -695,6 +787,7 @@ pub const Run = struct {
             .right = .{ .byte = code },
         } };
         self.stored = 1;
+        self.used_limbs = 0;
         self.functions = 0;
         self.locations = 0;
         self.phase = .running;
@@ -798,6 +891,7 @@ pub const Dialog = opaque {
         unit,
         bit: bool,
         byte: u8,
+        natural: []const u32,
         name: Atom,
         names: Names,
         record: *const Record,
@@ -1122,6 +1216,7 @@ pub const Dialog = opaque {
             if (capacity.records < source.live_records or
                 capacity.records - source.live_records < extra)
                 return error.NoSpace;
+            if (capacity.limbs < source.used_limbs) return error.NoSpace;
             if (capacity.frames < source.depth or capacity.values < width or
                 capacity.closures < source.functions or capacity.cells < source.locations)
                 return error.NoSpace;

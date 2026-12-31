@@ -57,6 +57,7 @@ pub const Reader = struct {
 
     fn field(self: *Reader, comptime T: type) !T {
         if (T == bool) return self.flag();
+        if (T == u32) return self.int(u32);
         if (T == catalog.CallSpan) {
             const first = try self.local(catalog.SlotId);
             const length = try self.int(u32);
@@ -104,6 +105,8 @@ pub const Reader = struct {
             .name => .name,
             .names => .names,
             .record => .{ .record = @backingInt(try self.local(catalog.ProductId)) },
+            .natural => .natural,
+            .natural_cell => .natural_cell,
         };
     }
 
@@ -137,6 +140,13 @@ pub const Reader = struct {
         return switch (try self.tag(catalog.CallOp)) {
             .literal => .{ .literal = try self.flag() },
             .byte => .{ .byte = try self.int(u8) },
+            .zero => .zero,
+            .prepend => try self.named(.prepend, catalog.CallPrepend),
+            inline .increment, .pred0, .is_zero, .odd => |k| @unionInit(
+                d.Op,
+                @tagName(k),
+                try self.slot(),
+            ),
             .bit_at => .{ .bit_at = .{
                 .value = try self.slot(),
                 .index = std.math.cast(u3, try self.int(u8)) orelse return error.Malformed,
