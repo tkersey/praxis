@@ -278,6 +278,16 @@ Run `zig build test-round` to compare a literal oracle, an independent full-hist
 
 Call `cursor.pump(&fuel)` until it returns a slice. Each unit processes one input limb or appends one carry limb. Either operation on zero costs one unit. A null result means the same cursor has more work. Keep the input stable and the scratch buffer private until completion. The result borrows scratch. On `ShortOutput`, the original value is intact and a new cursor can retry with more storage. These pauses are internal to the arithmetic operation.
 
+### Compile a periodic observation of one natural
+
+`compiler.context.compilePeriodic(allocator, source, &limits)` takes an already lowered [description](src/data/periodic.zig) of private returns, allowed calls and a nonempty repeating read word. A site consumes its low flags first. The final site has width zero. A grant replaces the remaining budget on entry to a later site. A nested call spends one unit, decrements if possible and owes an increment on return exactly when it entered at zero.
+
+The [builder](src/derive/periodic.zig) represents every possible number of increments with a finite prefix and a repeating suffix. The [checker](src/check/periodic.zig) replays each equation directly and checks by refinement that every proposed cell is distinct. It issues only cells reachable from an entry at zero. Use `proposePeriodic` and `verifyPeriodic` separately to inspect that proof. Keep inputs stable during each call. Keep the returned slices intact until release. Release the proposal with `deinit()` and the checked machine with `deinit(allocator)` in reverse acquisition order.
+
+Select `machine.entries[flags]` once. A `run.context.Periodic` needs only the selected state and `machine.cells`. The caller can then step with `up`, `down`, `ret` or `read`. A refused move leaves the state unchanged. For two cells of the same public sort, `distinguishPeriodic` writes a separating sequence into caller scratch or returns null for the same cell.
+
+The read period is at most 255. Pending flags plus available calls at each site may use at most 30 bits. The pair, edge and state limits bound hidden rows, stored row entries and distinct cells before reachability. Proof and frontier limits count logical bytes. Work and cancellation cover construction and checking. Run `zig build demo-context test-context-wasm` to replay a trusted fixture in separate native and WASI consumers with the entry map and proof removed. These [experiments](test/cases/context_periodic.zig) start after lowering. Extracting the premises from a guest and restoring an interrupted command require separate evidence.
+
 ### Call a closure after its creator returns
 
 The [two-call example](test/cases/context_calls.zig) builds ordinary blocks with `data.context.calls`. A factory returns a closure over a private cell. Calling the closure through an alias sees the first call’s write. Calling the factory again gives a separate cell.

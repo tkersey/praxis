@@ -520,3 +520,59 @@ test "§5.4 a downstream caller settles a waiting cleanup with its renewed byte 
         try guest.deinit();
     }
 }
+
+test "§9.6 a refused call preserves the increment owed on a nested return" {
+    const alloc = std.testing.allocator;
+    const periodic = d.context.periodic;
+    const compiler = p.compiler.context;
+    var limits = d.DerivationLimits{};
+    var machine = blk: {
+        const sites = try alloc.dupe(periodic.Site, &.{
+            .{ .width = 2 },
+            .{ .width = 0, .grant = 1 },
+        });
+        defer alloc.free(sites);
+        const word = try alloc.dupe(u8, &.{ 23, 23, 59 });
+        defer alloc.free(word);
+        break :blk try compiler.compilePeriodic(alloc, .{
+            .sites = sites,
+            .initial = 0,
+            .cleanup = .{ .up, .reset },
+            .read = word,
+        }, &limits);
+    };
+    defer machine.deinit(alloc);
+
+    var calls: [2]p.run.context.Periodic = undefined;
+    for (&calls, [_]usize{ 0b01, 0b10 }) |*call, flags| {
+        call.* = .{ .cells = machine.cells, .state = machine.entries[flags] };
+        try equal(null, try call.step(.ret));
+        try equal(23, (try call.step(.read)).?);
+        try equal(null, try call.step(.down));
+        try equal(null, try call.step(.up));
+        const pending = call.state;
+        try fails(error.Refused, call.step(.down));
+        try equal(pending, call.state);
+        try equal(23, (try call.step(.read)).?);
+    }
+
+    var scratch: [16]periodic.Step = undefined;
+    const script = (try compiler.distinguishPeriodic(
+        machine.cells,
+        calls[0].state,
+        calls[1].state,
+        &scratch,
+        &limits,
+    )) orelse return error.ExpectedDistinction;
+    var replay = calls;
+    var distinct = false;
+    for (script) |step| {
+        if (try replay[0].step(step) != try replay[1].step(step)) distinct = true;
+    }
+    try std.testing.expect(distinct);
+
+    for (&calls, [_]u8{ 23, 59 }) |*call, answer| {
+        try equal(null, try call.step(.ret));
+        try equal(answer, (try call.step(.read)).?);
+    }
+}

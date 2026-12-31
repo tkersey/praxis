@@ -6,9 +6,11 @@ pub const joint = @import("joint.zig");
 pub const counter = @import("counter.zig");
 pub const cleanup = @import("cleanup.zig");
 pub const names = @import("names.zig");
+pub const periodic = @import("periodic.zig");
 
 test {
     _ = cleanup;
+    _ = periodic;
 }
 
 const expect = std.testing.expect;
@@ -386,6 +388,7 @@ test "scoped histories use the first choice and the first subsequent perform" {
 /// Set a deadline at the observable boundary between scratch release
 /// and publication of a verified answer.
 pub const ExpireOnFree = struct {
+    skip: usize = 0,
     signal: std.atomic.Value(bool) = .init(false),
 
     pub fn allocator(self: *ExpireOnFree) std.mem.Allocator {
@@ -404,6 +407,6 @@ pub const ExpireOnFree = struct {
     fn release(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const self: *ExpireOnFree = @ptrCast(@alignCast(ctx));
         std.testing.allocator.rawFree(bytes, alignment, ra);
-        self.signal.store(true, .monotonic);
+        if (self.skip == 0) self.signal.store(true, .monotonic) else self.skip -= 1;
     }
 };
