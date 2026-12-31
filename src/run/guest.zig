@@ -176,7 +176,11 @@ pub const Run = struct {
         return switch (op) {
             .literal => |v| .{ .bit = v },
             .byte => |v| .{ .byte = v },
-            .add_bytes => |p| .{ .byte = try std.math.add(u8, slots[p[0]].byte, slots[p[1]].byte) },
+            .add_bytes => |p| .{ .byte = std.math.add(
+                u8,
+                slots[p[0]].byte,
+                slots[p[1]].byte,
+            ) catch return error.ByteOverflow },
             .bit_at => |bit| .{ .bit = (slots[bit.value].byte >> bit.index) & 1 != 0 },
             .copy => |i| slots[i],
             .negate => |i| .{ .bit = !slots[i].bit },
@@ -227,9 +231,9 @@ pub const Run = struct {
             const op = b.body[frame.pc];
             if (op == .request) {
                 const request = op.request;
-                self.ordinal = try std.math.add(u64, self.ordinal, 1);
+                const id = try self.occurrence();
                 self.phase = .{ .waiting = .{
-                    .occurrence = @fromBackingInt(self.generation.prefix() | self.ordinal),
+                    .occurrence = id,
                     .name = self.names[request.site],
                     .payload = slots[request.payload].bit,
                     .reply_kind = self.program.replyKind(request.site).?,
@@ -317,24 +321,34 @@ pub const Run = struct {
         return null;
     }
 
-    fn create(
+    const Start = union(enum) {
+        silent,
+        dialog: []const Dialog.Name,
+        linear: []const Dialog.Name,
+    };
+
+    pub fn create(
         alloc: Allocator,
         program: *const Program,
         entry: usize,
         input: anytype,
-        dialog: ?[]const Dialog.Name,
+        start: Start,
         capacity: Capacity,
+        scratch: anytype,
     ) !*Run {
         const target = program.blockRef(entry).?;
         const sort = program.signature(target.signature).?.input;
         if (@TypeOf(input) == bool) {
             if (sort != .bit) return error.WrongSort;
         } else if (sort != .names) return error.WrongSort;
-        const bindings = dialog orelse &.{};
+        const bindings = switch (start) {
+            .silent => &.{},
+            .dialog, .linear => |names| names,
+        };
         if (bindings.len != program.imports()) return error.WrongBindings;
         if (@TypeOf(input) != bool and capacity.records == 0) return error.NoSpace;
         try checkSpace(target, capacity.frames, capacity.values);
-        const run = try reserve(alloc, program, capacity, dialog != null);
+        const run = try reserve(alloc, program, capacity, start, scratch);
         @memcpy(run.names, bindings);
         const arg: Value = if (@TypeOf(input) == bool) .{ .bit = input } else blk: {
             run.records[0] = .{ .names = input };
@@ -346,10 +360,18 @@ pub const Run = struct {
         return run;
     }
 
-    fn reserve(alloc: Allocator, program: *const Program, capacity: Capacity, active: bool) !*Run {
+    fn reserve(
+        alloc: Allocator,
+        program: *const Program,
+        capacity: Capacity,
+        mode: std.meta.Tag(Start),
+        scratch: anytype,
+    ) !*Run {
         var cap = capacity;
         if (!program.usesRecords()) cap.records = 0;
-        return reserveWith(alloc, program, cap, active, active, .{});
+        const run = try reserveWith(alloc, program, cap, mode != .silent, mode == .dialog, scratch);
+        run.linear = mode == .linear;
+        return run;
     }
 
     pub fn reserveWith(
@@ -399,6 +421,13 @@ pub const Run = struct {
     }
 
     fn pump(run: *Run, fuel: *usize, comptime observe: bool) !Dialog.Event {
+        return run.advance(fuel, observe) catch |err| switch (err) {
+            error.ByteOverflow => error.Overflow,
+            else => |other| other,
+        };
+    }
+
+    pub fn advance(run: *Run, fuel: *usize, comptime observe: bool) !Dialog.Event {
         if (run.phase == .captured or run.phase == .capturing) return error.Captured;
         if (run.phase == .finished) return error.Finished;
         while (fuel.* != 0 and run.phase != .waiting and run.phase != .joining) {
@@ -647,6 +676,34 @@ pub const Run = struct {
         }
     };
 
+    fn occurrence(self: *Run) !Dialog.Occurrence {
+        self.ordinal = try std.math.add(u64, self.ordinal, 1);
+        return @fromBackingInt(self.generation.prefix() | self.ordinal);
+    }
+
+    pub fn rebind(self: *Run) !void {
+        if (self.phase == .waiting) self.phase.waiting.occurrence = try self.occurrence();
+    }
+
+    pub fn cleanup(self: *Run, block: usize, resource: u8, tag: u8, code: u8) void {
+        const target = self.program.blockRef(block).?;
+        const sort = self.program.signature(target.signature).?.input;
+        self.records[0] = .{ .record = .{
+            .owner = self,
+            .product = sort.record,
+            .left = .{ .byte = tag },
+            .right = .{ .byte = code },
+        } };
+        self.stored = 1;
+        self.functions = 0;
+        self.locations = 0;
+        self.phase = .running;
+        self.install(0, 0, target, .{
+            .block = block,
+            .capture = .{ .byte = resource },
+        }, .{ .record = 0 }, null);
+    }
+
     fn match(self: *Run, request: Dialog.Request) !void {
         switch (self.phase) {
             .capturing, .captured => return error.Captured,
@@ -697,7 +754,8 @@ pub const Guest = opaque {
     }
 
     pub fn start(alloc: Allocator, program: *const Program, bit: bool, capacity: Capacity) !*Guest {
-        return @ptrCast(try Run.create(alloc, program, program.entry(), bit, null, capacity));
+        const entry = program.entry();
+        return @ptrCast(try Run.create(alloc, program, entry, bit, .silent, capacity, .{}));
     }
 
     pub fn pump(self: *Guest, fuel: *usize) !?bool {
@@ -773,7 +831,9 @@ pub const Dialog = opaque {
         bindings: []const Name,
         capacity: Capacity,
     ) !*Dialog {
-        return @ptrCast(try Run.create(alloc, program, program.entry(), input, bindings, capacity));
+        const mode = Run.Start{ .dialog = bindings };
+        const entry = program.entry();
+        return @ptrCast(try Run.create(alloc, program, entry, input, mode, capacity, .{}));
     }
 
     fn state(self: *Dialog) *Run {
@@ -787,7 +847,8 @@ pub const Dialog = opaque {
         names: []const Name,
         capacity: Capacity,
     ) !*Dialog {
-        return @ptrCast(try Run.create(alloc, program, program.entry(), bit, names, capacity));
+        const mode = Run.Start{ .dialog = names };
+        return @ptrCast(try Run.create(alloc, program, program.entry(), bit, mode, capacity, .{}));
     }
 
     pub fn startLinear(
@@ -797,9 +858,8 @@ pub const Dialog = opaque {
         names: []const Name,
         capacity: Capacity,
     ) !*Dialog {
-        const self = try start(alloc, program, bit, names, capacity);
-        self.state().linear = true;
-        return self;
+        const mode = Run.Start{ .linear = names };
+        return @ptrCast(try Run.create(alloc, program, program.entry(), bit, mode, capacity, .{}));
     }
 
     pub fn deinit(self: *Dialog) void {
@@ -853,8 +913,9 @@ pub const Dialog = opaque {
             parent.program,
             entry,
             request.payload,
-            parent.names,
+            .{ .dialog = parent.names },
             capacity,
+            .{},
         );
         child.origin = request.occurrence;
         return @ptrCast(child);
@@ -1064,7 +1125,7 @@ pub const Dialog = opaque {
             if (capacity.frames < source.depth or capacity.values < width or
                 capacity.closures < source.functions or capacity.cells < source.locations)
                 return error.NoSpace;
-            const branch = try Run.reserve(alloc, source.program, capacity, true);
+            const branch = try Run.reserve(alloc, source.program, capacity, .dialog, .{});
             branch.installations = source.installations;
             branch.origin = source.origin;
             branch.phase = .{
@@ -1157,4 +1218,46 @@ test "E1 only an observed dispatch spends the last generation without imports" {
         try std.testing.expectEqual(0, fuel);
     }
     try fails(error.CounterExhausted, Dialog.start(alloc, program, false, &.{}, .{}));
+}
+
+test "§6.2 exhausting request ordinals never exposes an unissued reply slot" {
+    const alloc = std.testing.allocator;
+    const fails = std.testing.expectError;
+    const equal = std.testing.expectEqual;
+    const program = try Program.admit(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{.{
+            .signature = 0,
+            .body = &.{.{ .request = .{ .site = 0, .payload = 0 } }},
+            .result = 0,
+            .branch = .{ .when = 1, .target = 0 },
+        }},
+    }, .{});
+    defer program.deinit();
+    const last: u64 = std.math.maxInt(u64);
+    const names = [_]Dialog.Name{@splat('R')};
+    for (1..5) |count| {
+        const dialog = try Dialog.start(alloc, program, true, &names, .{});
+        defer dialog.deinit();
+        const run = dialog.state();
+        run.ordinal = last - count;
+        var fuel: usize = 3 * count + 2;
+        var prior: ?Dialog.Request = null;
+        for (0..count) |i| {
+            const q = (try dialog.pump(&fuel)).request;
+            const ordinal: u64 = @truncate(@backingInt(q.occurrence));
+            try equal(last - count + i + 1, ordinal);
+            try std.testing.expect(try dialog.reply(q, true, &fuel));
+            prior = q;
+        }
+        try fails(error.Overflow, dialog.pump(&fuel));
+        try equal(1, fuel);
+        var none: usize = 0;
+        try std.testing.expect(try dialog.pump(&none) == .paused);
+        if (prior) |q| try fails(error.NotWaiting, dialog.reply(q, false, &fuel));
+        try fails(error.Overflow, dialog.pump(&fuel));
+        try equal(0, fuel);
+        try std.testing.expect(try dialog.pump(&fuel) == .paused);
+    }
 }

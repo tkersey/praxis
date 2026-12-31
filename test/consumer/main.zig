@@ -466,3 +466,57 @@ test "an external caller recovers a pending name and checks the resident receipt
         try equal(try guest.terminal(), try owner.observe(opened.handle, next));
     }
 }
+
+test "§5.4 a downstream caller settles a waiting cleanup with its renewed byte request" {
+    const alloc = std.testing.allocator;
+    const Protected = p.run.context.Protected;
+    const program = try p.check.context.CheckedProgram.admit(alloc, .{
+        .replies = &.{.byte},
+        .products = &.{.{ .left = .byte, .right = .byte }},
+        .signatures = &.{
+            .{ .input = .bit, .output = .bit },
+            .{ .input = .{ .record = 0 }, .output = .bit, .requests = true },
+        },
+        .blocks = &.{
+            .{ .signature = 0, .body = &.{}, .result = 0 },
+            .{ .signature = 1, .capture = .byte, .body = &.{
+                .{ .bit_at = .{ .value = 1, .index = 0 } },
+                .{ .request = .{ .site = 0, .payload = 2 } },
+                .{ .bit_at = .{ .value = 3, .index = 7 } },
+            }, .result = 4 },
+        },
+    }, .{});
+    defer program.deinit();
+    const duties = [_]Protected.Duty{.{ .block = 1, .resource = 17 }};
+    for ([_]u8{ 127, 128 }) |byte| {
+        const guest = try Protected.start(alloc, program, true, &.{@splat('C')}, &duties, 1, .{});
+        var fuel: usize = 16;
+        const old = (try guest.pump(&fuel)).request;
+        try equal(.byte, old.reply_kind);
+        try equal(true, old.payload);
+        const pending = guest.pendingCleanup().?;
+        try equal(old, pending.binding);
+        const acquired = Protected.Acquired{
+            .operation = pending.operation,
+            .reply = .{ .byte = byte },
+        };
+        try guest.cancel(9);
+        const before = fuel;
+        const live = (try guest.pump(&fuel)).request;
+        try fails(error.WrongRequest, guest.respond(old, .{ .byte = byte }, &fuel));
+        try equal(before, fuel);
+        try equal(1, guest.status().remaining);
+        try equal(pending.operation, guest.pendingCleanup().?.operation);
+        try equal(true, try guest.respondAcquired(live, acquired, &fuel));
+        try std.testing.expect(try guest.pump(&fuel) == .settled);
+        const status = guest.status();
+        try equal(0, status.remaining);
+        try equal(true, status.root.?.returned);
+        if (byte < 128) {
+            try equal(17, status.primary.?.cleanup_failed);
+        } else {
+            try equal(true, status.primary.?.returned);
+        }
+        try guest.deinit();
+    }
+}

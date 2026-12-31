@@ -441,6 +441,8 @@ fn addTestSuites(
     };
 }
 
+const Suite = struct { *Build.Step, []const u8 };
+
 fn registerCaseSuites(
     b: *Build,
     target: Build.ResolvedTarget,
@@ -451,7 +453,6 @@ fn registerCaseSuites(
 ) void {
     const kernel, const boundary, const strategy, const stream = groups[0..4].*;
     const protocol, const lineage, const context = groups[4..].*;
-    const Suite = struct { *Build.Step, []const u8 };
     const suites = [_]Suite{
         .{ kernel, "finite" },
         .{ kernel, "transposition" },
@@ -502,6 +503,7 @@ fn registerCaseSuites(
         .{ context, "context_returns" },
         .{ context, "context_joint" },
         .{ context, "context_counter" },
+        .{ context, "context_control" },
     };
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {

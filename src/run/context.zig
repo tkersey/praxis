@@ -252,4 +252,5 @@ pub fn admitLateJoin(
 
 pub const Guest = @import("guest.zig").Guest;
 pub const Dialog = @import("guest.zig").Dialog;
+pub const Protected = @import("protected.zig").Protected;
 pub const Capacity = @import("guest.zig").Capacity;

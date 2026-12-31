@@ -380,9 +380,31 @@ Check `request.reply_kind` before responding. For a byte site, use `dialog.respo
 
 A request may name an earlier closure in its `computation` slot. The closure takes a bit and returns the site's declared reply type. The caller can still supply the reply directly. With `dialog.replyWith(request, input, &fuel)`, one unit of fuel enters the offered closure. Zero fuel or insufficient frame or slot space leaves the request open. After entry the caller cannot reply a second time. The guest can pause inside the computation, and its return value fills the original reply slot.
 
-For a captured request, `trial.forkWith(allocator, input, successor, capacity)` first copies the branch, then starts the computation under the chosen handler. Pass `null` to keep the saved handler. If entry runs out of space during a pump, discard that branch and try another. The [computed reply example](test/cases/context_computed.zig) checks the receiving clause and captures again inside it. This supports guest-provided closures and inert requests. Guest exceptions and cleanup during unwinding remain open.
+For a captured request, `trial.forkWith(allocator, input, successor, capacity)` first copies the branch, then starts the computation under the chosen handler. Pass `null` to keep the saved handler. If entry runs out of space during a pump, discard that branch and try another. The [computed reply example](test/cases/context_computed.zig) checks the receiving clause and captures again inside it. This supports guest-provided closures and inert requests. These capture and fork operations do not transfer cleanup duties.
 
 For a `.performer` request, the injected computation and the suspended body share the selected receiver. The clause that requested the computation keeps its enclosing receiver. An offered computation must work in both environments. If it performs an operation, its declared operation result must match the enclosing clause’s output as well as the ambient operation result. A shallow reply inside the computation can remove the selected handler. A later attempt by the old clause to choose a successor for that removed handler returns `NoSuccessor`.
+
+### Cancel a guest and settle its resources
+
+`run.context.Protected.start` starts a private Boolean dialog and acquires an ordered list of cleanup duties in one allocation. Each duty names a checked block and a byte resource. Keep the program alive until `deinit()`. Keep names and duties stable throughout `start`, including allocator callbacks. You can release those two arrays when it returns. Use a single owner without reentry. Drive it with `pump` and `respond`. Record observations and slices from `status()` borrow the run until the next operation.
+
+A return, guest failure, `cancel(reason)` or `dispose()` closes ordinary replies. The interpreter then runs each duty from last to first. The cleanup block captures the resource byte and receives a record of two bytes describing the current primary exit.
+
+| Left byte | Exit | Right byte |
+| --- | --- | --- |
+| 0 | Return | Result bit |
+| 1 | Guest failure, including in a reply computation | 1 for a failed assertion or 2 for byte overflow |
+| 2 | Cancellation | Reason |
+| 3 | Disposal | 0 |
+| 4 | Cleanup failure | Resource byte |
+
+A cleanup succeeds by returning true. False, a failed assertion or byte overflow records the resource as failed. The first cleanup failure replaces a normal result. Further failures and all failures during exceptional exits appear in order in `status().secondary`. Inspect `root` for the original exit, `primary` for the current outcome and `remaining` for duties still owed.
+
+During unwinding, `cancel` records the reason and number of remaining duties, even between calls to cleanup blocks. A waiting cleanup keeps its place and gets a fresh request binding. A full log returns `LogFull` without changing the wait. After settlement, `cancel` returns `Settled`.
+
+Use `respond` for a fresh reply. To reuse an answer you already obtained, save the operation from `pendingCleanup()` with the answer when you acquire it. Call `respondAcquired` with that pair and the current binding. It checks both identities even when the name and payload repeat. See the [downstream example](test/consumer/main.zig). A renewed binding says nothing about external delivery.
+
+This linear profile excludes nested requests. The body can use loops, calls and local handlers. Cleanup blocks are straight-line code over bits, bytes, records, observations, assertions and one-shot bit or byte requests. Admission reserves their workspace and request identities up front. If the body runs out of space, call `dispose()` and keep pumping. Supply fuel and answer pending requests until `.settled`, then call `deinit()`.
 
 ## Write a consumer
 
