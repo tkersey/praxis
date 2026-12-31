@@ -198,7 +198,9 @@ pub const Run = struct {
             const up = op == .increment;
             const input = self.number(slots[if (up) op.increment else op.pred0]);
             const action: Natural.Op = if (up) .increment else .pred0;
-            const cursor = Natural.start(action, input, free) catch unreachable;
+            const cursor = Natural.start(action, input, free) catch |err| switch (err) {
+                error.InvalidNatural, error.Overlap => unreachable,
+            };
             self.phase = .{ .arithmetic = cursor };
         }
     }
