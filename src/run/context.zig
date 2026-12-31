@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Limits = d.DerivationLimits;
 
 pub const Natural = @import("natural.zig");
+pub const Cursor = @import("cursor.zig").Cursor;
 
 const Index = struct {
     alloc: Allocator,
@@ -259,6 +260,64 @@ pub const Periodic = struct {
     const c = d.context.periodic;
     cells: []const c.Cell,
     state: u32,
+
+    pub const Observation = union(c.Step) { up, down, ret, read: u8 };
+
+    pub const Conversion = struct {
+        cells: []const c.Cell,
+        cursors: []u32,
+
+        pub fn init(
+            cells: []const c.Cell,
+            table: d.context.Refinement,
+            old: u64,
+            storage: []u32,
+        ) !Conversion {
+            const row = try table.fiber(old);
+            if (row.len > storage.len) return error.NoSpace;
+            for (row) |pair| {
+                if (pair.target >= cells.len or pair.target >= c.none) return error.InvalidMachine;
+            }
+            const cursors = storage[0..row.len];
+            for (cursors, row) |*id, pair| id.* = @intCast(pair.target);
+            return .{ .cells = cells, .cursors = cursors };
+        }
+
+        pub fn resolve(self: Conversion, label: ?u32) !Periodic {
+            if (label) |i| {
+                if (self.cursors.len == 1 or i >= self.cursors.len) return error.InvalidLabel;
+                const id = self.cursors[i];
+                if (id == c.none) return error.InconsistentObservation;
+                return .{ .cells = self.cells, .state = id };
+            }
+            var unique: u32 = c.none;
+            for (self.cursors) |id| {
+                if (id == c.none) continue;
+                if (unique != c.none and unique != id) return error.MissingSupport;
+                unique = id;
+            }
+            if (unique == c.none) return error.InconsistentObservation;
+            return .{ .cells = self.cells, .state = unique };
+        }
+
+        fn next(self: Conversion, id: u32, fact: Observation) !u32 {
+            if (id == c.none) return c.none;
+            var target = Periodic{ .cells = self.cells, .state = id };
+            if (try target.step(fact)) |read| {
+                if (read != fact.read) return c.none;
+            }
+            return target.state;
+        }
+
+        pub fn follow(self: Conversion, fact: Observation) !void {
+            var possible = false;
+            for (self.cursors) |id| {
+                if (try self.next(id, fact) != c.none) possible = true;
+            }
+            if (!possible) return error.InconsistentObservation;
+            for (self.cursors) |*id| id.* = try self.next(id.*, fact);
+        }
+    };
 
     pub fn step(self: *Periodic, action: c.Step) !?u8 {
         if (self.state >= self.cells.len) return error.InvalidMachine;

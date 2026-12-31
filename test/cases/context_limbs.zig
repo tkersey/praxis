@@ -522,3 +522,63 @@ test "§10.3 odd limb capacity preserves a fixed-buffer prefix on failure and re
     try equal(prior.len, fixed.end_index);
     try slices(u8, "abc", prior);
 }
+
+test "§10.2 replay every private step across copying, borrow, carry and prepending" {
+    const Cursor = p.run.context.Cursor;
+    const main = d.Block{ .signature = 0, .body = &.{
+        .{ .close = .{ .block = 1 } },
+        .{ .call = .{ 1, 0 } },
+        .{ .project = .{ .value = 2, .right = false } },
+        .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+        .{ .pred0 = 3 },
+        .{ .increment = 5 },
+        .{ .prepend = .{ .high = 6, .low = 42 } },
+        .{ .pair = .{ .product = 0, .left = 5, .right = 7 } },
+        .{ .observe = 8 },
+    }, .result = 4 };
+    var terms = source;
+    terms.blocks = &.{ main, factory };
+    const program = try Checked.issueRuntime(alloc, terms, .{}, .{
+        .promise = "one reply",
+        .rules = "literal",
+        .observations = "limbs",
+        .dependencies = "",
+    }, 2048);
+    defer program.deinit();
+    const cap = Capacity{ .frames = 2, .values = 24, .records = 8, .limbs = 24, .closures = 1 };
+    const cut = blk: {
+        const guest = try Dialog.start(alloc, program, false, &names, cap);
+        defer guest.deinit();
+        break :blk try (try capture(guest)).checkpoint(alloc, 2048);
+    };
+    defer cut.deinit();
+    const input = Cursor.Input{
+        .identity = 4,
+        .answer = true,
+        .initial_epoch = 2,
+        .capacity = cap,
+    };
+    const limits = Cursor.Limits{ .guest = .{ .capacity = cap } };
+    const active = try Cursor.begin(alloc, program, cut.bytes, cut.point, input, limits.guest);
+    defer active.deinit();
+    var total: usize = 0;
+    for (0..80) |tick| {
+        const saved = try active.checkpoint(alloc, 4096);
+        defer saved.deinit();
+        const cold = try Cursor.restore(alloc, program, saved.bytes, saved.point, limits);
+        defer cold.deinit();
+        var fuel: usize = 100;
+        try checkPair(try cold.pump(&fuel), &predecessor, &([_]u32{42} ++ power));
+        if (tick == 0) total = 100 - fuel;
+        try equal(total, tick + 100 - fuel);
+        fuel = 1;
+        const event = try active.pump(&fuel);
+        if (tick + 1 == total) {
+            try checkPair(event, &predecessor, &([_]u32{42} ++ power));
+            try std.testing.expect(total > 30);
+            return;
+        }
+        try equal(Dialog.Event.paused, event);
+    }
+    return error.Stalled;
+}

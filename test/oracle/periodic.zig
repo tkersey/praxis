@@ -11,6 +11,49 @@ pub const Program = struct {
     word: []const u8,
 };
 
+pub const Clients = struct {
+    down: u3 = 0b111,
+    actions: [2]Action = .{ .stay, .inc },
+    modulus: u8 = 2,
+
+    pub const Answers = [13][4]u8;
+
+    pub fn observe(self: Clients, flags: u12) Answers {
+        std.debug.assert(self.modulus == 2 or self.modulus == 3);
+        var answers: Answers = undefined;
+        for (&answers, 0..) |*scripts, increments| {
+            for (scripts, 0..) |*answer, probe| {
+                var pending = flags;
+                var value: u8 = @intCast(increments);
+                answer.* = 0;
+                for (0..3) |block| {
+                    for (0..4) |_| {
+                        value = apply(self.actions[pending & 1], value);
+                        pending >>= 1;
+                    }
+                    answer.* = (answer.* << 2) | (value % self.modulus);
+                    if (probe != block + 1) continue;
+                    const allowed = self.down & (@as(u3, 1) << @intCast(block)) != 0;
+                    const owed = allowed and value == 0;
+                    value = if (allowed) value -| 1 else value + 1;
+                    answer.* = (answer.* << 2) | (value % self.modulus);
+                    value += @intFromBool(owed);
+                }
+            }
+        }
+        return answers;
+    }
+};
+
+fn apply(action: Action, value: u8) u8 {
+    return switch (action) {
+        .stay => value,
+        .inc => value + 1,
+        .dec => value -| 1,
+        .clear => 0,
+    };
+}
+
 const State = struct {
     flags: u8,
     budget: u8,
@@ -77,12 +120,7 @@ const Graph = struct {
             ret.depth -= 1;
         } else if (ret.site < p.blocks.len) {
             for (0..p.blocks[ret.site]) |_| {
-                ret.counter = switch (p.actions[ret.flags & 1]) {
-                    .stay => ret.counter,
-                    .inc => ret.counter + 1,
-                    .dec => ret.counter -| 1,
-                    .clear => 0,
-                };
+                ret.counter = apply(p.actions[ret.flags & 1], ret.counter);
                 ret.flags >>= 1;
             }
             ret.site += 1;

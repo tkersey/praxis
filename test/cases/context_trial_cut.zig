@@ -47,7 +47,11 @@ const expected = Trial.ExpectedPoint{
 const fixture = fixture_prefix ++ expected.cut ++ fixture_body;
 
 fn issue() !*const Checked {
-    return Checked.issueRuntime(alloc, .{
+    return issueWith(alloc);
+}
+
+fn issueWith(a: std.mem.Allocator) !*const Checked {
+    return Checked.issueRuntime(a, .{
         .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
         .replies = &.{.bit},
         .blocks = &.{.{
@@ -1643,4 +1647,319 @@ test "prepare rejects record and name nodes when program.usesRecords() is false"
     const no_alloc = std.testing.failing_allocator;
     try fails(error.Malformed, Trial.decodeInert(no_alloc, program, forged, .{}));
     try fails(error.Malformed, Trial.restore(no_alloc, program, forged, point, .{}));
+}
+
+const Cursor = p.run.context.Cursor;
+const command = Cursor.Input{
+    .identity = 43,
+    .answer = false,
+    .capacity = .{ .frames = 1, .values = 4, .closures = 0, .cells = 0, .records = 0 },
+    .initial_epoch = 7,
+};
+const engine_bytes = 508;
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len != 2) return error.ExpectedOutputPath;
+    const a = init.gpa;
+    const program = try issueWith(a);
+    defer program.deinit();
+    const guest = try Dialog.start(a, program, true, &names, capacity);
+    defer guest.deinit();
+    const cut = try (try capture(guest)).checkpoint(a, fixture.len);
+    defer cut.deinit();
+    try equal(expected, cut.point);
+    const run = try Cursor.begin(a, program, cut.bytes, cut.point, command, .{});
+    defer run.deinit();
+    var fuel: usize = 2;
+    try equal(Dialog.Event.paused, try run.pump(&fuel));
+    const image = try run.checkpoint(a, engine_bytes);
+    defer image.deinit();
+    const reference = engineFixture();
+    try std.testing.expectEqualSlices(u8, &reference, image.bytes);
+    var output = try std.Io.Dir.cwd().createFileAtomic(init.io, args[1], .{ .replace = true });
+    defer output.deinit(init.io);
+    try output.file.writeStreamingAll(init.io, program.runtime().?.bytes);
+    try output.file.writeStreamingAll(init.io, image.bytes);
+    try output.replace(init.io);
+}
+
+fn startCursor(a: std.mem.Allocator, program: *const Checked, n: usize) !Cursor.Snapshot {
+    const run = try Cursor.begin(a, program, &fixture, expected, command, .{});
+    errdefer run.deinit();
+    var fuel = n;
+    try equal(Dialog.Event.paused, try run.pump(&fuel));
+    try equal(0, fuel);
+    const saved = try run.checkpoint(alloc, engine_bytes);
+    run.deinit();
+    return saved;
+}
+
+fn roundTripCursor(a: std.mem.Allocator, program: *const Checked) !void {
+    const saved = try startCursor(a, program, 2);
+    defer saved.deinit();
+    try equal(engine_bytes, saved.bytes.len);
+    try equal(2, saved.point.endpoint.steps);
+    try equal(9, saved.point.endpoint.epoch);
+    const restored = try Cursor.restore(a, program, saved.bytes, saved.point, .{});
+    defer restored.deinit();
+    try fails(error.NoBoundary, restored.continuation());
+    const again = try restored.checkpoint(a, engine_bytes);
+    defer again.deinit();
+    try std.testing.expectEqualSlices(u8, saved.bytes, again.bytes);
+    var fuel: usize = 20;
+    const request = (try restored.pump(&fuel)).request;
+    try equal(17, fuel);
+    try equal(true, request.payload);
+    try equal(names[0], request.name);
+    try fails(error.Finished, restored.pump(&fuel));
+    try fails(error.Finished, restored.checkpoint(a, engine_bytes));
+    const dialog = try restored.continuation();
+    try fails(error.NoBoundary, restored.continuation());
+    try std.testing.expect(try dialog.reply(request, true, &fuel));
+    try equal(true, (try dialog.pump(&fuel)).returned);
+}
+
+test "§10.2 a bit reply resumes its private copy at the exact step" {
+    const program = try issue();
+    defer program.deinit();
+    try std.testing.checkAllAllocationFailures(alloc, roundTripCursor, .{program});
+    var bytes: [32768]u8 align(16) = undefined;
+    for (1..9) |offset| {
+        var space = std.heap.FixedBufferAllocator.init(&bytes);
+        space.end_index = offset;
+        try roundTripCursor(space.allocator(), program);
+        try equal(offset, space.end_index);
+    }
+    for (0..5) |pause| {
+        const first = try startCursor(alloc, program, pause);
+        defer first.deinit();
+        const other = try startCursor(alloc, program, (pause + 1) % 5);
+        defer other.deinit();
+        try Cursor.decodeInert(alloc, program, other.bytes, .{});
+        try fails(error.IdentityMismatch, Cursor.restore(
+            std.testing.failing_allocator,
+            program,
+            other.bytes,
+            first.point,
+            .{},
+        ));
+        const resumed = try Cursor.restore(alloc, program, first.bytes, first.point, .{});
+        defer resumed.deinit();
+        var zero: usize = 0;
+        try equal(Dialog.Event.paused, try resumed.pump(&zero));
+        var fuel: usize = 9;
+        const reply = (try resumed.pump(&fuel)).request;
+        try equal(4 + pause, fuel);
+        try equal(names[0], reply.name);
+    }
+}
+
+fn le(comptime n: u8) [8]u8 {
+    return .{ n, 0, 0, 0, 0, 0, 0, 0 };
+}
+
+fn resealEngine(bytes: []u8) void {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(bytes[0..16]);
+    hash.update(bytes[48..]);
+    hash.final(bytes[16..48]);
+}
+
+fn engineFixture() [engine_bytes]u8 {
+    const pre = "PRAX".* ++ [_]u8{ 1, 0, 6, 0, 204, 1, 0, 0, 0, 0, 0, 0 };
+    const profile = [_]u8{ 2, 0 } ++ expected.runtime.binding;
+    const runtime = [_]u8{ 11, 0, 1, 0, 2, 0 } ++ expected.runtime.digest;
+    const engine_id = digest("6cac96ffa642341ea668503481309c42d8165094f7cd972968d69afaafd90c94");
+    const engine = [_]u8{ 24, 0, 1, 0, 2, 0 } ++ engine_id;
+    const input = [_]u8{ 1, 0 } ++ le(43) ++ [_]u8{0};
+    const cap = le(1) ++ le(4) ++ le(0) ++ le(0) ++ le(0) ++ le(0);
+    const suffix = le(7) ++ [_]u8{ 1, 0 } ++ le(2) ++ le(9) ++ le(0);
+    var buffer = pre ++ @as([32]u8, undefined) ++ profile ++ runtime ++ engine ++
+        le(249) ++ fixture ++ input ++ cap ++ suffix;
+    resealEngine(&buffer);
+    return buffer;
+}
+
+test "§10.2 a private cursor binds the engine, cut, command and endpoint" {
+    const program = try issue();
+    defer program.deinit();
+    const saved = try startCursor(alloc, program, 2);
+    defer saved.deinit();
+    const sample = engineFixture();
+    try std.testing.expectEqualSlices(u8, &sample, saved.bytes);
+    const deny = std.testing.failing_allocator;
+    const n = engine_bytes;
+    const tail = n - 93;
+    for ([_]usize{ 48, 50, 82, 88, 120, 126, 158, 182 }) |pos| {
+        var altered = sample;
+        altered[pos] ^= 1;
+        resealEngine(&altered);
+        const candidate = Cursor.restore(deny, program, &altered, saved.point, .{});
+        try fails(error.IdentityMismatch, candidate);
+        const reason = if (pos == 182) error.BadDigest else error.IdentityMismatch;
+        try fails(reason, Cursor.decodeInert(deny, program, &altered, .{}));
+    }
+    var other_engine = saved.point;
+    other_engine.endpoint.engine[0] ^= 1;
+    try fails(error.IdentityMismatch, Cursor.restore(deny, program, &sample, other_engine, .{}));
+    for ([_]usize{ tail, tail + 10, n - 26, n - 24, n - 16, n - 8 }) |pos| {
+        var altered = sample;
+        altered[pos] ^= 2;
+        resealEngine(&altered);
+        try fails(error.Malformed, Cursor.decodeInert(deny, program, &altered, .{}));
+    }
+    for ([_]usize{ tail + 2, tail + 10, tail + 19 }) |pos| {
+        var altered = sample;
+        altered[pos] ^= 1;
+        resealEngine(&altered);
+        try Cursor.decodeInert(alloc, program, &altered, .{});
+        var different = saved.point;
+        different.digest = altered[16..48].*;
+        try fails(error.IdentityMismatch, Cursor.restore(deny, program, &altered, different, .{}));
+    }
+    var too_far = sample;
+    too_far[n - 24] = 5;
+    too_far[n - 16] = 12;
+    resealEngine(&too_far);
+    try fails(error.NotPrivate, Cursor.decodeInert(alloc, program, &too_far, .{}));
+    too_far[n - 24] = 6;
+    too_far[n - 16] = 13;
+    resealEngine(&too_far);
+    var allowance: usize = 6;
+    try fails(error.NotPrivate, Cursor.decodeInert(
+        alloc,
+        program,
+        &too_far,
+        .{ .replay_fuel = &allowance },
+    ));
+    try equal(1, allowance);
+    try fails(error.Exhausted, Cursor.decodeInert(deny, program, &sample, .{ .max_steps = 1 }));
+    try fails(error.TooLarge, Cursor.decodeInert(deny, program, &sample, .{ .max_bytes = n - 1 }));
+    try Cursor.decodeInert(alloc, program, &sample, .{ .max_bytes = n, .max_steps = 2 });
+}
+
+test "§10.2 reaching the last private epoch cannot spend the next unit of work" {
+    const program = try issue();
+    defer program.deinit();
+    var last = command;
+    last.initial_epoch = std.math.maxInt(u64) - 1;
+    const run = try Cursor.begin(alloc, program, &fixture, expected, last, .{});
+    defer run.deinit();
+    var fuel: usize = 4;
+    try equal(Dialog.Event.paused, try run.pump(&fuel));
+    try equal(3, fuel);
+    try fails(error.CounterExhausted, run.pump(&fuel));
+    try equal(3, fuel);
+    try fails(error.TooLarge, run.checkpoint(alloc, engine_bytes - 1));
+    const saved = try run.checkpoint(alloc, engine_bytes);
+    defer saved.deinit();
+    try equal(std.math.maxInt(u64), saved.point.endpoint.epoch);
+    const cold = try Cursor.restore(alloc, program, saved.bytes, saved.point, .{});
+    defer cold.deinit();
+    try fails(error.CounterExhausted, cold.pump(&fuel));
+    try equal(3, fuel);
+}
+
+test "§10.3 the prior cut survives failed reservation and an interrupted failed reply" {
+    const program = try Checked.issueRuntime(alloc, .{
+        .replies = &.{.bit},
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{.{ .signature = 0, .body = &.{
+            .{ .request = .{ .site = 0, .payload = 0, .repeatable = true } },
+            .{ .require_true = 1 },
+        }, .result = 1 }},
+    }, .{}, .{
+        .promise = "require reply",
+        .rules = "literal",
+        .observations = "return",
+        .dependencies = "",
+    }, 512);
+    defer program.deinit();
+    const guest = try Dialog.start(alloc, program, true, &names, capacity);
+    defer guest.deinit();
+    const cut = try (try capture(guest)).checkpoint(alloc, 512);
+    defer cut.deinit();
+    var input = command;
+    input.identity = 0;
+    const deny = std.testing.failing_allocator;
+    try fails(error.InvalidCommand, Cursor.begin(deny, program, cut.bytes, cut.point, input, .{}));
+    input.identity = command.identity;
+    input.capacity.values = 2;
+    try fails(error.NoSpace, Cursor.begin(alloc, program, cut.bytes, cut.point, input, .{}));
+    input.capacity.values += 1;
+    const run = try Cursor.begin(alloc, program, cut.bytes, cut.point, input, .{});
+    defer run.deinit();
+    var fuel: usize = 4;
+    try equal(Dialog.Event.paused, try run.pump(&fuel));
+    const saved = try run.checkpoint(alloc, 1024);
+    defer saved.deinit();
+    const cold = try Cursor.restore(alloc, program, saved.bytes, saved.point, .{});
+    defer cold.deinit();
+    for ([_]*Cursor{ run, cold }) |cursor| {
+        fuel = 2;
+        try fails(error.RequirementFailed, cursor.pump(&fuel));
+        try fails(error.Finished, cursor.pump(&fuel));
+        try fails(error.Finished, cursor.checkpoint(deny, 1024));
+        try fails(error.NoBoundary, cursor.continuation());
+        try equal(1, fuel);
+    }
+    input.identity += 1;
+    input.answer = true;
+    const retry = try Cursor.begin(alloc, program, cut.bytes, cut.point, input, .{});
+    defer retry.deinit();
+    fuel = 6;
+    try equal(true, (try retry.pump(&fuel)).returned);
+    try equal(0, fuel);
+}
+
+test "§10.2 restoration and subsequent progress share a physical allowance" {
+    const program = try issue();
+    defer program.deinit();
+    const warm = try Cursor.begin(alloc, program, &fixture, expected, command, .{});
+    defer warm.deinit();
+    var ticks: usize = 4;
+    try equal(Dialog.Event.paused, try warm.pump(&ticks));
+    try equal(0, ticks);
+    const saved = try warm.checkpoint(alloc, engine_bytes);
+    defer saved.deinit();
+    try equal(4, saved.point.endpoint.steps);
+    ticks = 1;
+    const next = (try warm.pump(&ticks)).request;
+    try equal(0, ticks);
+    try equal(names[0], next.name);
+    try equal(true, next.payload);
+
+    const limits = Cursor.Limits{ .replay_fuel = &ticks };
+    for (0..6) |available| {
+        ticks = available;
+        if (available < 4) {
+            const denied = std.testing.failing_allocator;
+            try fails(error.Exhausted, Cursor.restore(
+                denied,
+                program,
+                saved.bytes,
+                saved.point,
+                limits,
+            ));
+            try equal(available, ticks);
+            continue;
+        }
+        const cold = try Cursor.restore(alloc, program, saved.bytes, saved.point, limits);
+        defer cold.deinit();
+        try equal(available - 4, ticks);
+        const again = try cold.checkpoint(alloc, engine_bytes);
+        defer again.deinit();
+        try equal(saved.point, again.point);
+        try fails(error.Exhausted, Cursor.decodeInert(alloc, program, again.bytes, limits));
+        const result = try cold.pump(&ticks);
+        try equal(0, ticks);
+        if (available == 4) {
+            try equal(Dialog.Event.paused, result);
+        } else {
+            try equal(next.name, result.request.name);
+            try equal(next.payload, result.request.payload);
+            try std.testing.expect(next.occurrence != result.request.occurrence);
+        }
+    }
 }

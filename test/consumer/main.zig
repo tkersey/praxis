@@ -461,9 +461,14 @@ test "an external caller recovers a pending name and checks the resident receipt
         var resident: p.host.context.Resident = .{};
         const opened = try resident.openTerminal(guest);
         const owner = opened.session;
-        const next = try owner.reobserve(opened.handle, opened.receipt, 0);
+        const Observe = error{ Busy, NotOwner, StaleReceipt };
+        const Reobserve = Observe || error{ Finished, Overflow };
+        const renewed: Reobserve!p.host.context.Receipt =
+            owner.reobserve(opened.handle, opened.receipt, 0);
+        const next = try renewed;
         try fails(error.StaleReceipt, owner.observe(opened.handle, opened.receipt));
-        try equal(try guest.terminal(), try owner.observe(opened.handle, next));
+        const observed: Observe!Dialog.Terminal = owner.observe(opened.handle, next);
+        try equal(try guest.terminal(), try observed);
     }
 }
 

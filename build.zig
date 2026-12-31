@@ -460,6 +460,8 @@ const context_cases = [_][]const u8{
     "context_limbs",
     "context_limb_sequences",
     "context_offers",
+    "context_pending",
+    "context_retention",
     "context_calls",
     "context_admission",
     "context_requests",
@@ -473,6 +475,7 @@ const context_cases = [_][]const u8{
     "context_computed",
     "context_trial_routes",
     "context_trial_cut",
+    "context_cursor_sequences",
     "context_return",
     "context_shallow",
     "context_byte",
@@ -797,25 +800,27 @@ fn namesFixtures(
     };
 }
 
-fn periodicFixture(
+fn guestFixture(
     b: *Build,
     target: Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     mods: CoreModules,
-    native: *Build.Step,
-    wasi: *Build.Step,
+    steps: [2]*Build.Step,
+    comptime name: []const u8,
+    comptime program: []const u8,
+    comptime expected: []const u8,
 ) RecoveryFixture {
-    const path = "apps/periodic.zig";
-    const issue = producerRun(b, target, optimize, mods, "praxis-periodic-issue", path);
+    const path = "test/cases/context_" ++ program ++ ".zig";
+    const issue = producerRun(b, target, optimize, mods, "praxis-" ++ name ++ "-issue", path);
     const inputs = b.graph.alloc(Input, 1);
-    inputs[0] = Input.output(issue, "periodic", null);
+    inputs[0] = Input.output(issue, name, null);
     return .{
-        .name = "praxis-periodic-recover",
-        .path = "test/consumer/periodic_recover.zig",
+        .name = "praxis-" ++ name ++ "-recover",
+        .path = "test/consumer/" ++ name ++ "_recover.zig",
         .inputs = inputs,
-        .phases = &.{.{ .expected = &.{ 0, 0, 1, 1 } }},
-        .native_step = native,
-        .wasi_step = wasi,
+        .phases = &.{.{ .expected = expected }},
+        .native_step = steps[0],
+        .wasi_step = steps[1],
     };
 }
 
@@ -858,7 +863,8 @@ fn addWasmRecovery(
     const names = namesFixtures(b, target, optimize, mods, late_demo, late_wasm);
     const steps = [2]*Build.Step{ late_demo, late_wasm };
     const fixtures = names ++ [_]RecoveryFixture{
-        periodicFixture(b, target, optimize, mods, late_demo, late_wasm),
+        guestFixture(b, target, optimize, mods, steps, "periodic", "pending", &.{ 0, 0, 1, 1 }),
+        guestFixture(b, target, optimize, mods, steps, "cursor", "trial_cut", &.{1}),
         replayCase("praxis-recover", "test/consumer/recover.zig", &.{saved}, .{ demo, test_wasm }),
         replayCase(
             "praxis-suffix-recover",

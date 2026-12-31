@@ -1,5 +1,6 @@
 const std = @import("std");
 const p = @import("praxis");
+const periodic = @import("oracle").periodic;
 const joint = @import("oracle").joint;
 const choice = @import("oracle").pending;
 const c = p.data.context.periodic;
@@ -87,6 +88,14 @@ test "§9.6 all reachable distinctions have legal clients at their sort" {
     }
 }
 
+fn checkClients(m: c.Machine, clients: periodic.Clients) !void {
+    const Answers = periodic.Clients.Answers;
+    const observations = try alloc.alloc(Answers, 4096);
+    defer alloc.free(observations);
+    for (observations, 0..) |*v, raw| v.* = clients.observe(@intCast(raw));
+    try sameKernel(Answers, observations, m.entries);
+}
+
 test "§9.6 site permissions and private return operations change the kernel" {
     for ([_]usize{ 8, 12, 10, 14, 9, 13, 11, 15 }, 0..) |count, mask| {
         var sites = blocks;
@@ -94,16 +103,20 @@ test "§9.6 site permissions and private return operations change the kernel" {
         var m = try compile(.{ .sites = &sites, .initial = 1 });
         defer m.deinit(alloc);
         try equal(count, try distinct(m.entries));
+        try checkClients(m, .{ .down = @intCast(mask) });
     }
     const variants = [_][2]c.Op{ .{ .keep, .reset }, .{ .up, .reset }, .{ .pred, .up } };
-    for (variants, [_]usize{ 8, 64, 263 }) |ops, count| {
+    const words = [_][2]periodic.Action{ .{ .stay, .clear }, .{ .inc, .clear }, .{ .dec, .inc } };
+    for (variants, words, [_]usize{ 8, 64, 263 }) |ops, actions, count| {
         var m = try compile(.{ .sites = &blocks, .initial = 1, .cleanup = ops });
         defer m.deinit(alloc);
         try equal(count, try distinct(m.entries));
+        try checkClients(m, .{ .actions = actions });
     }
     var thirds = try compile(.{ .sites = &blocks, .initial = 1, .read = &.{ 0, 1, 2 } });
     defer thirds.deinit(alloc);
     try equal(40, try distinct(thirds.entries));
+    try checkClients(thirds, .{ .modulus = 3 });
 }
 
 test "§9.6 equal size does not establish translation in either direction" {
@@ -113,6 +126,8 @@ test "§9.6 equal size does not establish translation in either direction" {
     defer r.deinit(alloc);
     try equal(8, try distinct(a.entries));
     try equal(8, try distinct(r.entries));
+    try checkClients(a, .{ .down = 0 });
+    try checkClients(r, .{ .down = 0, .actions = .{ .stay, .clear } });
     try equal(a.entries[0], a.entries[3]);
     try expect(r.entries[0] != r.entries[3]);
     try equal(r.entries[1], r.entries[3]);
@@ -175,6 +190,58 @@ test "§9.7 infer the supplement from three independently issued machines" {
 }
 
 const small = c.Source{ .sites = &.{ .{ .width = 1 }, .{ .width = 0 } }, .initial = 1 };
+
+test "§10.3 a direct proposal checks expiration after releasing its last scratch" {
+    const Timer = @import("oracle").ExpireOnFree;
+    var count = Timer{ .skip = std.math.maxInt(usize) };
+    var budget = Limits{};
+    var baseline = try compiler.proposePeriodic(count.allocator(), small, &budget);
+    defer baseline.deinit();
+    const releases = std.math.maxInt(usize) - count.skip;
+    try expect(releases > 0);
+    for (0..releases) |skip| {
+        errdefer std.debug.print("proposal release={d}/{d}\n", .{ skip, releases });
+        var timer = Timer{ .skip = skip };
+        var limits = Limits{ .expired = &timer.signal };
+        if (compiler.proposePeriodic(timer.allocator(), small, &limits)) |issued| {
+            var proof = issued;
+            defer proof.deinit();
+            return error.PublishedAfterExpiration;
+        } else |err| try equal(error.Exhausted, err);
+        try expect(timer.signal.load(.monotonic));
+    }
+}
+
+test "§10.3 a shared periodic proposal keeps its proof while the caller reuses the tail" {
+    var buffer: [32768]u8 align(16) = undefined;
+    var region = std.heap.FixedBufferAllocator.init(&buffer);
+    const a = region.threadSafeAllocator();
+    for (1..9) |prefix| {
+        const saved = try a.alloc(u8, prefix);
+        defer a.free(saved);
+        @memset(saved, 0x77);
+        var limits = Limits{};
+        var proposal = try compiler.proposePeriodic(a, small, &limits);
+        const work = (Limits{}).max_work - limits.max_work;
+        const end = region.end_index;
+        try expect(end > prefix and end < buffer.len);
+        const tail = try a.alloc(u8, buffer.len - end);
+        @memset(tail, 0xa5);
+        try fails(error.OutOfMemory, compiler.proposePeriodic(a, small, &limits));
+        try equal(buffer.len, region.end_index);
+        a.free(tail);
+        var m = try compiler.verifyPeriodic(a, small, proposal.proof, &limits);
+        try equal(1, try answer(m, m.entries[1], &.{ .ret, .read }));
+        m.deinit(a);
+        try equal(end, region.end_index);
+        proposal.deinit();
+        try equal(prefix, region.end_index);
+        var short = Limits{ .max_work = work - 1 };
+        try fails(error.Exhausted, compiler.proposePeriodic(a, small, &short));
+        try equal(prefix, region.end_index);
+        try expect(std.mem.allEqual(u8, saved, 0x77));
+    }
+}
 
 fn useMachine(a: std.mem.Allocator) !void {
     var limits = Limits{};

@@ -444,14 +444,24 @@ fn stage(workspace: *Workspace, source: c.Source, limits: *Limits, shape: *const
     return builder.collect(source, shape);
 }
 
-pub fn build(alloc: Allocator, source: c.Source, limits: *Limits) !Solution {
+pub fn buildWithin(
+    workspace: *Workspace,
+    alloc: Allocator,
+    source: c.Source,
+    limits: *Limits,
+) !Solution {
     const shape = try shapeOf(source, limits);
-    try c.checkBacking(alloc, u8, 0);
-    var workspace = Workspace.init(alloc);
+    workspace.* = try Workspace.initForScratch(alloc, u8, 0);
+    errdefer workspace.deinit();
+    return stage(workspace, source, limits, &shape);
+}
+
+pub fn build(alloc: Allocator, source: c.Source, limits: *Limits) !Solution {
+    var workspace: Workspace = undefined;
+    var result = try buildWithin(&workspace, alloc, source, limits);
     defer workspace.deinit();
-    var result = try stage(&workspace, source, limits, &shape);
-    workspace.finish(&result);
     errdefer result.deinit();
     try limits.charge(0);
+    workspace.finish(&result);
     return result;
 }

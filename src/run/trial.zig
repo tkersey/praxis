@@ -345,7 +345,7 @@ pub fn restore(
     run.used_limbs = graph.used_limbs;
     run.live_records = graph.stored;
     run.installations = graph.installations;
-    run.phase = .captured;
+    run.phase = .{ .captured = null };
     const imports = prepared.parsed.imports;
     std.debug.assert(imports.len >= wire.import_name_bytes);
     const scratch = std.mem.sliceAsBytes(shells).len;
