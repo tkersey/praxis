@@ -102,6 +102,66 @@ pub const number = blk: {
     break :blk Op.number;
 };
 
+fn verifyControl() error{NoSpace}!void {
+    const d = data.context.calls;
+    const V = union(enum) { unit, bit: bool, function: u8 };
+    const Step = d.Control(V);
+    const Closure = struct { block: usize, capture: V };
+    const Frame = struct { block: *const d.Block, base: usize, pc: usize = 0 };
+    const parent = d.Block{ .signature = 0, .capture = .bit, .body = &.{
+        .{ .close = .{ .block = 7, .capture = 1 } }, .{ .call = .{ 2, 0 } },
+    }, .result = 3 };
+    const child = d.Block{
+        .signature = 0,
+        .capture = .bit,
+        .body = &.{},
+        .result = 0,
+        .branch = .{ .when = 1, .target = 9 },
+    };
+    const bits = [_]bool{ false, true };
+    for (bits) |guard| {
+        for (bits) |answer| {
+            var frames = [_]Frame{ .{ .block = &parent, .base = 1 }, undefined };
+            var slots: [7]V = undefined;
+            var closures: [1]Closure = undefined;
+            var count: usize = 0;
+            var depth: usize = 1;
+            const arg = V{ .bit = answer };
+            Step.bind(&parent, slots[1..], .{ .bit = guard }, arg);
+            const f = &frames[0];
+            const saved = try Step.next(f, depth, &slots, &closures, &count);
+            if (saved != .closed or count != 1 or f.pc != 1 or slots[3].function != 0)
+                @compileError("wrong closure destination");
+            const call = try Step.next(f, depth, &slots, &closures, &count);
+            const jump = call.enter;
+            if (jump.index != 1 or jump.base != 5 or jump.block != 7 or
+                jump.capture.bit != guard or jump.argument.bit != answer or f.pc != 1)
+                @compileError("wrong call or pending return");
+            frames[1] = .{ .block = &child, .base = jump.base };
+            depth = 2;
+            Step.bind(&child, slots[jump.base..], jump.capture, jump.argument);
+            const end = try Step.next(&frames[1], depth, &slots, &closures, &count);
+            if (guard) {
+                const tail = end.enter;
+                if (tail.index != 1 or tail.base != 5 or tail.block != 9 or
+                    tail.capture.bit != guard or tail.argument.bit != answer)
+                    @compileError("wrong tail transfer");
+            } else if (end.returned.bit != answer) @compileError("wrong block result");
+            if (Step.pop(&frames, &depth, &slots, arg) != null or depth != 1 or
+                f.pc != 2 or slots[4].bit != answer or
+                Step.pop(&frames, &depth, &slots, arg).?.bit != answer or depth != 0)
+                @compileError("wrong return destination");
+        }
+    }
+}
+
+pub const Control = blk: {
+    verifyControl() catch |err| switch (err) {
+        error.NoSpace => @compileError("closure failed at exact capacity"),
+    };
+    break :blk data.context.calls.Control;
+};
+
 pub const Order = data.context.Order;
 
 pub const Support = struct {

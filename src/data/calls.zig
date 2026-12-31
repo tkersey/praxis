@@ -143,6 +143,90 @@ pub const Block = struct {
     }
 };
 
+pub fn Control(comptime Value: type) type {
+    return union(enum) {
+        instruction: Op,
+        closed,
+        callback: struct { callee: Value, argument: Value },
+        enter: struct {
+            index: usize,
+            base: usize,
+            block: usize,
+            capture: Value,
+            argument: Value,
+        },
+        returned: Value,
+
+        pub fn bind(b: *const Block, slots: []Value, capture: Value, argument: Value) void {
+            slots[0] = argument;
+            if (b.capture != null) slots[1] = capture;
+        }
+
+        pub fn put(frame: anytype, values: []Value, result: Value) void {
+            values[frame.base + frame.block.first() + frame.pc] = result;
+            frame.pc += 1;
+        }
+
+        pub fn pop(frames: anytype, depth: *usize, values: []Value, result: Value) ?Value {
+            depth.* -= 1;
+            if (depth.* == 0) return result;
+            put(&frames[depth.* - 1], values, result);
+            return null;
+        }
+
+        pub fn next(
+            frame: anytype,
+            depth: usize,
+            values: []Value,
+            closures: anytype,
+            count: *usize,
+        ) error{NoSpace}!@This() {
+            const b = frame.block;
+            const slots = values[frame.base..][0 .. b.first() + frame.pc];
+            if (frame.pc == b.body.len) {
+                const result = slots[b.result];
+                const edge = b.branch orelse return .{ .returned = result };
+                if (!slots[edge.when].bit) return .{ .returned = result };
+                return .{ .enter = .{
+                    .index = depth - 1,
+                    .base = frame.base,
+                    .block = edge.target,
+                    .capture = if (b.capture != null) slots[1] else .unit,
+                    .argument = result,
+                } };
+            }
+            const op = b.body[frame.pc];
+            switch (op) {
+                .close => |spec| {
+                    if (count.* == closures.len) return error.NoSpace;
+                    closures[count.*] = .{
+                        .block = spec.block,
+                        .capture = if (spec.capture) |i| slots[i] else .unit,
+                    };
+                    put(frame, values, .{ .function = @intCast(count.*) });
+                    count.* += 1;
+                    return .closed;
+                },
+                .call => |pair| {
+                    const callee = slots[pair[0]];
+                    const argument = slots[pair[1]];
+                    if (callee != .function)
+                        return .{ .callback = .{ .callee = callee, .argument = argument } };
+                    const target = closures[callee.function];
+                    return .{ .enter = .{
+                        .index = depth,
+                        .base = frame.base + b.first() + b.body.len,
+                        .block = target.block,
+                        .capture = target.capture,
+                        .argument = argument,
+                    } };
+                },
+                else => return .{ .instruction = op },
+            }
+        }
+    };
+}
+
 pub const Program = struct {
     signatures: []const Signature,
     blocks: []const Block,

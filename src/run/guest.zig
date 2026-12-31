@@ -6,6 +6,7 @@ const d = @import("praxis_data").context.calls;
 const Allocator = std.mem.Allocator;
 const Natural = @import("natural.zig");
 pub const Value = cut_types.Value;
+const Control = d.Control(Value);
 pub const Datum = cut_types.Datum;
 pub const Row = cut_types.Row;
 pub const Closure = cut_types.Closure;
@@ -109,8 +110,7 @@ pub const Run = struct {
             .base = base,
             .installation = installation,
         };
-        self.values[base] = arg;
-        if (target.capture != null) self.values[base + 1] = closure.capture;
+        Control.bind(target, self.values[base..], closure.capture, arg);
         self.depth = index + 1;
     }
 
@@ -260,16 +260,6 @@ pub const Run = struct {
                 self.locations += 1;
                 break :blk .{ .cell = id };
             },
-            .close => |c| blk: {
-                const id = self.functions;
-                if (id == self.closures.len) return error.NoSpace;
-                self.closures[id] = .{
-                    .block = c.block,
-                    .capture = if (c.capture) |i| slots[i] else .unit,
-                };
-                self.functions += 1;
-                break :blk .{ .function = id };
-            },
             .same_name => |pair| .{ .bit = self.records[slots[pair[0]].name].name ==
                 self.records[slots[pair[1]].name].name },
             .pick_name => |pick| slots[if (slots[pick.condition].bit) pick.yes else pick.no],
@@ -281,7 +271,7 @@ pub const Run = struct {
             } }),
             .project => |field| self.project(slots[field.value], field.right),
             .require_true => |i| if (slots[i].bit) .unit else error.RequirementFailed,
-            .call, .handle, .perform, .request, .interpret, .observe => unreachable,
+            .close, .call, .handle, .perform, .request, .interpret, .observe => unreachable,
         };
     }
 
@@ -289,79 +279,70 @@ pub const Run = struct {
         const frame = &self.frames[self.depth - 1];
         const b = frame.block;
         const slots = self.values[frame.base..][0 .. b.first() + b.body.len];
-        if (frame.pc < b.body.len) {
-            const op = b.body[frame.pc];
-            if (op == .request) {
-                const request = op.request;
-                const id = try self.occurrence();
-                self.phase = .{ .waiting = .{
-                    .occurrence = id,
-                    .name = self.names[request.site],
-                    .payload = slots[request.payload].bit,
-                    .reply_kind = self.program.replyKind(request.site).?,
-                    .nested = request.nested != null,
-                } };
-            } else if (op == .increment or op == .pred0 or op == .prepend) {
-                try self.beginNumber(slots, op);
-            } else if (op == .call) {
-                const pair = op.call;
-                const callee = self.closures[slots[pair[0]].function];
-                try self.enter(
-                    self.depth,
-                    frame.base + slots.len,
-                    callee,
-                    slots[pair[1]],
-                    frame.installation,
-                );
-            } else if (op == .handle) {
-                try self.handle(frame, slots, op.handle);
-            } else if (op == .interpret) {
-                try self.handle(frame, slots, op.interpret);
-            } else if (op == .observe) {
-                slots[b.first() + frame.pc] = .unit;
-                frame.pc += 1;
-                if (observe) return .{ .observed = self.observation(slots[op.observe]) };
-            } else if (op == .perform) {
-                const owner = self.frames[frame.installation.?];
-                const clause = self.closures[self.values[owner.base + owner.clause].function];
-                try self.enter(
-                    self.depth,
-                    frame.base + slots.len,
-                    clause,
-                    slots[op.perform],
-                    owner.installation,
-                );
-                frame.clause = owner.clause;
-                frame.dispatch = .{ .owner = frame.installation.? };
-                if (observe) return .{ .performed = .{
-                    .attachment = @fromBackingInt(
-                        self.generation.prefix() | owner.dispatch.attachment,
-                    ),
-                    .block = clause.block,
-                    .payload = slots[op.perform].bit,
-                } };
-            } else {
-                slots[b.first() + frame.pc] = try self.compute(slots, op);
-                frame.pc += 1;
-            }
-            return null;
+        const op = switch (try Control.next(
+            frame,
+            self.depth,
+            self.values,
+            self.closures,
+            &self.functions,
+        )) {
+            .closed => return null,
+            .callback => unreachable,
+            .enter => |jump| {
+                try self.enter(jump.index, jump.base, .{
+                    .block = jump.block,
+                    .capture = jump.capture,
+                }, jump.argument, frame.installation);
+                return null;
+            },
+            .returned => |v| return self.finishBlock(frame, v),
+            .instruction => |op| op,
+        };
+        if (op == .request) {
+            const request = op.request;
+            const id = try self.occurrence();
+            self.phase = .{ .waiting = .{
+                .occurrence = id,
+                .name = self.names[request.site],
+                .payload = slots[request.payload].bit,
+                .reply_kind = self.program.replyKind(request.site).?,
+                .nested = request.nested != null,
+            } };
+        } else if (op == .increment or op == .pred0 or op == .prepend) {
+            try self.beginNumber(slots, op);
+        } else if (op == .handle) {
+            try self.handle(frame, slots, op.handle);
+        } else if (op == .interpret) {
+            try self.handle(frame, slots, op.interpret);
+        } else if (op == .observe) {
+            Control.put(frame, self.values, .unit);
+            if (observe) return .{ .observed = self.observation(slots[op.observe]) };
+        } else if (op == .perform) {
+            const owner = self.frames[frame.installation.?];
+            const clause = self.closures[self.values[owner.base + owner.clause].function];
+            try self.enter(
+                self.depth,
+                frame.base + slots.len,
+                clause,
+                slots[op.perform],
+                owner.installation,
+            );
+            frame.clause = owner.clause;
+            frame.dispatch = .{ .owner = frame.installation.? };
+            if (observe) return .{ .performed = .{
+                .attachment = @fromBackingInt(
+                    self.generation.prefix() | owner.dispatch.attachment,
+                ),
+                .block = clause.block,
+                .payload = slots[op.perform].bit,
+            } };
+        } else {
+            Control.put(frame, self.values, try self.compute(slots, op));
         }
-        return self.finishBlock(frame, slots);
+        return null;
     }
 
-    fn finishBlock(self: *Run, frame: *Frame, slots: []const Value) !?Dialog.Event {
-        const b = frame.block;
-        const result = slots[b.result];
-        if (b.branch) |edge| {
-            if (slots[edge.when].bit) {
-                const captured: Value = if (b.capture == null) .unit else slots[1];
-                try self.enter(self.depth - 1, frame.base, .{
-                    .block = edge.target,
-                    .capture = captured,
-                }, result, frame.installation);
-                return null;
-            }
-        }
+    fn finishBlock(self: *Run, frame: *Frame, result: Value) !?Dialog.Event {
         if (try self.finishInterpretation(frame, result)) return null;
         if (frame.installation) |index| {
             if (index + 2 == self.depth) {
@@ -374,14 +355,10 @@ pub const Run = struct {
                 }
             }
         }
-        self.depth -= 1;
-        if (self.depth == 0) {
-            self.phase = .{ .finished = result.bit };
-            return .{ .returned = result.bit };
+        if (Control.pop(self.frames, &self.depth, self.values, result)) |value| {
+            self.phase = .{ .finished = value.bit };
+            return .{ .returned = value.bit };
         }
-        const caller = &self.frames[self.depth - 1];
-        self.values[caller.base + caller.block.first() + caller.pc] = result;
-        caller.pc += 1;
         return null;
     }
 
@@ -812,15 +789,8 @@ pub const Run = struct {
     fn resolve(self: *Run, answer: Answer, selected: ?usize) !void {
         const frame = &self.frames[self.depth - 1];
         switch (answer) {
-            .names => |pair| {
-                self.values[frame.base + frame.block.first() + frame.pc] =
-                    try self.store(.{ .names = pair });
-                frame.pc += 1;
-            },
-            .value => |value| {
-                self.values[frame.base + frame.block.first() + frame.pc] = value;
-                frame.pc += 1;
-            },
+            .names => |pair| Control.put(frame, self.values, try self.store(.{ .names = pair })),
+            .value => |value| Control.put(frame, self.values, value),
             .call => |call| {
                 const closure = self.closures[self.values[frame.base + call.slot].function];
                 const end = frame.base + frame.block.first() + frame.block.body.len;

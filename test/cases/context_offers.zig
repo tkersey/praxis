@@ -249,7 +249,11 @@ fn checkGuard(a: bool, b: bool, gate: d.Op, expected: bool) !void {
     const entry = d.Block{ .signature = 0, .body = &.{
         .zero, .{ .fresh = 1 }, close(1, 2), call(3, 0),
     }, .result = 4 };
-    const program = try Checked.admit(alloc, source(&.{ entry, up }), .{});
+    try checkResult(&.{ entry, up }, expected);
+}
+
+fn checkResult(blocks: []const d.Block, expected: bool) !void {
+    const program = try Checked.admit(alloc, source(blocks), .{});
     defer program.deinit();
     const guest = try Dialog.start(alloc, program, false, &names, capacity);
     defer guest.deinit();
@@ -261,6 +265,35 @@ fn checkGuard(a: bool, b: bool, gate: d.Op, expected: bool) !void {
     } else {
         try equal(.up, try classify(program, 1, &limits));
     }
+}
+
+fn transfer(guard: bool, result: bool, captured: bool) !void {
+    const entry = d.Block{ .signature = 0, .body = &.{
+        .zero, .{ .fresh = 1 }, close(1, 2), call(3, 0),
+    }, .result = 4 };
+    var up = increment;
+    const body = increment.body[0..3].* ++ [_]d.Op{
+        .{ .literal = captured }, .{ .literal = guard }, close(2, 5), call(7, 6),
+    };
+    up.body = &body;
+    up.result = 8;
+    const tail = [_]d.Op{.{ .literal = result }};
+    const chooser = d.Block{
+        .signature = 0,
+        .capture = .bit,
+        .body = &tail,
+        .result = 2,
+        .branch = .{ .when = 0, .target = 3 },
+    };
+    const combine = d.Block{ .signature = 0, .capture = .bit, .body = &.{
+        .{ .xor_bits = .{ 0, 1 } },
+    }, .result = 2 };
+    const expected = if (guard and captured) !result else result;
+    try checkResult(&.{ entry, up, chooser, combine }, expected);
+}
+
+test "§6.3 tail guard, result and capture vary independently across a pending call" {
+    for (0..8) |bits| try transfer(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
 }
 
 test "§6.3 execution and increment classification obey every Boolean guard row" {
