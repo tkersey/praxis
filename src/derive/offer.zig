@@ -1,12 +1,21 @@
 const data = @import("praxis_data");
 const d = data.context.calls;
-const guard = @import("law").context.guard;
+const law = @import("law").context;
 const Limits = data.DerivationLimits;
 
 pub const Offer = enum { up, visit, down };
 
-const Expr = enum { initial, successor, predecessor, first, compensated, second };
-const Value = union(enum) { unit, location, callback, bit: bool, number: Expr, closure: u8 };
+const Origin = enum(u2) { initial, first, second };
+const Shift = d.Change.Shift;
+const Expr = packed struct {
+    origin: Origin,
+    shift: Shift = .same,
+
+    fn is(self: Expr, origin: Origin, shift: Shift) bool {
+        return self.origin == origin and self.shift == shift;
+    }
+};
+const Value = union(enum) { unit, cell: u8, callback, bit: bool, number: Expr, closure: u8 };
 
 fn boolean(b: bool) Value {
     return .{ .bit = b };
@@ -24,7 +33,7 @@ const Inputs = packed struct(u4) {
 };
 
 const Trace = struct {
-    cell: Expr = .initial,
+    cells: [1]Value = .{natural(.{ .origin = .initial })},
     calls: usize = 0,
     exposed: [2]Expr = undefined,
     inputs: Inputs,
@@ -32,61 +41,47 @@ const Trace = struct {
     fn invoke(self: *Trace, callback: Value, arg: Value) !Value {
         if (callback != .callback or arg.bit or self.calls == 2)
             return error.Unsupported;
-        self.exposed[self.calls] = self.cell;
+        self.exposed[self.calls] = self.cells[0].number;
         self.calls += 1;
-        self.cell = if (self.calls == 1) .first else .second;
+        self.cells[0] = natural(.{ .origin = if (self.calls == 1) .first else .second });
         return boolean(if (self.calls == 1) self.inputs.reply_one else self.inputs.reply_two);
     }
 
-    fn predecessor(self: Trace) Expr {
-        return if (self.inputs.initial_zero) .initial else .predecessor;
+    fn apply(self: *const Trace, step: d.Number, input: Expr) !Value {
+        if (input.shift != .same or input.origin == .second) return error.Unsupported;
+        const zero: ?bool = if (input.origin == .initial) self.inputs.initial_zero else null;
+        const odd: ?bool = if (input.origin == .first) self.inputs.first_odd else null;
+        if (step.rule != .change)
+            return boolean(step.testBit(zero, odd) orelse return error.Unsupported);
+        return natural(.{
+            .origin = input.origin,
+            .shift = step.rule.change.shift(zero) orelse return error.Unsupported,
+        });
     }
 
     fn observe(self: *Trace, slots: []const Value, op: d.Op) !Value {
-        if (guard(op, slots)) |bit| return boolean(bit);
-        switch (op) {
-            .copy => |i| return slots[i],
-            .read => return natural(self.cell),
-            .write => |p| {
-                self.cell = slots[p[1]].number;
-                return .unit;
-            },
-            .increment => |i| return natural(switch (slots[i].number) {
-                .initial => .successor,
-                .first => .compensated,
-                else => return error.Unsupported,
-            }),
-            .pred0 => |i| {
-                if (slots[i].number != .initial) return error.Unsupported;
-                return natural(self.predecessor());
-            },
-            .is_zero => |i| {
-                if (slots[i].number != .initial) return error.Unsupported;
-                return boolean(self.inputs.initial_zero);
-            },
-            .odd => |i| {
-                if (slots[i].number != .first) return error.Unsupported;
-                return boolean(self.inputs.first_odd);
-            },
-            .call => |p| return self.invoke(slots[p[0]], slots[p[1]]),
-            else => return error.Unsupported,
-        }
+        if (law.local(op, slots, &self.cells)) |value| return value;
+        if (law.number(op)) |step| return self.apply(step, slots[step.input].number);
+        if (op == .call) return self.invoke(slots[op.call[0]], slots[op.call[1]]);
+        return error.Unsupported;
     }
 
     fn classify(self: Trace, unary: bool) !Offer {
+        const cell = self.cells[0].number;
         if (unary) {
-            if (self.calls != 0 or self.cell != .successor) return error.Unsupported;
+            if (self.calls != 0 or !cell.is(.initial, .increase)) return error.Unsupported;
             return .up;
         }
         if (self.calls == 0) return error.Unsupported;
-        const final: Expr = if (self.inputs.initial_zero) .compensated else .first;
-        if (self.calls == 1 and self.cell == final and self.exposed[0] == self.predecessor())
+        const before: Shift = if (self.inputs.initial_zero) .same else .decrease;
+        const after: Shift = if (self.inputs.initial_zero) .increase else .same;
+        if (self.calls == 1 and self.exposed[0].is(.initial, before) and cell.is(.first, after))
             return .down;
-        if (self.exposed[0] != .initial) return error.Unsupported;
+        if (!self.exposed[0].is(.initial, .same)) return error.Unsupported;
         if (self.inputs.first_odd) {
-            if (self.calls != 2 or self.exposed[1] != .first or self.cell != .second)
+            if (self.calls != 2 or !self.exposed[1].is(.first, .same) or !cell.is(.second, .same))
                 return error.Unsupported;
-        } else if (self.calls != 1 or self.cell != .first) return error.Unsupported;
+        } else if (self.calls != 1 or !cell.is(.first, .same)) return error.Unsupported;
         return .visit;
     }
 };
@@ -181,7 +176,7 @@ pub fn classify(program: anytype, root: usize, limits: *Limits) !Offer {
     for (0..assignments) |bits| {
         var stack = Stack{};
         var trace = Trace{ .inputs = @bitCast(@as(u4, @intCast(bits))) };
-        try stack.enter(0, b, .location, arg);
+        try stack.enter(0, b, .{ .cell = 0 }, arg);
         try stack.execute(program, &trace, limits);
         const offer = try trace.classify(sig.input == .bit);
         if (result != null and result.? != offer) return error.Unsupported;

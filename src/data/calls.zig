@@ -24,6 +24,33 @@ pub const Signature = struct {
 pub const Slot = usize;
 pub const Pair = struct { Slot, Slot };
 
+pub const Change = enum {
+    increment,
+    pred0,
+
+    pub const Shift = enum(u2) { increase, decrease, same };
+
+    pub fn shift(self: Change, zero: ?bool) ?Shift {
+        return switch (self) {
+            .increment => .increase,
+            .pred0 => if (zero orelse return null) .same else .decrease,
+        };
+    }
+};
+
+pub const Number = struct {
+    input: Slot,
+    rule: union(enum) { change: Change, is_zero, odd },
+
+    pub fn testBit(self: Number, zero: ?bool, odd: ?bool) ?bool {
+        return switch (self.rule) {
+            .is_zero => zero,
+            .odd => odd,
+            .change => null,
+        };
+    }
+};
+
 pub const Op = union(enum) {
     literal: bool,
     byte: u8,
@@ -77,12 +104,28 @@ pub const Op = union(enum) {
     is_zero: Slot,
     odd: Slot,
 
-    pub fn guard(self: Op, slots: anytype) ?bool {
+    pub fn number(self: Op) ?Number {
         return switch (self) {
-            .literal => |v| v,
-            .negate => |i| !slots[i].bit,
-            .both => |p| slots[p[0]].bit and slots[p[1]].bit,
-            .xor_bits => |p| slots[p[0]].bit != slots[p[1]].bit,
+            .increment => |i| .{ .input = i, .rule = .{ .change = .increment } },
+            .pred0 => |i| .{ .input = i, .rule = .{ .change = .pred0 } },
+            .is_zero => |i| .{ .input = i, .rule = .is_zero },
+            .odd => |i| .{ .input = i, .rule = .odd },
+            else => null,
+        };
+    }
+
+    pub fn local(self: Op, slots: anytype, cells: anytype) ?@TypeOf(slots[0]) {
+        return switch (self) {
+            .copy => |i| slots[i],
+            .read => |i| cells[slots[i].cell],
+            .write => |p| blk: {
+                cells[slots[p[0]].cell] = slots[p[1]];
+                break :blk .unit;
+            },
+            .literal => |v| .{ .bit = v },
+            .negate => |i| .{ .bit = !slots[i].bit },
+            .both => |p| .{ .bit = slots[p[0]].bit and slots[p[1]].bit },
+            .xor_bits => |p| .{ .bit = slots[p[0]].bit != slots[p[1]].bit },
             else => null,
         };
     }

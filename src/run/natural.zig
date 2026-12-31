@@ -1,6 +1,6 @@
 const Natural = @This();
 
-pub const Op = enum { increment, pred0 };
+pub const Op = @import("praxis_data").context.calls.Change;
 
 op: ?Op,
 input: []const u32,
@@ -26,23 +26,25 @@ fn finish(self: *Natural) []const u32 {
 
 pub fn pump(self: *Natural, fuel: *usize) !?[]const u32 {
     const op = self.op orelse return error.Finished;
+    const shift = op.shift(self.input.len == 0).?;
     errdefer self.op = null;
     while (fuel.* != 0) {
         fuel.* -= 1;
         const i = self.index;
         if (i == self.input.len) {
-            if (op == .pred0) return self.finish();
+            if (shift == .same) return self.finish();
             if (i == self.scratch.len) return error.ShortOutput;
             self.scratch[i] = 1;
             self.index += 1;
             return self.finish();
         }
-        const limb, self.carry = switch (op) {
-            .increment => @addWithOverflow(self.input[i], self.carry),
-            .pred0 => @subWithOverflow(self.input[i], self.carry),
+        const limb, self.carry = switch (shift) {
+            .increase => @addWithOverflow(self.input[i], self.carry),
+            .decrease => @subWithOverflow(self.input[i], self.carry),
+            .same => unreachable,
         };
         const last = i + 1 == self.input.len;
-        if (last and op == .pred0 and limb == 0) return self.finish();
+        if (last and shift == .decrease and limb == 0) return self.finish();
         if (i == self.scratch.len) return error.ShortOutput;
         self.scratch[i] = limb;
         self.index += 1;

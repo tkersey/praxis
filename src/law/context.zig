@@ -58,21 +58,50 @@ pub const Late = struct {
 
 const data = @import("praxis_data");
 
-pub const guard = blk: {
+pub const local = blk: {
     const Op = data.context.calls.Op;
+    const Value = union(enum) { unit, bit: bool, cell: u8 };
     const bits = [_]bool{ false, true };
     for (bits) |a| {
         for (bits) |b| {
-            const slots = [_]struct { bit: bool }{ .{ .bit = a }, .{ .bit = b } };
-            if ((Op{ .literal = a }).guard(&slots) != a or
-                (Op{ .negate = 1 }).guard(&slots) != !b or
-                (Op{ .both = .{ 0, 1 } }).guard(&slots) != (a and b) or
-                (Op{ .xor_bits = .{ 0, 1 } }).guard(&slots) != (a != b))
+            const slots = [_]Value{ .{ .bit = a }, .{ .bit = b }, .{ .cell = 1 } };
+            var cells = [_]Value{ .{ .bit = !b }, .{ .bit = a } };
+            if ((Op{ .literal = a }).local(&slots, &cells).?.bit != a or
+                (Op{ .negate = 1 }).local(&slots, &cells).?.bit != !b or
+                (Op{ .both = .{ 0, 1 } }).local(&slots, &cells).?.bit != (a and b) or
+                (Op{ .xor_bits = .{ 0, 1 } }).local(&slots, &cells).?.bit != (a != b))
                 @compileError("guest guard does not implement the Boolean rule");
+            const old = (Op{ .read = 2 }).local(&slots, &cells).?;
+            const result = (Op{ .write = .{ 2, 1 } }).local(&slots, &cells).?;
+            if (old.bit != a or result != .unit or cells[0].bit == b or cells[1].bit != b or
+                (Op{ .copy = 2 }).local(&slots, &cells).?.cell != 1)
+                @compileError("guest storage does not preserve the selected location");
         }
     }
-    break :blk Op.guard;
+    break :blk Op.local;
 };
+
+pub const number = blk: {
+    const Op = data.context.calls.Op;
+    const up = (Op{ .increment = 3 }).number().?;
+    const down = (Op{ .pred0 = 5 }).number().?;
+    const zero = (Op{ .is_zero = 7 }).number().?;
+    const parity = (Op{ .odd = 9 }).number().?;
+    if (up.input != 3 or down.input != 5 or zero.input != 7 or parity.input != 9)
+        @compileError("wrong natural operand");
+    const facts = [_]?bool{ null, false, true };
+    const shifts = [_]?data.context.calls.Change.Shift{ null, .decrease, .same };
+    for (facts, shifts) |z, delta| {
+        if (up.rule.change.shift(z) != .increase or down.rule.change.shift(z) != delta)
+            @compileError("wrong natural displacement");
+        for (facts) |p| {
+            if (zero.testBit(z, p) != z or parity.testBit(z, p) != p)
+                @compileError("wrong natural observation");
+        }
+    }
+    break :blk Op.number;
+};
+
 pub const Order = data.context.Order;
 
 pub const Support = struct {

@@ -195,9 +195,9 @@ pub const Run = struct {
             if (high.len == 0) return self.publishNumber(free[0..1]);
             self.phase = .{ .prepending = .{ .high = high } };
         } else {
-            const up = op == .increment;
-            const input = self.number(slots[if (up) op.increment else op.pred0]);
-            const action: Natural.Op = if (up) .increment else .pred0;
+            const unary = op.number().?;
+            const input = self.number(slots[unary.input]);
+            const action = unary.rule.change;
             const cursor = Natural.start(action, input, free) catch |err| switch (err) {
                 error.InvalidNatural, error.Overlap => unreachable,
             };
@@ -234,12 +234,16 @@ pub const Run = struct {
 
     fn compute(self: *Run, slots: []const Value, op: d.Op) !Value {
         return switch (op) {
-            .literal, .negate, .both, .xor_bits => .{ .bit = op.guard(slots).? },
+            .copy, .read, .write, .literal, .negate, .both, .xor_bits => op.local(
+                slots,
+                self.cells,
+            ).?,
             .zero => self.store(.{ .natural = &.{} }),
-            .is_zero => |i| .{ .bit = self.number(slots[i]).len == 0 },
-            .odd => |i| blk: {
-                const n = self.number(slots[i]);
-                break :blk .{ .bit = n.len != 0 and n[0] & 1 == 1 };
+            .is_zero, .odd => blk: {
+                const unary = op.number().?;
+                const n = self.number(slots[unary.input]);
+                const odd = n.len != 0 and n[0] & 1 == 1;
+                break :blk .{ .bit = unary.testBit(n.len == 0, odd).? };
             },
             .increment, .pred0, .prepend => unreachable,
             .byte => |v| .{ .byte = v },
@@ -249,18 +253,12 @@ pub const Run = struct {
                 slots[p[1]].byte,
             ) catch return error.ByteOverflow },
             .bit_at => |bit| .{ .bit = (slots[bit.value].byte >> bit.index) & 1 != 0 },
-            .copy => |i| slots[i],
             .fresh => |i| blk: {
                 const id = self.locations;
                 if (id == self.cells.len) return error.NoSpace;
                 self.cells[id] = slots[i];
                 self.locations += 1;
                 break :blk .{ .cell = id };
-            },
-            .read => |i| self.cells[slots[i].cell],
-            .write => |p| blk: {
-                self.cells[slots[p[0]].cell] = slots[p[1]];
-                break :blk .unit;
             },
             .close => |c| blk: {
                 const id = self.functions;
