@@ -718,6 +718,56 @@ const Pair = p.data.context.Pair;
 const Limits = p.data.DerivationLimits;
 const fails = std.testing.expectError;
 
+test "§10.3 return maps give back scratch through verification and publication" {
+    const program = try issue(alloc, .replay);
+    defer program.deinit();
+    const guest = try Dialog.start(alloc, program, false, &names, capacity);
+    defer guest.deinit();
+    const trial = try capture(guest, 0x031);
+    var measure = Limits{};
+    var reference = try compiler.compileReturns(alloc, trial, 1, &windows, &measure);
+    defer reference.deinit(alloc);
+    const verify_cost = (Limits{}).max_work - measure.max_work;
+    const expected = try reference.select(trial, &measure);
+    const storage = try alloc.alignedAlloc(u8, .@"16", 2 << 20);
+    defer alloc.free(storage);
+    for ([_]bool{ true, false }) |shared| {
+        for (1..9) |prefix| {
+            var fixed = std.heap.FixedBufferAllocator.init(storage[0..32772]);
+            const a = if (shared) fixed.threadSafeAllocator() else fixed.allocator();
+            const saved = try a.alloc(u8, prefix);
+            @memset(saved, 37);
+            var limits = Limits{};
+            const small = compiler.compileReturns(a, trial, 1, &windows, &limits);
+            try fails(error.OutOfMemory, small);
+            try equal(prefix, fixed.end_index);
+            fixed.buffer.len = storage.len;
+            const m = reference.machine;
+            const cost = verify_cost + m.entries.len + m.cells.len;
+            for ([_]u64{ verify_cost - 1, cost - 1 }) |work| {
+                limits = .{ .max_work = work };
+                const short = compiler.compileReturns(a, trial, 1, &windows, &limits);
+                try fails(error.Exhausted, short);
+                try equal(prefix, fixed.end_index);
+            }
+            for (0..2) |_| {
+                limits = .{ .max_work = cost };
+                var map = try compiler.compileReturns(a, trial, 1, &windows, &limits);
+                try equal(0, limits.max_work);
+                try equal(prefix + map.machine.storage.len, fixed.end_index);
+                @memset(storage[fixed.end_index..], 0xab);
+                try equal(expected.state, (try map.select(trial, &measure)).state);
+                try std.testing.expectEqualSlices(u32, m.entries, map.machine.entries);
+                const Cell = p.data.context.periodic.Cell;
+                try std.testing.expectEqualSlices(Cell, m.cells, map.machine.cells);
+                map.deinit(a);
+                try equal(prefix, fixed.end_index);
+                try expect(std.mem.allEqual(u8, saved, 37));
+            }
+        }
+    }
+}
+
 fn optional(target: usize) d.Block {
     var block = comptime client(&.{ close(observe, 1), call(2, 0), park });
     block.branch = .{ .when = 4, .target = target };
@@ -1216,6 +1266,8 @@ test "§10.3 every choice reservation returns its scratch for the next compilati
             }
         }
         const last: [*]u8 = @ptrFromInt(0xfffc0000);
+        try fixedChoice(&maps, last[0..262144], 262144 - peak, true, true);
+        try fixedChoice(&maps, last[0..262144], 262145 - peak, true, false);
         try fixedChoice(&maps, last[0..262144], 1, true, true);
         try fixedChoice(&maps, last[0..262143], 1, true, true);
         try fixedChoice(&maps, last[0..262143], 1, false, true);

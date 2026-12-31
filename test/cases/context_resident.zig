@@ -564,7 +564,10 @@ test "§12 allocator reentry cannot replace, observe or close a resident during 
     const live = try slot.openDialog(a, program, false, &bindings, cap);
     try equal(s, live.session);
     try reject(error.NotOwner, s.observe(old.handle, old.receipt));
-    try reject(error.Unfinished, s.observe(live.handle, old.receipt));
+    try reject(error.NotOwner, s.reobserve(old.handle, old.receipt, 0));
+    try reject(error.StaleReceipt, s.observe(live.handle, old.receipt));
+    try reject(error.StaleReceipt, s.reobserve(live.handle, old.receipt, 0));
+    try equal(live.view, try s.view(live.handle));
     try reject(error.Busy, slot.openTerminal(guest));
     const offered = try advance(live, 1);
     const job = try s.dispatch(live.handle, offered.ticket);

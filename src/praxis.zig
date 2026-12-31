@@ -132,19 +132,20 @@ pub const compiler = struct {
             source: periodic.Source,
             limits: *data.DerivationLimits,
         ) !periodic.Machine {
-            var proposal = try proposePeriodic(alloc, source, limits);
-            var m = verifyPeriodic(alloc, source, proposal.proof, limits) catch |err| {
-                proposal.deinit();
+            var space: derive.Workspace = undefined;
+            var proposal = try derive.periodic.buildWithin(&space, alloc, source, limits);
+            defer space.deinit();
+            const prefix = space.stagedPrefix();
+            var m = verifyPeriodic(space.allocator(), source, proposal.proof, limits) catch |err| {
+                if (prefix == null) proposal.deinit();
                 return err;
             };
-            const bytes = proposal.storage orelse {
+            const bytes = prefix orelse {
                 proposal.deinit();
                 errdefer m.deinit(alloc);
                 try limits.charge(0);
                 return m;
             };
-            errdefer proposal.deinit();
-            errdefer m.deinit(alloc);
             try limits.charge(m.entries.len + m.cells.len);
             const storage = bytes[0..m.storage.len];
             const image = try checker.layout(storage, m.entries.len, m.cells.len);
@@ -157,8 +158,7 @@ pub const compiler = struct {
                 out.* = cell;
             }
             try limits.charge(0);
-            m.deinit(alloc);
-            if (!alloc.resize(bytes, storage.len)) unreachable;
+            space.retain(storage.len);
             return .{ .storage = storage, .entries = image.entries, .cells = image.cells };
         }
 
@@ -266,7 +266,7 @@ pub const compiler = struct {
                 return .{
                     .scope = scope,
                     .reservation = if (label) |value|
-                        try slot.stage(scope, grant.retention, value)
+                        try slot.stageWithin(scope, grant.retention, value, limits)
                     else
                         null,
                 };

@@ -9,6 +9,32 @@ const Policy = @FieldType(custody.Permit, "retention");
 const Action = enum { optional, guaranteed, commit, withdraw, obtain, busy, alter_policy };
 const depth = 5;
 
+test "§10.3 expiration before withdrawal prevents reservation of the released slot" {
+    var slot = custody.Slot{};
+    const old = try slot.stage(scope, .optional, 1);
+    try old.owner.commit(old.permit, scope);
+    var expired = std.atomic.Value(bool).init(false);
+    var limits = @import("praxis").data.DerivationLimits{ .max_work = 0, .expired = &expired };
+    try limits.charge(0);
+    expired.store(true, .monotonic);
+    {
+        try expect(slot.mutex.tryLock());
+        defer slot.mutex.unlock();
+        try fails(error.Busy, slot.stageWithin(scope, .guaranteed, 2, &limits));
+    }
+    try fails(error.Occupied, slot.stageWithin(scope, .guaranteed, 2, &limits));
+    try equal(1, try old.owner.obtain(old.permit, scope));
+    try old.owner.withdraw(old.permit);
+    try fails(error.Exhausted, slot.stageWithin(scope, .guaranteed, 2, &limits));
+    try fails(error.Withdrawn, old.owner.obtain(old.permit, scope));
+    expired.store(false, .monotonic);
+    const next = try slot.stageWithin(scope, .guaranteed, 2, &limits);
+    try fails(error.WrongPermit, old.owner.obtain(old.permit, scope));
+    try next.owner.commit(next.permit, scope);
+    try equal(2, try next.owner.obtain(next.permit, scope));
+    try equal(0, limits.max_work);
+}
+
 const Rights = enum {
     offer_optional,
     offer_guaranteed,

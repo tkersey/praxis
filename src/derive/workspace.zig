@@ -21,17 +21,12 @@ pub fn initForScratch(
     }
     const owner: *Fixed = @ptrCast(@alignCast(parent.ptr));
     const bytes = owner.buffer;
-    const end = @min(bytes.len, std.math.maxInt(usize) - @intFromPtr(bytes.ptr));
     const start = @atomicRmw(usize, &owner.end_index, .Xchg, bytes.len, .acquire);
     if (start == bytes.len) return error.OutOfMemory;
-    if (start >= end) {
-        @atomicStore(usize, &owner.end_index, start, .release);
-        return error.OutOfMemory;
-    }
     return .{
         .parent = parent,
-        .fixed = Fixed.init(bytes[start..end]),
-        .capacity = end - start,
+        .fixed = Fixed.init(bytes[start..]),
+        .capacity = bytes.len - start,
         .shared = .{ .owner = owner, .start = start },
     };
 }
@@ -75,7 +70,15 @@ pub fn release(self: *Workspace, memory: anytype) void {
     if (self.fixed == null) self.parent.free(memory);
 }
 
-fn retain(self: *Workspace, len: usize) void {
+pub fn stagedPrefix(self: *Workspace) ?[]u8 {
+    const region = if (self.fixed) |*f| f else return null;
+    const max = std.math.maxInt(usize) - @intFromPtr(region.buffer.ptr);
+    region.buffer.len = @min(self.capacity, max);
+    return region.buffer[0..region.end_index];
+}
+
+pub fn retain(self: *Workspace, len: usize) void {
+    std.debug.assert(len <= self.fixed.?.end_index);
     if (self.shared) |tail| {
         @atomicStore(usize, &tail.owner.end_index, tail.start + len, .release);
     } else {

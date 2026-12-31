@@ -1,4 +1,5 @@
 const std = @import("std");
+const Limits = @import("praxis_data").DerivationLimits;
 const Dialog = @import("run").context.Dialog;
 const issue = @import("generation.zig").issue;
 const delivery = @import("delivery.zig");
@@ -108,6 +109,9 @@ pub const Opened = struct {
 };
 
 pub const Session = opaque {
+    pub const ObserveError = error{ Busy, NotOwner, StaleReceipt };
+    pub const ReobserveError = ObserveError || error{ Finished, Overflow };
+
     fn lock(self: *Session, handle: Handle) !*Resident {
         const resident: *Resident = @ptrCast(@alignCast(self));
         try resident.enter();
@@ -119,18 +123,24 @@ pub const Session = opaque {
     fn acquire(self: *Session, handle: Handle, receipt: Receipt) !*Resident {
         const resident = try self.lock(handle);
         errdefer resident.mutex.unlock();
-        if (resident.state().* != .terminal) return error.Unfinished;
-        if (!std.meta.eql(receipt, resident.state().terminal)) return error.StaleReceipt;
+        const current = resident.state();
+        if (current.* != .terminal or !std.meta.eql(receipt, current.terminal))
+            return error.StaleReceipt;
         return resident;
     }
 
-    pub fn observe(self: *Session, handle: Handle, receipt: Receipt) !Dialog.Terminal {
+    pub fn observe(self: *Session, handle: Handle, receipt: Receipt) ObserveError!Dialog.Terminal {
         const resident = try self.acquire(handle, receipt);
         defer resident.mutex.unlock();
         return resident.state().terminal.terminal;
     }
 
-    pub fn reobserve(self: *Session, handle: Handle, receipt: Receipt, quantum: u64) !Receipt {
+    pub fn reobserve(
+        self: *Session,
+        handle: Handle,
+        receipt: Receipt,
+        quantum: u64,
+    ) ReobserveError!Receipt {
         const resident = try self.acquire(handle, receipt);
         defer resident.mutex.unlock();
         if (quantum != 0) return error.Finished;
@@ -238,24 +248,48 @@ pub const Slot = struct {
         return @ptrCast(&self.storage);
     }
 
-    pub fn stage(
-        self: *Slot,
-        scope: Scope,
-        retention: @FieldType(Permit, "retention"),
-        label: u32,
-    ) !Reservation {
+    const Retention = @FieldType(Permit, "retention");
+    pub const StageError = error{ Busy, Occupied, Overflow };
+
+    fn lockVacant(self: *Slot) !void {
         if (!self.mutex.tryLock()) return error.Busy;
-        defer self.mutex.unlock();
-        const entry = self.state();
-        if (self.initialized and entry.phase != .withdrawn) return error.Occupied;
+        errdefer self.mutex.unlock();
+        if (self.initialized and self.state().phase != .withdrawn) return error.Occupied;
+    }
+
+    fn publish(self: *Slot, scope: Scope, retention: Retention, label: u32) !Reservation {
         const permit = Permit{
             .scope = scope,
             .grant = try issue(),
             .retention = retention,
         };
-        entry.* = .{ .permit = permit, .label = label };
+        self.state().* = .{ .permit = permit, .label = label };
         self.initialized = true;
         return .{ .owner = @ptrCast(self), .permit = permit };
+    }
+
+    pub fn stage(
+        self: *Slot,
+        scope: Scope,
+        retention: Retention,
+        label: u32,
+    ) StageError!Reservation {
+        try self.lockVacant();
+        defer self.mutex.unlock();
+        return self.publish(scope, retention, label);
+    }
+
+    pub fn stageWithin(
+        self: *Slot,
+        scope: Scope,
+        retention: Retention,
+        label: u32,
+        limits: *Limits,
+    ) (StageError || error{Exhausted})!Reservation {
+        try self.lockVacant();
+        defer self.mutex.unlock();
+        try limits.charge(0);
+        return self.publish(scope, retention, label);
     }
 };
 
