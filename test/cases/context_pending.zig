@@ -1145,6 +1145,115 @@ fn buildChoice(a: std.mem.Allocator, maps: *const [3]compiler.ReturnMap) !void {
     try equal(19, result.supplement.table.joint_count);
 }
 
+fn fixedChoice(
+    maps: *const [3]compiler.ReturnMap,
+    storage: []u8,
+    prefix: usize,
+    shared: bool,
+    allowed: bool,
+) !void {
+    var fixed = std.heap.FixedBufferAllocator.init(storage);
+    const a = if (shared) fixed.threadSafeAllocator() else fixed.allocator();
+    const prior = try a.alloc(u8, prefix);
+    @memset(prior, 37);
+    errdefer std.debug.print("prefix={} shared={} len={} end={}\n", .{
+        prefix, shared, storage.len, fixed.end_index,
+    });
+    for (0..2) |_| {
+        if (allowed) {
+            var limits = Limits{ .max_states = 18 };
+            const interrupted = compiler.compileChoice(a, &maps[0], &maps[1], &maps[2], &limits);
+            try fails(error.Exhausted, interrupted);
+            try equal(prefix, fixed.end_index);
+            limits = .{};
+            var choice = try compiler.compileChoice(a, &maps[0], &maps[1], &maps[2], &limits);
+            defer choice.deinit();
+            try equal(19, choice.supplement.table.joint_count);
+            try equal(prefix + 19 * @sizeOf(Pair), fixed.end_index);
+        } else {
+            try fails(error.OutOfMemory, buildChoice(a, maps));
+        }
+        try equal(prefix, fixed.end_index);
+        try expect(std.mem.allEqual(u8, prior, 37));
+    }
+}
+
+test "§10.3 every choice reservation returns its scratch for the next compilation" {
+    const program = try policies();
+    defer program.deinit();
+    var maps = try issuePolicies(program);
+    defer for (0..3) |i| maps[2 - i].deinit(alloc);
+    const table = 4096 * @sizeOf(Pair);
+    const peak = 2 * table + 19 * @sizeOf(Pair);
+    const storage = try alloc.alignedAlloc(u8, .of(Pair), peak + 128);
+    defer alloc.free(storage);
+    for ([_]bool{ true, false }) |shared| {
+        for (1..17) |prefix| {
+            const exact = std.mem.alignForward(usize, prefix + peak, @alignOf(Pair));
+            for ([_]usize{ prefix, prefix + table, exact - 1 }) |end| {
+                try fixedChoice(&maps, storage[0..end], prefix, shared, false);
+            }
+            try fixedChoice(&maps, storage[0..exact], prefix, shared, true);
+            try fixedChoice(&maps, storage, prefix, shared, true);
+        }
+    }
+    if (@import("builtin").cpu.arch == .wasm32) {
+        if (@wasmMemoryGrow(0, 65536 - @wasmMemorySize(0)) == -1) return error.OutOfMemory;
+        const last: [*]u8 = @ptrFromInt(0xfffc0000);
+        try fixedChoice(&maps, last[0..262144], 1, true, true);
+        try fixedChoice(&maps, last[0..262143], 1, true, true);
+        try fixedChoice(&maps, last[0..262143], 1, false, true);
+    }
+}
+
+test "§10.3 two compilers can share one fixed buffer with room for one choice" {
+    const Race = struct {
+        a: std.mem.Allocator,
+        maps: *const [3]compiler.ReturnMap,
+        start: std.atomic.Value(bool) = .init(false),
+        results: [2]anyerror!compiler.Choice = undefined,
+
+        fn compete(self: *@This(), index: usize) void {
+            const m = self.maps;
+            var budget = Limits{};
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            self.results[index] = compiler.compileChoice(self.a, &m[0], &m[1], &m[2], &budget);
+        }
+    };
+    const program = try policies();
+    defer program.deinit();
+    var maps = try issuePolicies(program);
+    defer for (0..3) |i| maps[2 - i].deinit(alloc);
+    const peak = (2 * 4096 + 19) * @sizeOf(Pair);
+    const storage = try alloc.alignedAlloc(u8, .of(Pair), peak + @alignOf(Pair));
+    defer alloc.free(storage);
+    var fixed = std.heap.FixedBufferAllocator.init(storage);
+    const a = fixed.threadSafeAllocator();
+    const prior = try a.create(u8);
+    prior.* = 37;
+    for (0..8) |_| {
+        var race = Race{ .a = a, .maps = &maps };
+        if (@import("builtin").single_threaded) {
+            race.start.store(true, .release);
+            race.compete(0);
+            race.compete(1);
+        } else {
+            const other = try std.Thread.spawn(.{}, Race.compete, .{ &race, 0 });
+            race.start.store(true, .release);
+            race.compete(1);
+            other.join();
+        }
+        const winner: usize = if (race.results[0]) |_| 0 else |_| 1;
+        try fails(error.OutOfMemory, race.results[winner ^ 1]);
+        var choice = try race.results[winner];
+        try equal(19, choice.supplement.table.joint_count);
+        try equal(1 + 19 * @sizeOf(Pair), fixed.end_index);
+        choice.deinit();
+        try equal(1, fixed.end_index);
+        try equal(37, prior.*);
+    }
+}
+
 test "§9.7 choice scratch is temporary across failure, success and a withdrawn byte" {
     const program = try policies();
     defer program.deinit();

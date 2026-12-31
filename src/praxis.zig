@@ -294,8 +294,7 @@ pub const compiler = struct {
             if (n > limits.max_edges or n > limits.max_frontier_bytes / (2 * @sizeOf(Pair)))
                 return error.Exhausted;
             try limits.charge(n);
-            try periodic.checkBacking(alloc, u8, 0);
-            var space = derive.Workspace.init(alloc);
+            var space = try derive.Workspace.initForScratch(alloc, Pair, n);
             defer space.deinit();
             var solution = blk: {
                 const pairs = try space.temporary(Pair, n);
@@ -312,9 +311,9 @@ pub const compiler = struct {
                 defer limits.max_frontier_bytes += n * @sizeOf(Pair);
                 break :blk try compileRefinement(space.allocator(), pairs, limits);
             };
-            space.finish(&solution);
             errdefer solution.deinit();
             try limits.charge(0);
+            space.finish(&solution);
             return .{ .left = left, .right = right, .target = target, .supplement = solution };
         }
 
