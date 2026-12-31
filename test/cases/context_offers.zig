@@ -391,3 +391,73 @@ test "§9.6 tail transfers share one frame but still spend steps" {
     blocks[1].branch.?.target = 1;
     try fails(error.Exhausted, variant(blocks, 1));
 }
+
+fn guardedTerms(
+    comptime seed: u2,
+    comptime root: usize,
+    comptime gate: d.Op,
+) [13]d.Block {
+    return comptime blk: {
+        const skip = d.Block{
+            .signature = 0,
+            .capture = .natural_cell,
+            .body = &.{no},
+            .result = 2,
+            .branch = .{ .when = 0, .target = 12 },
+        };
+        var decrement = increment;
+        decrement.body = &.{ .{ .read = 1 }, .{ .pred0 = 2 }, .{ .write = .{ 1, 3 } }, no };
+        var blocks = terms(direct, seed) ++ [_]d.Block{ skip, decrement };
+        const ops = [_]d.Op{
+            .{ .read = 1 },
+            .{ .is_zero = 2 },
+            gate,
+            close(11, 1),
+            call(5, 4),
+            no,
+            call(0, 7),
+        };
+        blocks[root].body = if (root == direct.down)
+            &ops
+        else
+            &(ops ++ [_]d.Op{ .{ .read = 1 }, .{ .odd = 9 }, close(4, 0), call(11, 10) });
+        blocks[root].result = 7;
+        break :blk blocks;
+    };
+}
+
+test "§9.6 the callback sees the guarded value, including at zero" {
+    inline for (.{ direct.down, direct.visit }) |root| {
+        const gates = [_]d.Op{ .{ .negate = 3 }, .{ .copy = 3 }, no, .{ .literal = true } };
+        inline for (gates, 0..) |g, i| {
+            const blocks = guardedTerms(0, root, g);
+            const decrements_positive = i == 0 or i == 3;
+            if (decrements_positive != (root == direct.down)) {
+                try fails(error.Unsupported, variant(&blocks, root));
+            } else {
+                const expected = if (root == direct.down) .down else .visit;
+                try equal(expected, try variant(&blocks, root));
+            }
+        }
+    }
+}
+
+test "§8.1 guarded offers preserve nested callbacks and compensation on restore" {
+    inline for (.{ direct.down, direct.visit }) |root| {
+        inline for (0..4) |seed| {
+            const gate: d.Op = if (root == direct.down) .{ .negate = 3 } else .{ .copy = 3 };
+            const blocks = guardedTerms(seed, root, gate);
+            const program = try Checked.issueRuntime(alloc, source(&blocks), .{}, .{
+                .promise = "two open calls",
+                .rules = "guarded",
+                .observations = "inner return, toggle and reentry",
+                .dependencies = "",
+            }, 4096);
+            defer program.deinit();
+            try nested(program, seed);
+            var limits = Limits{};
+            const expected = if (root == direct.down) .down else .visit;
+            try equal(expected, try classify(program, root, &limits));
+        }
+    }
+}

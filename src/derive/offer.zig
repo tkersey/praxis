@@ -37,6 +37,10 @@ const Trace = struct {
         return boolean(if (self.calls == 1) self.inputs.reply_one else self.inputs.reply_two);
     }
 
+    fn predecessor(self: Trace) Expr {
+        return if (self.inputs.initial_zero) .initial else .predecessor;
+    }
+
     fn observe(self: *Trace, slots: []const Value, op: d.Op) !Value {
         switch (op) {
             .copy => |i| return slots[i],
@@ -56,7 +60,7 @@ const Trace = struct {
             }),
             .pred0 => |i| {
                 if (slots[i].number != .initial) return error.Unsupported;
-                return natural(.predecessor);
+                return natural(self.predecessor());
             },
             .is_zero => |i| {
                 if (slots[i].number != .initial) return error.Unsupported;
@@ -77,11 +81,9 @@ const Trace = struct {
             return .up;
         }
         if (self.calls == 0) return error.Unsupported;
-        if (self.exposed[0] == .predecessor) {
-            const final: Expr = if (self.inputs.initial_zero) .compensated else .first;
-            if (self.calls != 1 or self.cell != final) return error.Unsupported;
+        const final: Expr = if (self.inputs.initial_zero) .compensated else .first;
+        if (self.calls == 1 and self.cell == final and self.exposed[0] == self.predecessor())
             return .down;
-        }
         if (self.exposed[0] != .initial) return error.Unsupported;
         if (self.inputs.first_odd) {
             if (self.calls != 2 or self.exposed[1] != .first or self.cell != .second)
