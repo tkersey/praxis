@@ -443,6 +443,52 @@ fn addTestSuites(
 
 const Suite = struct { *Build.Step, []const u8 };
 
+const context_cases = [_][]const u8{
+    "context_late",
+    "context_issue",
+    "context_stream",
+    "context_round",
+    "context_join",
+    "context_action",
+    "context_support",
+    "context_refinement",
+    "context_choice",
+    "context_coordination",
+    "context_routes",
+    "context_word",
+    "context_natural",
+    "context_calls",
+    "context_admission",
+    "context_requests",
+    "context_replies",
+    "context_cycles",
+    "context_handlers",
+    "context_effects",
+    "context_trials",
+    "context_forks",
+    "context_successors",
+    "context_computed",
+    "context_trial_routes",
+    "context_trial_cut",
+    "context_return",
+    "context_shallow",
+    "context_byte",
+    "context_linear",
+    "context_nested",
+    "context_names",
+    "context_resident",
+    "context_records",
+    "context_record_capture",
+    "context_returns",
+    "context_joint",
+    "context_periodic",
+    "context_periodic_check",
+    "context_periodic_limits",
+    "context_variations",
+    "context_counter",
+    "context_control",
+};
+
 fn registerCaseSuites(
     b: *Build,
     target: Build.ResolvedTarget,
@@ -453,6 +499,8 @@ fn registerCaseSuites(
 ) void {
     const kernel, const boundary, const strategy, const stream = groups[0..4].*;
     const protocol, const lineage, const context = groups[4..].*;
+    var context_suites: [context_cases.len]Suite = undefined;
+    for (&context_suites, context_cases) |*suite, name| suite.* = .{ context, name };
     const suites = [_]Suite{
         .{ kernel, "finite" },
         .{ kernel, "transposition" },
@@ -465,46 +513,7 @@ fn registerCaseSuites(
         .{ lineage, "owner" },
         .{ lineage, "wire" },
         .{ lineage, "source" },
-        .{ context, "context_late" },
-        .{ context, "context_issue" },
-        .{ context, "context_stream" },
-        .{ context, "context_round" },
-        .{ context, "context_join" },
-        .{ context, "context_action" },
-        .{ context, "context_support" },
-        .{ context, "context_refinement" },
-        .{ context, "context_choice" },
-        .{ context, "context_coordination" },
-        .{ context, "context_routes" },
-        .{ context, "context_word" },
-        .{ context, "context_natural" },
-        .{ context, "context_calls" },
-        .{ context, "context_admission" },
-        .{ context, "context_requests" },
-        .{ context, "context_replies" },
-        .{ context, "context_cycles" },
-        .{ context, "context_handlers" },
-        .{ context, "context_effects" },
-        .{ context, "context_trials" },
-        .{ context, "context_forks" },
-        .{ context, "context_successors" },
-        .{ context, "context_computed" },
-        .{ context, "context_trial_routes" },
-        .{ context, "context_trial_cut" },
-        .{ context, "context_return" },
-        .{ context, "context_shallow" },
-        .{ context, "context_byte" },
-        .{ context, "context_linear" },
-        .{ context, "context_nested" },
-        .{ context, "context_names" },
-        .{ context, "context_resident" },
-        .{ context, "context_records" },
-        .{ context, "context_record_capture" },
-        .{ context, "context_returns" },
-        .{ context, "context_joint" },
-        .{ context, "context_counter" },
-        .{ context, "context_control" },
-    };
+    } ++ context_suites;
     var paths: [suites.len][]const u8 = undefined;
     for (suites, &paths) |suite, *registered| {
         const path = b.fmt("test/cases/{s}.zig", .{suite[1]});
@@ -785,6 +794,28 @@ fn namesFixtures(
     };
 }
 
+fn periodicFixture(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    mods: CoreModules,
+    native: *Build.Step,
+    wasi: *Build.Step,
+) RecoveryFixture {
+    const path = "apps/periodic.zig";
+    const issue = producerRun(b, target, optimize, mods, "praxis-periodic-issue", path);
+    const inputs = b.graph.alloc(Input, 1);
+    inputs[0] = Input.output(issue, "periodic", null);
+    return .{
+        .name = "praxis-periodic-recover",
+        .path = "test/consumer/periodic_recover.zig",
+        .inputs = inputs,
+        .phases = &.{.{ .expected = &.{ 0, 0, 1, 1 } }},
+        .native_step = native,
+        .wasi_step = wasi,
+    };
+}
+
 fn replayCase(
     name: []const u8,
     path: []const u8,
@@ -824,6 +855,7 @@ fn addWasmRecovery(
     const names = namesFixtures(b, target, optimize, mods, late_demo, late_wasm);
     const steps = [2]*Build.Step{ late_demo, late_wasm };
     const fixtures = names ++ [_]RecoveryFixture{
+        periodicFixture(b, target, optimize, mods, late_demo, late_wasm),
         replayCase("praxis-recover", "test/consumer/recover.zig", &.{saved}, .{ demo, test_wasm }),
         replayCase(
             "praxis-suffix-recover",

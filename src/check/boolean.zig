@@ -1,4 +1,5 @@
 pub const context = @import("context_proof.zig");
+pub const periodic = @import("periodic.zig");
 const std = @import("std");
 const d = @import("praxis_data");
 const law = @import("law");

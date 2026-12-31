@@ -254,3 +254,24 @@ pub const Guest = @import("guest.zig").Guest;
 pub const Dialog = @import("guest.zig").Dialog;
 pub const Protected = @import("protected.zig").Protected;
 pub const Capacity = @import("guest.zig").Capacity;
+
+pub const Periodic = struct {
+    const c = d.context.periodic;
+    cells: []const c.Cell,
+    state: u32,
+
+    pub fn step(self: *Periodic, action: c.Step) !?u8 {
+        if (self.state >= self.cells.len) return error.InvalidMachine;
+        const row = self.cells[self.state];
+        const next = switch (action) {
+            .read => return row.read,
+            .up => row.up,
+            .down => row.down,
+            .ret => row.ret,
+        };
+        if (next == c.none) return error.Refused;
+        if (next >= self.cells.len) return error.InvalidMachine;
+        self.state = next;
+        return null;
+    }
+};

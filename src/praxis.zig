@@ -21,6 +21,86 @@ pub const compiler = struct {
         pub const compileRound = derive.round.compile;
         pub const projectRound = derive.round.project;
         pub const issueRound = @import("round.zig").build;
+        const periodic = data.context.periodic;
+        const checker = @import("simulation").periodic;
+        pub const verifyPeriodic = checker.verify;
+        pub const proposePeriodic = derive.periodic.build;
+
+        pub fn compilePeriodic(
+            alloc: Allocator,
+            source: periodic.Source,
+            limits: *data.DerivationLimits,
+        ) !periodic.Machine {
+            var proposal = try proposePeriodic(alloc, source, limits);
+            var m = verifyPeriodic(alloc, source, proposal.proof, limits) catch |err| {
+                proposal.deinit();
+                return err;
+            };
+            const bytes = proposal.storage orelse {
+                proposal.deinit();
+                errdefer m.deinit(alloc);
+                try limits.charge(0);
+                return m;
+            };
+            errdefer proposal.deinit();
+            errdefer m.deinit(alloc);
+            try limits.charge(m.entries.len + m.cells.len);
+            const storage = bytes[0..m.storage.len];
+            const image = try checker.layout(storage, m.entries.len, m.cells.len);
+            for (image.entries, m.entries, 0..) |*out, id, i| {
+                try limits.pollScan(i);
+                out.* = id;
+            }
+            for (image.cells, m.cells, 0..) |*out, cell, i| {
+                try limits.pollScan(i);
+                out.* = cell;
+            }
+            try limits.charge(0);
+            m.deinit(alloc);
+            if (!alloc.resize(bytes, storage.len)) unreachable;
+            return .{ .storage = storage, .entries = image.entries, .cells = image.cells };
+        }
+
+        pub fn distinguishPeriodic(
+            cells: []const periodic.Cell,
+            left: u32,
+            right: u32,
+            scratch: []periodic.Step,
+            limits: *data.DerivationLimits,
+        ) !?[]const periodic.Step {
+            var a = left;
+            var b = right;
+            if (a == b) {
+                try limits.charge(1);
+                if (a >= cells.len) return error.InvalidMachine;
+                return null;
+            }
+            for (scratch, 0..) |*step, index| {
+                try limits.charge(1);
+                if (a >= cells.len or b >= cells.len or a == b) return error.InvalidMachine;
+                const x = cells[a];
+                const y = cells[b];
+                if (!std.meta.eql(x.sort, y.sort)) return error.DifferentSort;
+                if (x.read != y.read) {
+                    step.* = .read;
+                    return scratch[0 .. index + 1];
+                }
+                if (x.down != y.down) {
+                    step.* = .down;
+                    a = x.down;
+                    b = y.down;
+                } else if (x.ret != y.ret) {
+                    step.* = .ret;
+                    a = x.ret;
+                    b = y.ret;
+                } else {
+                    step.* = .up;
+                    a = x.up;
+                    b = y.up;
+                }
+            }
+            return error.Exhausted;
+        }
 
         pub const verifyRefinement = @import("simulation").refinement.verify;
 
