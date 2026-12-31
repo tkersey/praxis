@@ -231,8 +231,9 @@ pub const Run = struct {
             const op = b.body[frame.pc];
             if (op == .request) {
                 const request = op.request;
+                const id = try self.occurrence();
                 self.phase = .{ .waiting = .{
-                    .occurrence = try self.occurrence(),
+                    .occurrence = id,
                     .name = self.names[request.site],
                     .payload = slots[request.payload].bit,
                     .reply_kind = self.program.replyKind(request.site).?,
@@ -1217,4 +1218,46 @@ test "E1 only an observed dispatch spends the last generation without imports" {
         try std.testing.expectEqual(0, fuel);
     }
     try fails(error.CounterExhausted, Dialog.start(alloc, program, false, &.{}, .{}));
+}
+
+test "§6.2 exhausting request ordinals never exposes an unissued reply slot" {
+    const alloc = std.testing.allocator;
+    const fails = std.testing.expectError;
+    const equal = std.testing.expectEqual;
+    const program = try Program.admit(alloc, .{
+        .operations = 1,
+        .signatures = &.{.{ .input = .bit, .output = .bit, .requests = true }},
+        .blocks = &.{.{
+            .signature = 0,
+            .body = &.{.{ .request = .{ .site = 0, .payload = 0 } }},
+            .result = 0,
+            .branch = .{ .when = 1, .target = 0 },
+        }},
+    }, .{});
+    defer program.deinit();
+    const last: u64 = std.math.maxInt(u64);
+    const names = [_]Dialog.Name{@splat('R')};
+    for (1..5) |count| {
+        const dialog = try Dialog.start(alloc, program, true, &names, .{});
+        defer dialog.deinit();
+        const run = dialog.state();
+        run.ordinal = last - count;
+        var fuel: usize = 3 * count + 2;
+        var prior: ?Dialog.Request = null;
+        for (0..count) |i| {
+            const q = (try dialog.pump(&fuel)).request;
+            const ordinal: u64 = @truncate(@backingInt(q.occurrence));
+            try equal(last - count + i + 1, ordinal);
+            try std.testing.expect(try dialog.reply(q, true, &fuel));
+            prior = q;
+        }
+        try fails(error.Overflow, dialog.pump(&fuel));
+        try equal(1, fuel);
+        var none: usize = 0;
+        try std.testing.expect(try dialog.pump(&none) == .paused);
+        if (prior) |q| try fails(error.NotWaiting, dialog.reply(q, false, &fuel));
+        try fails(error.Overflow, dialog.pump(&fuel));
+        try equal(0, fuel);
+        try std.testing.expect(try dialog.pump(&fuel) == .paused);
+    }
 }
