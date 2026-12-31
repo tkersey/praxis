@@ -278,6 +278,32 @@ Run `zig build test-round` to compare a literal oracle, an independent full-hist
 
 Call `cursor.pump(&fuel)` until it returns a slice. Each unit processes one input limb or appends one carry limb. Either operation on zero costs one unit. A null result means the same cursor has more work. Keep the input stable and the scratch buffer private until completion. The result borrows scratch. On `ShortOutput`, the original value is intact and a new cursor can retry with more storage. These pauses are internal to the arithmetic operation.
 
+### Use naturals inside a guest
+
+The [guest arithmetic examples](test/cases/context_limbs.zig) build arbitrary naturals with `zero` and `prepend`. Given a natural high part and a low `u32`, `prepend` returns the high part times 2³² plus the low limb. `increment` and `pred0` produce new values. `is_zero` and `odd` return bits. Copies keep their old value when a guest writes through a `natural_cell` alias.
+
+Set `Capacity.records` for all constructed naturals, products and names. Set `Capacity.limbs` for the total stored digits. It defaults to zero. Each zero uses one record and no limbs. Construction costs one instruction. Prepending also costs one step per copied high limb. Increment and predecessor use the arithmetic cursor above. Partially written limbs stay private until completion. On `NoSpace`, retry from the prior trial or a fresh guest with larger capacities. Dispose of a protected body and finish its duties before restarting.
+
+A natural in an observed record borrows its digits from the run. Copy them before advancing or releasing it. Trials count a shared natural once. A fork copies only reachable values into its own reservation, one step per record and one per limb. A checkpoint stores a little-endian limb vector per natural node. Restoration checks lengths, canonical form and total limb capacity before reserving storage.
+
+### Check a private counter operation
+
+Pass an admitted program and the block of a closure over one natural cell to `compiler.context.classifyOffer(program, block, &limits)`. It follows local calls, aliases and conditional transfers. The [examples](test/cases/context_offers.zig) check three behaviors. All return false.
+
+- `up` takes false and increments the cell.
+- `visit` calls the supplied bit callback with false, then calls it again with false if the cell is now odd.
+- `down` decrements a positive cell, calls the callback with false and increments the value it leaves only if the cell was zero on entry.
+
+The [primitive rules](src/law/context.zig) check Boolean operations, cell access and unary natural instructions at compile time. The evaluator in [calls.zig](src/data/calls.zig) requires admitted operands and live slots and cells. Both the detached runner and the classifier use it. Increment shifts a value by one. Predecessor leaves zero alone and shifts a positive value down by one. Each [cursor](src/run/natural.zig) step satisfies `input digit + signed carry = output digit + 2^32 × next signed carry`. Summing across the limbs cancels the intermediate carries. A final positive carry adds a digit. A leading zero from subtraction drops out.
+
+The runner and classifier also share the rules for calls and returns. A call saves the caller’s position until the callee returns. A taken branch reuses the current frame, keeps its capture and passes the block result as the argument. The guard only selects the branch. On an ordinary return the caller receives the value in the pending slot and advances once. The runner checks for an intervening handler before that return. The classifier supplies a symbolic response when the callee is the caller’s callback.
+
+The classifier keeps the origin and shift of each value. A positive entry can be any `1 + x`. The first callback can leave any `2y + p`, with parity `p`, and the second can leave any `z`. For `down`, the callback must see `x` on positive entry and zero otherwise. The final cell must contain the first callback’s value plus one exactly on zero entry. This comparison allows a guest to skip a redundant write at zero. Unknown facts and unsupported compositions leave the literal guest available.
+
+Each callback can return either bit and leave any natural in the cell. If it diverges, the claim ends at that call. Use these results only when arithmetic costs and storage failures are private, and callbacks return normally or diverge without inspection by another party, nonlocal exits or capture across the service boundary. Establish shared cell identity across offers and permission to invoke each one separately.
+
+Keep the literal program on `Unsupported` or `Exhausted`. The [analysis](src/derive/offer.zig) checks zero and positive entries. For callback operations it also varies the first callback’s resulting parity and both reply bits. Each assignment uses up to 32 frames, 256 slots, 256 local closures and the smaller of 4,096 steps and `max_edges`. The symbolic stack counts toward `max_frontier_bytes` and the entire search shares one work budget.
+
 ### Compile a periodic observation of one natural
 
 `compiler.context.compilePeriodic(allocator, source, &limits)` takes an already lowered [description](src/data/periodic.zig) of private returns, allowed calls and a nonempty repeating read word. A site consumes its low flags first. The final site has width zero. A grant replaces the remaining budget on entry to a later site. A nested call spends one unit, decrements if possible and owes an increment on return exactly when it entered at zero.
@@ -340,9 +366,9 @@ By default `handle` returns the body result unchanged. To transform it, set `on_
 
 In [the trial example](test/cases/context_trials.zig), the guest marks one request `repeatable`. At that request the caller can reply normally or call `dialog.capture(request)` once. Capture freezes the dialog. Keep it alive until its last branch is gone. Ordinary requests refuse capture and still accept their reply.
 
-Call `trial.fork(allocator, answer, capacity)` for each answer. The new dialog reserves private storage synchronously. Its first pumps copy one name, location, closure, initialized slot or frame per unit of fuel and spend one unit supplying the answer. The prefix never runs again. A branch preserves aliases, cycles and handler bindings inside its copy. Each branch has its own writes and fresh request identities. Discarding a partial copy leaves the trial usable.
+Call `trial.fork(allocator, answer, capacity)` for each answer. The new dialog reserves private storage synchronously. Its first pumps copy one name, record, limb, location, closure, initialized slot or frame per unit of fuel and spend one unit supplying the answer. The prefix never runs again. A branch preserves aliases, cycles and handler bindings inside its copy. Each branch has its own writes and fresh request identities. Discarding a partial copy leaves the trial usable.
 
-This copies the private in-memory state, including all allocated cells and closures. The program and imported operation names stay fixed. Forks cannot send externally or transfer live rights.
+Only reachable cells, closures and records cross into the branch. The program and imported operation names stay fixed. Forks cannot send externally or transfer live rights.
 
 ### Change the receiver inside a trial
 

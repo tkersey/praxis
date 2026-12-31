@@ -67,6 +67,7 @@ pub const CallInterpret = struct {
     successor: SlotId,
     on_successor: SlotId,
 };
+pub const CallPrepend = struct { high: SlotId, low: u32 };
 
 pub const literal_source = .{
     "profile:u16",
@@ -156,6 +157,8 @@ pub const CallSort = enum(u16) {
     name = 8,
     names = 9,
     record = 10,
+    natural = 11,
+    natural_cell = 12,
 };
 pub const CallOp = enum(u16) {
     literal = 1,
@@ -182,6 +185,12 @@ pub const CallOp = enum(u16) {
     observe = 22,
     require_true = 23,
     interpret = 24,
+    zero = 25,
+    prepend = 26,
+    increment = 27,
+    pred0 = 28,
+    is_zero = 29,
+    odd = 30,
 };
 
 pub const literal_product = .{ "left:CallSort", "right:CallSort" };
@@ -195,6 +204,14 @@ pub const literal_records = .{
     "require_true:(condition:u32)",
     "interpret:(body:u32,argument:u32,clause:u32,on_return:u32,on_bare:u32," ++
         "successor:u32,on_successor:u32)",
+};
+pub const literal_naturals = .{
+    "zero:()",
+    "prepend:(high:u32,low:u32)",
+    "increment:(value:u32)",
+    "pred0:(value:u32)",
+    "is_zero:(value:u32)",
+    "odd:(value:u32)",
 };
 
 pub const header = .{ "PRAX", "version:u16", "kind:u16", "body_bytes:u64", "digest:[32]u8" };
@@ -280,6 +297,7 @@ pub const TrialNode = enum(u16) {
     name = 4,
     names = 5,
     record = 6,
+    natural = 7,
 };
 pub const TrialDispatch = enum(u16) { plain = 1, handle = 2, perform = 3, interpret = 4 };
 pub const TrialRoute = enum(u16) { deep = 1, bare = 2, successor = 3 };
@@ -292,6 +310,7 @@ pub const TrialValue = enum(u16) {
     name = 6,
     names = 7,
     record = 8,
+    natural = 9,
 };
 pub const TrialAccess = enum(u16) { local = 1 };
 pub const trial_cut = .{
@@ -324,3 +343,4 @@ pub const trial_cell = .{ "access:TrialAccess", "contents:TrialValue" };
 pub const trial_atom = .{"name:u64"};
 pub const trial_names = .{ "x:u64", "y:u64" };
 pub const trial_record = .{ "left:TrialValue", "right:TrialValue" };
+pub const trial_natural = .{"limbs:vec(u32)"};

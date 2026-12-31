@@ -43,6 +43,7 @@ pub const WireValue = union(catalog.TrialValue) {
     name: u32,
     names: u32,
     record: u32,
+    natural: u32,
 };
 
 pub const NodeHeader = struct {
@@ -68,6 +69,7 @@ pub const Limits = struct {
     max_frames: usize = 64,
     max_nodes: usize = 576,
     max_values: usize = 1024,
+    max_limbs: usize = 0,
 };
 
 pub const Parsed = struct {
@@ -81,6 +83,7 @@ pub const Parsed = struct {
     closures: usize,
     cells: usize,
     records: usize,
+    limbs: usize,
     pending_site: catalog.ImportId,
     pending_payload: bool,
 };
@@ -179,7 +182,7 @@ pub const Writer = struct {
             .unit => {},
             .bit => |b| try self.out.writeByte(@intFromBool(b)),
             .byte => |b| try self.out.writeByte(b),
-            .cell, .function, .name, .names, .record => |id| {
+            .cell, .function, .name, .names, .record, .natural => |id| {
                 try self.out.writeInt(u32, id, .little);
             },
         }
@@ -205,6 +208,13 @@ pub const Writer = struct {
         try self.node(.names, @backingInt(catalog.CallSort.names));
         try self.out.writeInt(u64, x, .little);
         try self.out.writeInt(u64, y, .little);
+    }
+
+    pub fn naturalNode(self: Writer, limbs: []const u32) !void {
+        if (limbs.len != 0 and limbs[limbs.len - 1] == 0) return error.Malformed;
+        try self.node(.natural, @backingInt(catalog.CallSort.natural));
+        try self.out.writeInt(u64, limbs.len, .little);
+        try self.out.writeSliceEndian(u32, limbs, .little);
     }
 
     pub fn recordHeader(self: Writer, product: usize) !void {
@@ -278,6 +288,7 @@ pub const Reader = struct {
             .name => .{ .name = try self.int(u32) },
             .names => .{ .names = try self.int(u32) },
             .record => .{ .record = try self.int(u32) },
+            .natural => .{ .natural = try self.int(u32) },
         };
     }
 
@@ -323,6 +334,14 @@ pub const Reader = struct {
         return self.tag(catalog.TrialAccess);
     }
 
+    pub fn natural(self: *Reader, limit: usize) ![]align(1) const u32 {
+        const n = try self.count(limit);
+        if (n > self.rest.len / @sizeOf(u32)) return error.Malformed;
+        const limbs = std.mem.bytesAsSlice(u32, try self.take(n * @sizeOf(u32)));
+        if (n != 0 and limbs[n - 1] == 0) return error.Malformed;
+        return limbs;
+    }
+
     pub fn atom(self: *Reader) !u64 {
         return self.int(u64);
     }
@@ -364,13 +383,20 @@ fn scanFrames(r: *Reader, frame_count: usize, value_limit: usize) !Table {
     return r.table(start, frame_count);
 }
 
-const NodeScan = struct { table: Table, closures: usize, cells: usize, records: usize };
+const NodeScan = struct {
+    table: Table,
+    closures: usize,
+    cells: usize,
+    records: usize,
+    limbs: usize,
+};
 
-fn scanNodes(r: *Reader, heap_nodes: usize) !NodeScan {
+fn scanNodes(r: *Reader, heap_nodes: usize, limit: usize) !NodeScan {
     const start = r.rest;
     var closures: usize = 0;
     var cells: usize = 0;
     var records: usize = 0;
+    var limbs: usize = 0;
     for (0..heap_nodes) |_| {
         const hdr = try r.nodeHeader();
         switch (hdr.kind) {
@@ -396,6 +422,11 @@ fn scanNodes(r: *Reader, heap_nodes: usize) !NodeScan {
                 _ = try r.atom();
                 _ = try r.atom();
             },
+            .natural => {
+                if (hdr.type_index != @backingInt(catalog.CallSort.natural)) return error.Malformed;
+                records += 1;
+                limbs += (try r.natural(limit - limbs)).len;
+            },
             .record => {
                 records += 1;
                 _ = try r.value();
@@ -409,6 +440,7 @@ fn scanNodes(r: *Reader, heap_nodes: usize) !NodeScan {
         .closures = closures,
         .cells = cells,
         .records = records,
+        .limbs = limbs,
     };
 }
 
@@ -438,7 +470,7 @@ pub fn parse(rest: []const u8, limits: Limits) !Parsed {
     const frame_count = try r.count(limits.max_frames);
     if (frame_count == 0) return error.Malformed;
     const frames = try scanFrames(&r, frame_count, limits.max_values);
-    const nodes = try scanNodes(&r, heap_nodes);
+    const nodes = try scanNodes(&r, heap_nodes, limits.max_limbs);
     const pending_site = try r.local(catalog.ImportId);
     const pending_payload = try r.flag();
     for (0..3) |_| try r.expect(u64, 0);
@@ -454,6 +486,7 @@ pub fn parse(rest: []const u8, limits: Limits) !Parsed {
         .closures = nodes.closures,
         .cells = nodes.cells,
         .records = nodes.records,
+        .limbs = nodes.limbs,
         .pending_site = pending_site,
         .pending_payload = pending_payload,
     };

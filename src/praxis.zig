@@ -21,6 +21,16 @@ pub const compiler = struct {
         pub const compileRound = derive.round.compile;
         pub const projectRound = derive.round.project;
         pub const issueRound = @import("round.zig").build;
+        pub const Offer = derive.offer.Offer;
+
+        pub fn classifyOffer(
+            program: *const check.context.CheckedProgram,
+            root: usize,
+            limits: *data.DerivationLimits,
+        ) !derive.offer.Offer {
+            return derive.offer.classify(program, root, limits);
+        }
+
         const periodic = data.context.periodic;
         const checker = @import("simulation").periodic;
         pub const verifyPeriodic = checker.verify;

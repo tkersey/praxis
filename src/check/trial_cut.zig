@@ -25,6 +25,7 @@ pub const Value = union(enum) {
     name: usize,
     names: usize,
     record: usize,
+    natural: usize,
 };
 pub const Row = struct {
     owner: ?*const anyopaque = null,
@@ -36,6 +37,7 @@ pub const Datum = union(enum) {
     name: Atom,
     names: Names,
     record: Row,
+    natural: []const u32,
 };
 pub const Closure = struct { block: usize, capture: Value };
 pub const Frame = struct {
@@ -56,6 +58,7 @@ pub const Capacity = struct {
     closures: usize = 256,
     cells: usize = 64,
     records: usize = 256,
+    limbs: usize = 0,
 };
 
 pub const ExpectedPoint = struct {
@@ -78,6 +81,8 @@ pub const Graph = struct {
     closures: []Closure,
     cells: []Value,
     records: []Datum,
+    limbs: []u32 = &.{},
+    used_limbs: usize = 0,
     record_owner: ?*const anyopaque = null,
     depth: usize = 0,
     functions: usize = 0,
@@ -199,6 +204,7 @@ pub fn prepare(
         .max_frames = cap.frames,
         .max_nodes = max_nodes,
         .max_values = cap.values,
+        .max_limbs = cap.limbs,
     });
     if (parsed.closures > cap.closures or parsed.cells > cap.cells or parsed.records > cap.records)
         return error.TooLarge;
@@ -217,6 +223,7 @@ pub fn prepare(
             .closures = parsed.closures,
             .cells = parsed.cells,
             .records = parsed.records,
+            .limbs = parsed.limbs,
         },
         .heap_nodes = parsed.nodes.len,
         .max_link_steps = limits.max_link_steps,
@@ -236,12 +243,13 @@ const Decoder = struct {
             return shell.value;
         }
         const graph = self.graph;
-        if (sort == .name or sort == .names or sort == .record) {
+        if (sort == .name or sort == .names or sort == .record or sort == .natural) {
             if (graph.stored >= graph.records.len) return error.Malformed;
             shell.value = switch (sort) {
                 .name => .{ .name = graph.stored },
                 .names => .{ .names = graph.stored },
                 .record => .{ .record = graph.stored },
+                .natural => .{ .natural = graph.stored },
                 else => unreachable,
             };
             graph.stored += 1;
@@ -264,11 +272,12 @@ const Decoder = struct {
             .unit => .unit,
             .bit => .bit,
             .byte => .byte,
-            .cell, .byte_cell, .binding => .cell,
+            .cell, .byte_cell, .natural_cell, .binding => .cell,
             .function => .function,
             .name => .name,
             .names => .names,
             .record => .record,
+            .natural => .natural,
         };
         const raw = try r.value();
         if (std.meta.activeTag(raw) != expected) return error.Malformed;
@@ -276,7 +285,7 @@ const Decoder = struct {
             .unit => .unit,
             .bit => |b| .{ .bit = b },
             .byte => |b| .{ .byte = b },
-            .cell, .function, .name, .names, .record => |id| self.reference(id, sort),
+            .cell, .function, .name, .names, .record, .natural => |id| self.reference(id, sort),
         };
     }
 
@@ -294,6 +303,14 @@ const Decoder = struct {
                 .x = @fromBackingInt(try r.atom()),
                 .y = @fromBackingInt(try r.atom()),
             } };
+        } else if (shell.sort == .natural) {
+            if (hdr.kind != .natural) return error.Malformed;
+            const free = graph.limbs[graph.used_limbs..];
+            const words = try r.natural(free.len);
+            const limbs = free[0..words.len];
+            for (limbs, words) |*dest, word| dest.* = std.mem.littleToNative(u32, word);
+            graph.records[shell.value.natural] = .{ .natural = limbs };
+            graph.used_limbs += limbs.len;
         } else if (shell.sort == .record) {
             if (hdr.kind != .record or hdr.type_index != shell.sort.record) return error.Malformed;
             const prod = graph.program.product(shell.sort.record) orelse return error.Malformed;
@@ -319,6 +336,7 @@ const Decoder = struct {
             const k: catalog.CallSort = switch (shell.sort) {
                 .cell => .cell,
                 .byte_cell => .byte_cell,
+                .natural_cell => .natural_cell,
                 .binding => .binding,
                 else => unreachable,
             };
@@ -327,6 +345,7 @@ const Decoder = struct {
             const contents: d.Sort = switch (shell.sort) {
                 .cell => .bit,
                 .byte_cell => .byte,
+                .natural_cell => .natural,
                 .binding => |sig| .{ .function = sig },
                 else => unreachable,
             };
@@ -658,11 +677,13 @@ pub fn materialize(prepared: Prepared, graph: *Graph, shells: []Shell) !void {
     std.debug.assert(graph.closures.len == prepared.exact.closures);
     std.debug.assert(graph.cells.len == prepared.exact.cells);
     std.debug.assert(graph.records.len == prepared.exact.records);
+    std.debug.assert(graph.limbs.len == prepared.exact.limbs);
     std.debug.assert(shells.len == prepared.heap_nodes);
     graph.depth = 0;
     graph.functions = 0;
     graph.locations = 0;
     graph.stored = 0;
+    graph.used_limbs = 0;
     graph.installations = prepared.parsed.installations;
     var dec: Decoder = .{ .graph = graph, .shells = shells };
     var frames_in = prepared.parsed.frames.reader;
@@ -687,6 +708,7 @@ pub fn materialize(prepared: Prepared, graph: *Graph, shells: []Shell) !void {
         try dec.nodeRecord(&nodes_in, shell.*);
     }
     std.debug.assert(nodes_in.rest.len == 0);
+    std.debug.assert(graph.used_limbs == graph.limbs.len);
     std.debug.assert(graph.functions == graph.closures.len and
         graph.locations == graph.cells.len and graph.stored == graph.records.len);
     try checkAcyclicClosures(graph.closures, std.mem.sliceAsBytes(shells));
@@ -712,6 +734,7 @@ pub fn decodeInert(
     var closures: []Closure = undefined;
     var cells: []Value = undefined;
     var shells: []Shell = undefined;
+    var limbs: []u32 = undefined;
     const memory = try context.reserve(alloc, .{
         .{ &records, prepared.exact.records },
         .{ &frames, prepared.exact.frames },
@@ -719,6 +742,7 @@ pub fn decodeInert(
         .{ &closures, prepared.exact.closures },
         .{ &cells, prepared.exact.cells },
         .{ &shells, prepared.heap_nodes },
+        .{ &limbs, prepared.exact.limbs },
     });
     defer alloc.free(memory);
     var graph: Graph = .{
@@ -728,6 +752,7 @@ pub fn decodeInert(
         .closures = closures,
         .cells = cells,
         .records = records,
+        .limbs = limbs,
     };
     try materialize(prepared, &graph, shells);
 }
